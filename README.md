@@ -17,10 +17,13 @@ cargo run --release
 
 1. Firmware 7.18 and later needs a signing key file, which is not included. See
    [seestarpy's guide](https://seestarpy.readthedocs.io/en/latest/info/authentication.html),
-   then choose it with **Key file...**.
+   then save it as `seestar.pem` next to the exe (`target/release/` when using
+   `cargo run --release`).
 2. Check the connection without moving anything:
    `cargo run --release -p seestar --example seestar -- probe`
-3. Pick your telescope, or type its address, and press **Connect**.
+   (this one looks for `seestar.pem` in the current directory)
+3. Choose **File / Connect...** and pick your telescope, or type its
+   address, and press **Connect**.
 
 To try it indoors, run `cargo run --release -p seestar --example simulator` in
 another terminal and connect to `127.0.0.1`.

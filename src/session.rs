@@ -82,18 +82,19 @@ pub fn resolve(name: String, out: &Outbox) {
     });
 }
 
-pub fn connect(id: u64, host: String, key: Option<PathBuf>, out: &Outbox) {
+pub fn connect(id: u64, host: String, key: PathBuf, out: &Outbox) {
     let out = out.clone();
-    thread::spawn(move || match open(&host, key.as_deref()) {
+    thread::spawn(move || match open(&host, &key) {
         Ok(ready) => out.send(Msg::Connected(id, Box::new(ready))),
         Err(e) => out.send(Msg::ConnectFailed(id, e)),
     });
 }
 
-fn open(host: &str, key: Option<&Path>) -> seestar::Result<Ready> {
-    let key = match key {
-        Some(path) => Some(SigningKey::from_file(path)?),
-        None => SigningKey::discover()?,
+/// Older firmware works without a key, so a missing file is not an error here.
+fn open(host: &str, key: &Path) -> seestar::Result<Ready> {
+    let key = match key.is_file() {
+        true => Some(SigningKey::from_file(key)?),
+        false => None,
     };
     let scope = Seestar::connect_with(host, Options { key, ..Options::default() })?;
     let setting = scope.get_setting()?;

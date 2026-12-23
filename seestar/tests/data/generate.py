@@ -54,7 +54,7 @@ CASES = {
     "polar_align_again": lambda: raw.start_polar_align(False, 3),
     "delete_image": lambda: raw.delete_image("a.fit"),
     "park": lambda: ui.close(),
-    "exposure": lambda: ui.exposure(20),
+    "exposure": lambda: raw.set_setting(exp_ms={"stack_l": 20000}),
     "filter": lambda: ui.filter_wheel("lp"),
     "dew_on": lambda: ui.dew_heater(True),
     "dew_off": lambda: ui.dew_heater(False),

@@ -8,6 +8,8 @@ use seestar::stream::Image;
 use seestar::{azimuth_to_compass, Camera, Discovered, Error, Event, Notice, Outcome};
 use seestar::{OutcomeState, RemoteFile, Status};
 
+use crate::connect::{Action, ConnectDialog};
+use crate::exe_dir_file;
 use crate::live::{lock, Live, Picture};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
@@ -18,6 +20,8 @@ const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
 /// Refuse to slew this close to the Sun without a confirmation.
 const SUN_LIMIT_DEG: f64 = 20.0;
 const LOG_LINES: usize = 300;
+/// The signing key, looked for next to the exe.
+const KEY_FILE: &str = "seestar.pem";
 /// Housekeeping events that would drown out the interesting ones.
 const QUIET: [&str; 10] = [
     "PiStatus",
@@ -67,11 +71,12 @@ pub struct App {
     next_id: u64,
     /// Number of long operations so far, used as their ids.
     operations: u64,
+    /// Address of the telescope last connected to, or being connected to.
     host: String,
-    key: Option<PathBuf>,
-    key_problem: bool,
     found: Option<Vec<Discovered>>,
     searching: bool,
+    /// Set while File / Connect... is open.
+    connect_dialog: Option<ConnectDialog>,
 
     status: Status,
     /// The connection is down and being re-established.
@@ -115,17 +120,16 @@ impl App {
         style::apply(&cc.egui_ctx);
         let (tx, inbox) = channel();
         let saved = |key: &str| cc.storage.and_then(|s| s.get_string(key));
-        let mut app = App {
+        App {
             out: Outbox { tx, ctx: cc.egui_ctx.clone() },
             inbox,
             link: Link::Offline,
             next_id: 1,
             operations: 0,
             host: saved("host").unwrap_or_default(),
-            key: saved("key").map(PathBuf::from).filter(|p| p.is_file()),
-            key_problem: false,
             found: None,
             searching: false,
+            connect_dialog: None,
             status: Status::default(),
             reconnecting: false,
             operation: None,
@@ -156,9 +160,7 @@ impl App {
             fits_only: true,
             save_dir: saved("save_dir").map(PathBuf::from).filter(|p| p.is_dir()),
             download: None,
-        };
-        app.search();
-        app
+        }
     }
 
     fn session(&self) -> Option<&Session> {
@@ -194,22 +196,29 @@ impl App {
 
     // ── connection ──────────────────────────────────────────────────────
 
-    fn search(&mut self) {
-        self.searching = true;
-        session::find(&self.out);
+    fn open_connect_dialog(&mut self) {
+        self.connect_dialog = Some(ConnectDialog::new(&self.host));
+        // A pending question must not end up applying to another telescope.
+        self.confirm = None;
+        self.search_afresh();
     }
 
-    fn connect(&mut self) {
-        let host = self.host.trim().to_owned();
-        if host.is_empty() {
-            return self.say(RED, "Enter the telescope's address, or pick one from the list");
+    /// Search without showing earlier results, which may be out of date.
+    fn search_afresh(&mut self) {
+        self.found = None;
+        if !self.searching {
+            self.searching = true;
+            session::find(&self.out);
         }
+    }
+
+    fn connect(&mut self, host: String) {
         self.disconnect();
-        self.key_problem = false;
+        self.host = host.clone();
         self.next_id += 1;
         self.link = Link::Connecting;
         self.message = None;
-        session::connect(self.next_id, host, self.key.clone(), &self.out);
+        session::connect(self.next_id, host, exe_dir_file(KEY_FILE), &self.out);
     }
 
     fn disconnect(&mut self) {
@@ -238,7 +247,8 @@ impl App {
         self.status = ready.status;
         self.link = Link::Online(Session::new(id, ready.scope, self.out.clone()));
         let model = self.status.device.model.clone().unwrap_or("telescope".into());
-        self.say(GREEN, format!("Connected to {model} at {ip}"));
+        let firmware = self.status.device.firmware.clone().unwrap_or("unknown".into());
+        self.say(GREEN, format!("Connected to {model} at {ip}, firmware {firmware}"));
         self.start_live(Camera::Tele);
         if let (Tab::Files, Some(s)) = (self.tab, self.session()) {
             s.load_folders();
@@ -268,12 +278,7 @@ impl App {
                 Msg::Found(result) => {
                     self.searching = false;
                     match result {
-                        Ok(found) => {
-                            if let (true, [only]) = (self.host.is_empty(), &found[..]) {
-                                self.host = only.ip.to_string();
-                            }
-                            self.found = Some(found);
-                        }
+                        Ok(found) => self.found = Some(found),
                         Err(e) => self.say(RED, format!("Search failed: {e}")),
                     }
                 }
@@ -287,9 +292,14 @@ impl App {
                 Msg::ConnectFailed(id, e) => {
                     if id == self.next_id {
                         self.link = Link::Offline;
-                        self.key_problem =
-                            matches!(e, Error::KeyRequired | Error::Auth(_) | Error::Key(_));
-                        self.say(RED, format!("Could not connect: {e}"));
+                        let reason = match e {
+                            Error::KeyRequired => format!(
+                                "this firmware needs a signing key, expected at {}",
+                                exe_dir_file(KEY_FILE).display()
+                            ),
+                            e => e.to_string(),
+                        };
+                        self.say(RED, format!("Could not connect: {reason}"));
                     }
                 }
                 Msg::Resolved(name, result) => {
@@ -567,7 +577,6 @@ impl App {
             ui.add_space(4.0);
         });
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            self.telescope_section(ui);
             let ready = self.session().is_some() && !self.reconnecting;
             ui.add_enabled_ui(ready, |ui| {
                 self.target_section(ui);
@@ -576,109 +585,6 @@ impl App {
                 self.focus_section(ui);
             });
         });
-    }
-
-    fn telescope_section(&mut self, ui: &mut egui::Ui) {
-        let mut search = false;
-        header(ui, "Telescope", |ui| {
-            if self.searching {
-                ui.add(egui::Spinner::new().size(14.0));
-            } else if matches!(self.link, Link::Offline) {
-                search = ui.small_button("Search").clicked();
-            }
-        });
-        if search {
-            self.search();
-        }
-        match &self.link {
-            Link::Online(_) => {
-                let d = &self.status.device;
-                ui.label(d.model.as_deref().unwrap_or("Seestar"));
-                let firmware = d.firmware.as_deref().unwrap_or("?");
-                ui.label(
-                    RichText::new(format!("{}  ·  firmware {firmware}", self.host)).color(DIM),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("Disconnect").clicked() {
-                        self.disconnect();
-                        self.say(style::PANEL_TEXT, "Disconnected");
-                    }
-                    let tip = "Set the telescope's clock from this computer";
-                    if ui.button("Set clock").on_hover_text(tip).clicked() {
-                        self.quick("Set clock", "set from this computer", |s| {
-                            s.pi_set_time_now().map(drop)
-                        });
-                    }
-                    if ui.button("Power off...").clicked() {
-                        self.confirm = Some(Confirm::PowerOff);
-                    }
-                });
-            }
-            Link::Connecting => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("Connecting to {}...", self.host));
-                    if ui.button("Cancel").clicked() {
-                        self.disconnect();
-                    }
-                });
-            }
-            Link::Offline => {
-                let mut chosen = None;
-                match &self.found {
-                    Some(found) if found.is_empty() && !self.searching => {
-                        ui.label(RichText::new("None found on this network").color(DIM));
-                    }
-                    Some(found) => {
-                        for d in found {
-                            let ip = d.ip.to_string();
-                            let text = format!("{}  ({ip})", d.model);
-                            if ui.selectable_label(self.host == ip, text).clicked() {
-                                chosen = Some(ip);
-                            }
-                        }
-                    }
-                    None => {}
-                }
-                if let Some(ip) = chosen {
-                    self.host = ip;
-                }
-                let mut go = false;
-                ui.horizontal(|ui| {
-                    ui.label("Address");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.host)
-                            .desired_width(130.0)
-                            .hint_text("192.168.1.55"),
-                    );
-                    go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    go |= ui.add(primary("Connect")).clicked();
-                });
-                if self.key_problem {
-                    ui.label(
-                        RichText::new("This firmware needs a signing key file (.pem).").color(RED),
-                    );
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Key file...").clicked() {
-                        let picked =
-                            rfd::FileDialog::new().add_filter("Key", &["pem", "key"]).pick_file();
-                        if let Some(path) = picked {
-                            self.key = Some(path);
-                            self.key_problem = false;
-                        }
-                    }
-                    let name = self.key.as_ref().and_then(|k| k.file_name());
-                    match name {
-                        Some(name) => ui.label(name.to_string_lossy()),
-                        None => ui.label(RichText::new("default location").color(DIM)),
-                    };
-                });
-                if go {
-                    self.connect();
-                }
-            }
-        }
     }
 
     fn target_section(&mut self, ui: &mut egui::Ui) {
@@ -745,7 +651,7 @@ impl App {
                         for s in EXPOSURES {
                             let label = format!("{s} s");
                             if ui.selectable_value(&mut self.exposure_s, Some(s), label).changed() {
-                                self.quick("Exposure", "changed", move |scope| {
+                                self.quick(&format!("Exposure {s} s"), "changed", move |scope| {
                                     scope.set_exposure(s)
                                 });
                             }
@@ -948,6 +854,9 @@ impl App {
                 ui.label(format!("{} s", o.started.elapsed().as_secs()));
                 ui.label(RichText::new(&o.progress).color(DIM));
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
+            } else if matches!(self.link, Link::Connecting) {
+                ui.add(egui::Spinner::new().size(16.0));
+                ui.label(format!("Connecting to {}...", self.host));
             } else if let Some((color, text)) = &self.message {
                 ui.add(egui::Label::new(RichText::new(text).color(*color)).truncate());
             }
@@ -1151,6 +1060,59 @@ impl App {
         }
     }
 
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Connect...").clicked() {
+                    ui.close_menu();
+                    self.open_connect_dialog();
+                }
+                // Stays available while connecting or reconnecting, as the way
+                // to give up.
+                let linked = !matches!(self.link, Link::Offline);
+                if ui.add_enabled(linked, egui::Button::new("Disconnect")).clicked() {
+                    ui.close_menu();
+                    self.disconnect();
+                    self.say(style::PANEL_TEXT, "Disconnected");
+                }
+                ui.separator();
+                let online = self.session().is_some();
+                let tip = "Set the telescope's clock from this computer";
+                let set_clock = ui.add_enabled(online, egui::Button::new("Set telescope clock"));
+                if set_clock.on_hover_text(tip).clicked() {
+                    ui.close_menu();
+                    self.quick("Set clock", "set from this computer", |s| {
+                        s.pi_set_time_now().map(drop)
+                    });
+                }
+                let power_off = egui::Button::new("Power off telescope...");
+                if ui.add_enabled(online, power_off).clicked() {
+                    ui.close_menu();
+                    self.confirm = Some(Confirm::PowerOff);
+                }
+                ui.separator();
+                if ui.button("Exit").clicked() {
+                    ui.close_menu();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
+
+    fn show_connect_dialog(&mut self, ctx: &egui::Context) {
+        let current = self.session().map(|s| s.scope.ip());
+        let Some(dialog) = &mut self.connect_dialog else { return };
+        match dialog.show(ctx, self.found.as_deref(), self.searching, current) {
+            Some(Action::Search) => self.search_afresh(),
+            Some(Action::Connect(host)) => {
+                self.connect_dialog = None;
+                self.connect(host);
+            }
+            Some(Action::Cancel) => self.connect_dialog = None,
+            None => {}
+        }
+    }
+
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(confirm) = &self.confirm else { return };
         let (title, text, action) = match confirm {
@@ -1203,6 +1165,17 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive();
+        // Keeps the keyboard, too, away from what is behind the dialog.
+        let modal = self.connect_dialog.is_some();
+        let block = |ui: &mut egui::Ui| {
+            if modal {
+                ui.disable();
+            }
+        };
+        egui::TopBottomPanel::top("menu").frame(style::panel_frame(ctx)).show(ctx, |ui| {
+            block(ui);
+            self.menu_bar(ui);
+        });
         egui::TopBottomPanel::bottom("bar")
             .exact_height(27.0)
             .frame(style::panel_frame(ctx))
@@ -1212,15 +1185,22 @@ impl eframe::App for App {
             .default_width(310.0)
             .min_width(290.0)
             .frame(style::panel_frame(ctx))
-            .show(ctx, |ui| self.left_panel(ui));
+            .show(ctx, |ui| {
+                block(ui);
+                self.left_panel(ui);
+            });
         egui::SidePanel::right("status")
             .resizable(true)
             .default_width(290.0)
             .frame(style::panel_frame(ctx))
-            .show(ctx, |ui| self.right_panel(ui));
+            .show(ctx, |ui| {
+                block(ui);
+                self.right_panel(ui);
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(IMAGE_BG).inner_margin(egui::Margin::same(4.0)))
             .show(ctx, |ui| {
+                block(ui);
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Live, "Live view");
                     if ui.selectable_value(&mut self.tab, Tab::Files, "Files").clicked()
@@ -1237,6 +1217,7 @@ impl eframe::App for App {
                 }
             });
         self.confirm_dialog(ctx);
+        self.show_connect_dialog(ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1244,7 +1225,6 @@ impl eframe::App for App {
             p.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
         };
         storage.set_string("host", self.host.clone());
-        storage.set_string("key", path(&self.key));
         storage.set_string("save_dir", path(&self.save_dir));
         storage.set_string("target", self.target.clone());
         storage.set_string("ra", self.ra.clone());

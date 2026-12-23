@@ -172,8 +172,15 @@ impl Seestar {
                 "exposure must be 2, 5, 10, 20, 30 or 60 s, got {seconds}"
             )));
         }
-        self.set_setting(json!({"expert_mode": true, "exp_ms": {"stack_l": seconds * 1000}}))?;
-        Ok(())
+        if seconds < 10 {
+            // Unlocks the short exposures. Sent by itself, because a telescope
+            // that does not know this setting rejects the whole request.
+            match self.set_setting(json!({"expert_mode": true})) {
+                Ok(_) | Err(Error::Command { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.set_setting(json!({"exp_ms": {"stack_l": seconds * 1000}})).map(drop)
     }
 
     /// Current stacking exposure in milliseconds.

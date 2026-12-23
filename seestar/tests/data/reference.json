@@ -223,7 +223,6 @@
    {
     "method": "set_setting",
     "params": {
-     "expert_mode": true,
      "exp_ms": {
       "stack_l": 20000
      }
