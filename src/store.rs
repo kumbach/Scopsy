@@ -1,0 +1,189 @@
+//! Where the app keeps things: the folder `Scopsy` in the user's home folder.
+//! Everything the app saves by itself belongs here.
+
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+use serde_json::Value;
+
+/// `None` if the system does not say where the home folder is.
+pub fn folder() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| !h.as_os_str().is_empty()).map(|h| h.join("Scopsy"))
+}
+
+/// The settings used to live next to the exe. Copy them the first time.
+pub fn adopt_settings(old: &Path, new: &Path) -> io::Result<()> {
+    if new.exists() || !old.is_file() {
+        return Ok(());
+    }
+    if let Some(folder) = new.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::copy(old, new).map(drop)
+}
+
+/// A file name, without extension, that Windows accepts and that stays inside
+/// its folder.
+pub fn file_stem(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '_' } else { c })
+        .take(120)
+        .collect();
+    let clean = clean.trim_start().trim_end_matches([' ', '.']);
+    // Names of devices, with or without an extension.
+    let device = clean.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let numbered = |prefix: &str| {
+        device.strip_prefix(prefix).is_some_and(|n| n.chars().count() == 1 && n != "0")
+    };
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str());
+    match clean {
+        "" => "Plan".into(),
+        _ if reserved || numbered("COM") || numbered("LPT") => format!("_{clean}"),
+        _ => clean.into(),
+    }
+}
+
+pub fn plan_path(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{}.json", file_stem(name)))
+}
+
+/// Every plan in the folder as (name, content). A file renamed by hand renames
+/// its plan. Files that are not plans are left alone.
+pub fn read_plans(folder: &Path) -> Vec<(String, Value)> {
+    let mut plans = Vec::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|_| json) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let text = text.trim_start_matches('\u{feff}'); // as some editors add
+        let Ok(plan) = serde_json::from_str::<Value>(text) else { continue };
+        if !plan["blocks"].is_array() {
+            continue;
+        }
+        let name = match plan["name"].as_str() {
+            Some(name) if file_stem(name).to_lowercase() == stem.to_lowercase() => name,
+            _ => stem,
+        };
+        plans.push((name.to_owned(), plan));
+    }
+    plans
+}
+
+pub fn write_plan(folder: &Path, name: &str, plan: &Value) -> io::Result<()> {
+    write_json(&plan_path(folder, name), plan)
+}
+
+/// Write a file so that a crash leaves either the old one or the new one.
+fn write_json(path: &Path, content: &Value) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".part");
+    fs::write(&partial, serde_json::to_string_pretty(content)? + "\n")?;
+    fs::rename(&partial, path)
+}
+
+/// The list of targets. No plan can have this name.
+pub const TARGETS: &str = "My Targets.json";
+/// What it was called at first.
+const OLD_TARGETS: &str = "My Targets.txt";
+
+/// `None` if there is no file yet.
+pub fn read_targets(folder: &Path) -> io::Result<Option<Vec<Value>>> {
+    let (path, old) = (folder.join(TARGETS), folder.join(OLD_TARGETS));
+    if !path.exists() && old.exists() {
+        fs::rename(old, &path)?;
+    }
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(serde_json::from_str(text.trim_start_matches('\u{feff}'))?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn write_targets(folder: &Path, targets: &[Value]) -> io::Result<()> {
+    write_json(&folder.join(TARGETS), &targets.into())
+}
+
+/// Rename the file of a plan. Its content still has the old name.
+pub fn rename_plan(folder: &Path, old: &str, new: &str) -> io::Result<()> {
+    fs::rename(plan_path(folder, old), plan_path(folder, new))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An empty folder that is removed again.
+    pub struct Temp(pub PathBuf);
+
+    impl Temp {
+        pub fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("scopsy-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Temp(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn names_become_safe_files() {
+        for (name, want) in [
+            ("23 December 2026", "23 December 2026"),
+            ("M 31 / M 33: both?", "M 31 _ M 33_ both_"),
+            ("../../x", ".._.._x"),
+            ("ends with dot. ", "ends with dot"),
+            ("nul", "_nul"),
+            ("COM1.old", "_COM1.old"),
+            ("Comet", "Comet"),
+            ("...", "Plan"),
+            ("Étoiles 🌟", "Étoiles 🌟"),
+        ] {
+            assert_eq!(file_stem(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn plans_are_written_and_read() {
+        let t = Temp::new("store");
+        let folder = t.0.join("new"); // made when needed
+        for text in ["one", "two"] {
+            write_plan(&folder, "A: b", &json!({"name": "A: b", "notes": text, "blocks": []}))
+                .unwrap();
+        }
+        fs::write(folder.join("other.json"), "{\"a\": 1}").unwrap();
+        fs::write(folder.join("broken.json"), "{").unwrap();
+        let plans = read_plans(&folder);
+        assert_eq!(plans.len(), 1);
+        assert_eq!((plans[0].0.as_str(), &plans[0].1["notes"]), ("A: b", &json!("two")));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 3, "no partial file is left");
+        fs::rename(plan_path(&folder, "A: b"), folder.join("Mine.json")).unwrap();
+        assert_eq!(read_plans(&folder)[0].0, "Mine");
+    }
+
+    #[test]
+    fn old_settings_are_copied_once() {
+        let t = Temp::new("adopt");
+        let (old, new) = (t.0.join("old.cfg"), t.0.join("home/settings.cfg"));
+        adopt_settings(&old, &new).unwrap();
+        assert!(!new.exists());
+        fs::write(&old, "1").unwrap();
+        adopt_settings(&old, &new).unwrap();
+        fs::write(&old, "2").unwrap();
+        adopt_settings(&old, &new).unwrap();
+        assert_eq!(fs::read_to_string(&new).unwrap(), "1");
+        assert!(old.exists());
+    }
+}

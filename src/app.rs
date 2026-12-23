@@ -104,6 +104,8 @@ pub struct App {
 
     tab: Tab,
     tonight: Tonight,
+    /// Why plans cannot be saved, once the user has been told.
+    save_problem: Option<String>,
     /// Looking up a target for the Tonight list.
     finding: bool,
     live: Option<Live>,
@@ -123,7 +125,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
+    /// Plans are kept in `folder`.
+    pub fn new(
+        ctx: &egui::Context,
+        storage: Option<&dyn eframe::Storage>,
+        folder: Option<PathBuf>,
+    ) -> Self {
         style::apply(ctx);
         let (tx, inbox) = channel();
         let saved = |key: &str| storage.and_then(|s| s.get_string(key));
@@ -155,7 +162,8 @@ impl App {
             speed: 1,
             last_nudge: None,
             tab: Tab::Live,
-            tonight: Tonight::load(&saved("tonight").unwrap_or_default()),
+            tonight: Tonight::load(&saved("tonight").unwrap_or_default(), folder),
+            save_problem: None,
             finding: false,
             live: None,
             live_on: true,
@@ -1304,7 +1312,12 @@ impl eframe::App for App {
         storage.set_string("ra", self.ra.clone());
         storage.set_string("dec", self.dec.clone());
         storage.set_string("show_log", self.show_log.to_string());
-        storage.set_string("tonight", self.tonight.save());
+        let problem = self.tonight.write_files().err();
+        if let Some(text) = problem.clone().filter(|_| problem != self.save_problem) {
+            self.say(RED, text);
+        }
+        self.save_problem = problem;
+        storage.set_string("tonight", self.tonight.settings());
     }
 }
 
@@ -1445,7 +1458,7 @@ mod tests {
     #[test]
     fn the_log_is_on_every_tab_until_hidden() {
         let ctx = egui::Context::default();
-        let mut b = Bench { app: App::new(&ctx, None), ctx };
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.app.note(DIM, "something happened");
         for tab in ["Live View", "Plan", "Files"] {
             b.click(tab);
@@ -1466,7 +1479,7 @@ mod tests {
     #[ignore = "needs the simulator, started with --fast"]
     fn plans_a_night_starts_it_and_stops_it() {
         let ctx = egui::Context::default();
-        let mut b = Bench { app: App::new(&ctx, None), ctx };
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         // Two coordinates typed in, so that the test does not need the internet.
         b.app.tonight.add("M 31".into(), 0.7123, 41.269);
         b.app.tonight.add("M 81".into(), 9.926, 69.07);
@@ -1481,7 +1494,7 @@ mod tests {
         b.wait("the connection", |a| a.session().is_some());
         assert!(b.app.tab == Tab::Live);
         b.click("Plan");
-        b.wait("the site", |a| a.tonight.save().contains("\"lat\":\"53.500\""));
+        b.wait("the site", |a| a.tonight.settings().contains("\"lat\":\"53.500\""));
 
         // The night in progress, or the coming one, has room near its end.
         for (name, x) in [("M 31", 1150.0), ("M 81", 1250.0)] {
@@ -1503,8 +1516,10 @@ mod tests {
         assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
         assert_eq!(b.app.status.exposure_ms, Some(5000.0));
         assert!(b.app.plan_running());
-        assert!(b.find("The plan is running").is_some());
+        assert!(b.find("The telescope is running a plan").is_some());
 
+        b.click("New Plan"); // must not get in the way of STOP
+        assert!(b.find("Create").is_some());
         b.click("STOP");
         b.wait("the stop", |a| !a.plan_running() && !a.stacking());
         // The plan must not go on to its next target.

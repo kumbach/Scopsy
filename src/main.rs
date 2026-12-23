@@ -6,6 +6,7 @@ mod live;
 mod night;
 mod session;
 mod sky;
+mod store;
 mod style;
 mod tonight;
 
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-/// Settings live next to the exe, as in Fitsy.
+/// Only for what the user puts there; what the app saves goes to `store`.
 fn exe_dir_file(name: &str) -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -29,17 +30,24 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    // Next to the exe only if there is no home folder.
+    let old_settings = exe_dir_file("settings.cfg");
+    let folder = store::folder();
+    let settings = folder.as_ref().map_or(old_settings.clone(), |f| f.join("settings.cfg"));
+    if let Err(e) = store::adopt_settings(&old_settings, &settings) {
+        eprintln!("could not copy the earlier settings: {e}");
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 850.0])
             .with_min_inner_size([1000.0, 600.0])
             .with_icon(app_icon()),
-        persistence_path: Some(exe_dir_file("settings.cfg")),
+        persistence_path: Some(settings),
         ..Default::default()
     };
     eframe::run_native(
         "Scopsy - Seestar Control",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, cc.storage)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, cc.storage, folder)))),
     )
 }

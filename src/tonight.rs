@@ -1,5 +1,7 @@
 //! The Plan tab, for tonight: what is up, when, and in which order to observe it.
 
+use std::path::PathBuf;
+
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke};
 use seestar::plan::Plan;
 use serde_json::{json, Value};
@@ -7,6 +9,7 @@ use serde_json::{json, Value};
 use crate::app::EXPOSURES;
 use crate::night::{self, clock, duration, Block, Grip, Night, Target, Track};
 use crate::sky::Site;
+use crate::store;
 use crate::style::{self, primary, AMBER, DIM};
 
 const COLORS: [Color32; 8] = [
@@ -68,14 +71,55 @@ struct Dragging {
     offset: i64,
 }
 
+/// Name of the plan made before the user has named one.
+const UNTITLED: &str = "Untitled plan";
+
+/// One entry of the list of plans. Its times are hours of the night, so that it
+/// can be used on any night.
+struct SavedPlan {
+    name: String,
+    /// Unix time, for sorting.
+    created: i64,
+    /// Out of date for the current plan; see [`Tonight::content`].
+    body: Value,
+    /// What its file contains, if it has one.
+    written: Option<Value>,
+}
+
+impl SavedPlan {
+    fn new(name: &str, created: i64) -> Self {
+        SavedPlan { name: name.into(), created, body: Value::Null, written: None }
+    }
+}
+
+/// The dialog that asks for the name of a new plan, or another for this one.
+struct Naming {
+    name: String,
+    rename: bool,
+    /// Why the last attempt to rename failed.
+    problem: Option<String>,
+    /// Not drawn yet: the text still has to be focused and selected.
+    fresh: bool,
+}
+
 pub struct Tonight {
     pub targets: Vec<Target>,
     pub blocks: Vec<Block>,
     pub min_altitude: f64,
     pub refocus: bool,
     pub park: bool,
-    /// Free text. Unlike the blocks, it is kept when the night is over.
     pub notes: String,
+    /// Every plan. The entry of the current one is brought up to date when
+    /// saving or changing to another.
+    plans: Vec<SavedPlan>,
+    current: usize,
+    naming: Option<Naming>,
+    /// Where the files of the plans and the targets are.
+    folder: Option<PathBuf>,
+    /// What the file of the targets contains, if there is one.
+    written_targets: Option<Vec<Value>>,
+    /// Why that file could not be read. It is then left alone.
+    unreadable_targets: Option<String>,
     /// Typed by the user; otherwise the site follows the telescope.
     own_site: bool,
     lat: String,
@@ -92,6 +136,63 @@ pub struct Tonight {
     dropped: Option<(usize, egui::Pos2)>,
     /// Where the chart is, for dropping targets on.
     drop_area: Rect,
+}
+
+/// A button with a pencil, drawn because the fonts have no good one.
+fn pencil_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Rename this plan")
+    });
+    let look = ui.style().interact(&response);
+    let p = ui.painter();
+    p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
+    // Along the pencil from its point, and across it.
+    let point = rect.center() + vec2(-6.5, 6.5);
+    let at = |along: f32, across: f32| {
+        point + (vec2(along, -along) + vec2(across, across)) * std::f32::consts::FRAC_1_SQRT_2
+    };
+    let stroke = Stroke::new(1.4_f32, look.fg_stroke.color);
+    let outline = [(0.0, 0.0), (4.5, -2.7), (17.5, -2.7), (17.5, 2.7), (4.5, 2.7)];
+    let outline = outline.map(|(along, across)| at(along, across)).to_vec();
+    p.add(egui::Shape::closed_line(outline, stroke));
+    p.line_segment([at(14.0, -2.7), at(14.0, 2.7)], stroke);
+    response
+}
+
+/// Name, RA and Dec of a saved target.
+fn saved_target(v: &Value) -> Option<(&str, f64, f64)> {
+    Some((v["name"].as_str()?, v["ra"].as_f64()?, v["dec"].as_f64()?))
+}
+
+/// Is this the saved target? Reading a number back can change its last digit.
+fn is_target(t: &Target, (name, ra, dec): (&str, f64, f64)) -> bool {
+    t.name == name && (t.ra - ra).abs() < 1e-6 && (t.dec - dec).abs() < 1e-6
+}
+
+/// Would two plans use the same file? Windows ignores upper and lower case.
+fn same_file(a: &str, b: &str) -> bool {
+    store::file_stem(a).to_lowercase() == store::file_stem(b).to_lowercase()
+}
+
+fn exposure(v: &Value) -> Option<u32> {
+    EXPOSURES.into_iter().find(|&s| v.as_u64() == Some(s as u64))
+}
+
+/// Time of day for a number of seconds after noon.
+fn time_of_day(after_noon: i64) -> String {
+    let minutes = (after_noon.div_euclid(60) + 720).rem_euclid(1440);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// The reverse, for a time in the 24 hours after noon. Also takes a number of
+/// seconds, as an earlier version saved.
+fn after_noon(v: &Value) -> Option<i64> {
+    let Some(text) = v.as_str() else { return v.as_i64() };
+    let (h, m) = text.split_once(':')?;
+    let (h, m) = (h.trim().parse::<i64>().ok()?, m.trim().parse::<i64>().ok()?);
+    let valid = (0..24).contains(&h) && (0..60).contains(&m);
+    valid.then(|| (h * 60 + m - 720).rem_euclid(1440) * 60)
 }
 
 fn parse_site(lat: &str, lon: &str) -> Option<Site> {
@@ -111,6 +212,12 @@ impl Default for Tonight {
             refocus: true,
             park: true,
             notes: String::new(),
+            plans: vec![SavedPlan::new(UNTITLED, 0)],
+            current: 0,
+            naming: None,
+            folder: None,
+            written_targets: None,
+            unreadable_targets: None,
             own_site: false,
             lat: String::new(),
             lon: String::new(),
@@ -130,63 +237,317 @@ impl Default for Tonight {
 // ── state ───────────────────────────────────────────────────────────────
 
 impl Tonight {
-    pub fn load(text: &str) -> Self {
-        let mut s = Tonight::default();
+    /// From the settings and the files in `folder`.
+    pub fn load(text: &str, folder: Option<PathBuf>) -> Self {
+        let mut s = Tonight { folder, ..Default::default() };
         let v: Value = serde_json::from_str(text).unwrap_or_default();
         let field = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
         (s.lat, s.lon) = (field("lat"), field("lon"));
         s.own_site = v["own_site"].as_bool().unwrap_or(false);
         s.min_altitude = v["min_altitude"].as_f64().unwrap_or(20.0).clamp(0.0, 80.0);
-        s.refocus = v["refocus"].as_bool().unwrap_or(true);
-        s.park = v["park"].as_bool().unwrap_or(true);
-        s.notes = field("notes");
+
         s.noon = v["noon"].as_i64().unwrap_or(0);
+        match s.folder.as_deref().map_or(Ok(None), store::read_targets) {
+            Ok(targets) => s.written_targets = targets,
+            Err(e) => {
+                let name = store::TARGETS;
+                s.unreadable_targets =
+                    Some(format!("Could not read {name}, so it is left unchanged: {e}"));
+            }
+        }
+        // The settings have targets from an earlier version, or because the
+        // file could not be written. An older plan refers to their order.
         for t in v["targets"].as_array().into_iter().flatten() {
-            let (Some(name), Some(ra), Some(dec)) =
-                (t["name"].as_str(), t["ra"].as_f64(), t["dec"].as_f64())
-            else {
+            s.load_target(t);
+        }
+        for t in s.written_targets.clone().unwrap_or_default() {
+            if saved_target(&t).is_some_and(|t| !s.targets.iter().any(|have| is_target(have, t))) {
+                s.load_target(&t);
+            }
+        }
+        let files = s.folder.as_deref().map(store::read_plans).unwrap_or_default();
+        let mut plans: Vec<SavedPlan> = files
+            .into_iter()
+            .map(|(name, body)| SavedPlan {
+                created: body["created"].as_i64().unwrap_or(0),
+                written: Some(body.clone()),
+                name,
+                body,
+            })
+            .collect();
+        plans.sort_by_key(|p| p.created);
+        // Plans that have no file: from an earlier version, or because the
+        // file could not be written.
+        for (i, p) in v["plans"].as_array().into_iter().flatten().enumerate() {
+            let Some(name) = p["name"].as_str() else { continue };
+            let mut body = p["plan"].clone();
+            for b in body["blocks"].as_array_mut().into_iter().flatten() {
+                for key in ["start", "end"] {
+                    if let Some(seconds) = b[key].as_i64() {
+                        b[key] = json!(time_of_day(seconds));
+                    }
+                }
+            }
+            match plans.iter_mut().find(|p| same_file(&p.name, name)) {
+                Some(plan) => plan.body = body,
+                None => {
+                    let created = body["created"].as_i64().unwrap_or(i as i64);
+                    plans.push(SavedPlan { body, ..SavedPlan::new(name, created) });
+                }
+            }
+        }
+        if plans.is_empty() {
+            s.open_older(&v);
+            return s;
+        }
+        let index = v["current"].as_u64().unwrap_or(0) as usize;
+        let current = v["plan"].as_str().or(v["plans"][index]["name"].as_str());
+        s.current =
+            plans.iter().position(|p| Some(p.name.as_str()) == current).unwrap_or(plans.len() - 1);
+        s.plans = plans;
+        s.open();
+        s
+    }
+
+    fn load_target(&mut self, v: &Value) {
+        let Some((name, ra, dec)) = saved_target(v) else { return };
+        let color = v["color"].as_u64().map(|c| c as usize % COLORS.len());
+        self.targets.push(Target {
+            name: name.into(),
+            ra,
+            dec,
+            lp_filter: v["lp_filter"].as_bool().unwrap_or(false),
+            exposure_s: exposure(&v["exposure_s"]),
+            color: color.unwrap_or_else(|| self.free_color()),
+        });
+    }
+
+    /// What the file of the targets should contain. Exposure and filter are
+    /// not in it, as they belong to the plans. Whatever else the file has, such
+    /// as properties this version does not know, is kept.
+    fn targets_content(&self) -> Vec<Value> {
+        let written = self.written_targets.as_deref().unwrap_or_default();
+        let targets = self.targets.iter().map(|t| {
+            let same = |v: &&Value| saved_target(v).is_some_and(|v| is_target(t, v));
+            let mut v = written.iter().find(same).cloned().unwrap_or_else(|| json!({}));
+            v["name"] = json!(t.name);
+            v["ra"] = json!(t.ra);
+            v["dec"] = json!(t.dec);
+            v["color"] = json!(t.color);
+            v
+        });
+        targets.chain(written.iter().filter(|v| saved_target(v).is_none()).cloned()).collect()
+    }
+
+    fn write_targets(&mut self) -> Result<(), String> {
+        let Some(folder) = &self.folder else { return Ok(()) };
+        if let Some(problem) = &self.unreadable_targets {
+            return Err(problem.clone());
+        }
+        let content = self.targets_content();
+        if content != self.written_targets.as_deref().unwrap_or_default() {
+            store::write_targets(folder, &content)
+                .map_err(|e| format!("Could not save {}: {e}", store::TARGETS))?;
+            self.written_targets = Some(content);
+        }
+        Ok(())
+    }
+
+    /// Bring all files up to date.
+    pub fn write_files(&mut self) -> Result<(), String> {
+        let targets = self.write_targets();
+        self.write_plans().and(targets)
+    }
+
+    /// What the file of a plan should contain. `None` for the plan that is
+    /// there before the user has made one, while there is nothing in it.
+    fn content(&self, i: usize) -> Option<Value> {
+        let p = &self.plans[i];
+        let mut body = if i == self.current { self.snapshot() } else { p.body.clone() };
+        let empty = body["blocks"].as_array().is_none_or(|b| b.is_empty())
+            && body["notes"].as_str().unwrap_or_default().trim().is_empty();
+        if empty && p.name == UNTITLED && p.written.is_none() {
+            return None;
+        }
+        body["name"] = json!(p.name);
+        body["created"] = json!(p.created);
+        Some(body)
+    }
+
+    /// Bring the files of the plans up to date.
+    fn write_plans(&mut self) -> Result<(), String> {
+        let Some(folder) = self.folder.clone() else { return Ok(()) };
+        let mut result = Ok(());
+        for i in 0..self.plans.len() {
+            let Some(content) = self.content(i) else { continue };
+            let plan = &mut self.plans[i];
+            if plan.written.as_ref() == Some(&content) {
+                continue;
+            }
+            match store::write_plan(&folder, &plan.name, &content) {
+                Ok(()) => plan.written = Some(content),
+                Err(e) => result = Err(format!("Could not save the plan {}: {e}", plan.name)),
+            }
+        }
+        result
+    }
+
+    /// Everything but the targets and the plans, unless they could not be
+    /// written to their files.
+    pub fn settings(&self) -> String {
+        let mut targets = self.targets_content();
+        if self.written_targets.as_ref() == Some(&targets) {
+            targets.clear();
+        }
+        let unwritten: Vec<Value> = (0..self.plans.len())
+            .filter_map(|i| Some((&self.plans[i], self.content(i)?)))
+            .filter(|(p, content)| p.written.as_ref() != Some(content))
+            .map(|(p, content)| json!({"name": p.name, "plan": content}))
+            .collect();
+        json!({"lat": self.lat, "lon": self.lon, "own_site": self.own_site,
+               "min_altitude": self.min_altitude, "noon": self.noon, "targets": targets,
+               "plan": self.plans[self.current].name, "plans": unwritten})
+        .to_string()
+    }
+
+    /// The current plan. It has its own copy of the targets, so it survives
+    /// their removal from the list.
+    fn snapshot(&self) -> Value {
+        let blocks: Vec<Value> = self
+            .blocks
+            .iter()
+            .map(|b| {
+                let t = &self.targets[b.target];
+                json!({"name": t.name, "ra": t.ra, "dec": t.dec, "lp_filter": t.lp_filter,
+                       "exposure_s": t.exposure_s, "start": time_of_day(b.start - self.noon),
+                       "end": time_of_day(b.end - self.noon)})
+            })
+            .collect();
+        json!({"refocus": self.refocus, "park": self.park, "notes": self.notes, "blocks": blocks})
+    }
+
+    /// Show the current plan as it was saved, at the same hours of this night.
+    fn open(&mut self) {
+        let body = std::mem::take(&mut self.plans[self.current].body);
+        self.blocks.clear();
+        (self.selected, self.dragging, self.dropped) = (None, None, None);
+        self.refocus = body["refocus"].as_bool().unwrap_or(true);
+        self.park = body["park"].as_bool().unwrap_or(true);
+        self.notes = body["notes"].as_str().unwrap_or_default().to_owned();
+        for t in &mut self.targets {
+            (t.lp_filter, t.exposure_s) = (false, None);
+        }
+        for b in body["blocks"].as_array().into_iter().flatten() {
+            let (Some(name), Some(ra), Some(dec), Some(start), Some(end)) = (
+                b["name"].as_str(),
+                b["ra"].as_f64(),
+                b["dec"].as_f64(),
+                after_noon(&b["start"]),
+                after_noon(&b["end"]),
+            ) else {
                 continue;
             };
-            s.targets.push(Target {
-                name: name.into(),
-                ra,
-                dec,
-                lp_filter: t["lp_filter"].as_bool().unwrap_or(false),
-                exposure_s: t["exposure_s"]
-                    .as_u64()
-                    .and_then(|s| EXPOSURES.into_iter().find(|&e| e as u64 == s)),
-                color: t["color"].as_u64().unwrap_or(0) as usize % COLORS.len(),
+            let end = if end <= start { end + 86_400 } else { end };
+            let (start, end) = (self.noon + start, self.noon + end);
+            if start >= end || self.blocks.last().is_some_and(|last| last.end > start) {
+                continue;
+            }
+            let same = |t: &Target| is_target(t, (name, ra, dec));
+            let target = self.targets.iter().position(same).unwrap_or_else(|| {
+                self.targets.push(Target {
+                    name: name.into(),
+                    ra,
+                    dec,
+                    lp_filter: false,
+                    exposure_s: None,
+                    color: self.free_color(),
+                });
+                self.targets.len() - 1
             });
+            let t = &mut self.targets[target];
+            t.lp_filter = b["lp_filter"].as_bool().unwrap_or(false);
+            t.exposure_s = exposure(&b["exposure_s"]);
+            self.blocks.push(Block { target, start, end });
         }
+    }
+
+    /// The one plan of settings from before plans had names.
+    fn open_older(&mut self, v: &Value) {
+        self.refocus = v["refocus"].as_bool().unwrap_or(true);
+        self.park = v["park"].as_bool().unwrap_or(true);
+        self.notes = v["notes"].as_str().unwrap_or_default().to_owned();
         for b in v["blocks"].as_array().into_iter().flatten() {
             let (Some(target), Some(start), Some(end)) =
                 (b[0].as_u64(), b[1].as_i64(), b[2].as_i64())
             else {
                 continue;
             };
-            let sorted = s.blocks.last().is_none_or(|last| last.end <= start);
-            if (target as usize) < s.targets.len() && start < end && sorted {
-                s.blocks.push(Block { target: target as usize, start, end });
+            let sorted = self.blocks.last().is_none_or(|last| last.end <= start);
+            if (target as usize) < self.targets.len() && start < end && sorted {
+                self.blocks.push(Block { target: target as usize, start, end });
             }
         }
-        s
     }
 
-    pub fn save(&self) -> String {
-        let targets: Vec<Value> = self
-            .targets
-            .iter()
-            .map(|t| {
-                json!({"name": t.name, "ra": t.ra, "dec": t.dec, "lp_filter": t.lp_filter, "exposure_s": t.exposure_s,
-                       "color": t.color})
-            })
-            .collect();
-        let blocks: Vec<Value> =
-            self.blocks.iter().map(|b| json!([b.target, b.start, b.end])).collect();
-        json!({"lat": self.lat, "lon": self.lon, "own_site": self.own_site,
-               "min_altitude": self.min_altitude, "refocus": self.refocus, "park": self.park,
-               "noon": self.noon, "notes": self.notes, "targets": targets, "blocks": blocks})
-        .to_string()
+    fn select_plan(&mut self, i: usize) {
+        if i != self.current {
+            self.plans[self.current].body = self.snapshot();
+            self.current = i;
+            self.open();
+            let _ = self.write_plans(); // a problem is reported by the next save
+        }
+    }
+
+    fn new_plan(&mut self, name: String) {
+        if self.content(self.current).is_none() {
+            self.plans.remove(self.current);
+        } else {
+            self.plans[self.current].body = self.snapshot();
+        }
+        self.plans.push(SavedPlan::new(&name, chrono::Utc::now().timestamp()));
+        self.current = self.plans.len() - 1;
+        self.open();
+        let _ = self.write_plans(); // a problem is reported by the next save
+    }
+
+    /// Give the current plan, and its file, another name.
+    fn rename_plan(&mut self, name: String) -> Result<(), String> {
+        let plan = &mut self.plans[self.current];
+        if let (Some(folder), Some(_)) = (&self.folder, &plan.written) {
+            match store::rename_plan(folder, &plan.name, &name) {
+                Ok(()) => {}
+                // Deleted by hand: the plan is still here, so write it again.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => plan.written = None,
+                Err(e) => return Err(format!("Could not rename the file: {e}")),
+            }
+        }
+        plan.name = name;
+        let _ = self.write_plans(); // a problem is reported by the next save
+        Ok(())
+    }
+
+    fn name_taken(&self, name: &str) -> bool {
+        // Also a file that is not a readable plan must not be overwritten.
+        let file = self.folder.as_ref().map(|f| store::plan_path(f, name));
+        let targets = store::TARGETS.trim_end_matches(".json");
+        same_file(name, targets)
+            || self.plans.iter().any(|p| same_file(&p.name, name))
+            || file.is_some_and(|f| f.exists())
+    }
+
+    /// The date of the night, with a number if there is such a plan already.
+    fn suggested_name(&self) -> String {
+        let date = night::local(self.noon).format("%-d %B %Y").to_string();
+        let numbered = (2..).map(|n| format!("{date} ({n})"));
+        std::iter::once(date.clone())
+            .chain(numbered)
+            .find(|name| !self.name_taken(name))
+            .unwrap_or_default()
+    }
+
+    fn free_color(&self) -> usize {
+        let used = |c: &usize| self.targets.iter().filter(|t| t.color == *c).count();
+        (0..COLORS.len()).min_by_key(used).unwrap_or(0)
     }
 
     pub fn telescope_at(&mut self, lat: f64, lon: f64) {
@@ -206,13 +567,13 @@ impl Tonight {
     }
 
     pub fn add(&mut self, name: String, ra: f64, dec: f64) {
-        let used = |c: &usize| self.targets.iter().filter(|t| t.color == *c).count();
-        let color = (0..COLORS.len()).min_by_key(used).unwrap_or(0);
+        let color = self.free_color();
         if self.name.trim() == name {
             self.name.clear();
         }
         self.targets.push(Target { name, ra, dec, lp_filter: false, exposure_s: None, color });
         self.selected = Some(self.targets.len() - 1);
+        let _ = self.write_targets(); // a problem is reported by the next save
     }
 
     fn remove(&mut self, i: usize) {
@@ -224,14 +585,19 @@ impl Tonight {
         self.tracks.clear();
         self.selected = None;
         self.dragging = None;
+        let _ = self.write_targets(); // a problem is reported by the next save
     }
 
     /// Bring the night and the curves up to date.
     fn refresh(&mut self, now: i64) {
         let noon = night::noon_before(now);
         if noon != self.noon {
+            // Another night: the plan keeps its hours.
+            for b in &mut self.blocks {
+                b.start += noon - self.noon;
+                b.end += noon - self.noon;
+            }
             self.noon = noon;
-            self.blocks.clear(); // they were for another night
             self.dragging = None;
         }
         let site = parse_site(&self.lat, &self.lon);
@@ -250,6 +616,7 @@ impl Tonight {
     fn start(&self, now: i64, plan_options: bool) -> Action {
         match night::to_plan(&self.targets, &self.blocks, now) {
             Ok(mut plan) => {
+                plan.plan_name = self.plans[self.current].name.clone();
                 if plan_options {
                     plan.refocus = Some(self.refocus);
                     plan.park_at_end = Some(self.park);
@@ -274,6 +641,8 @@ impl Tonight {
     /// Draw the whole screen, below the menu and above the bottom bar.
     pub fn show(&mut self, ctx: &egui::Context, app: &Context, enabled: bool) -> Option<Action> {
         self.refresh(app.now);
+        let below_menu = ctx.available_rect().top();
+        let enabled = enabled && self.naming.is_none();
         let mut action = None;
         egui::SidePanel::left("targets")
             .resizable(false)
@@ -303,7 +672,97 @@ impl Tonight {
                     });
                 });
             });
+        self.naming_dialog(ctx, below_menu);
         action
+    }
+
+    /// Asks for the name of a plan, over everything but the menu bar: STOP
+    /// has to stay within reach.
+    fn naming_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        let Some(mut naming) = self.naming.take() else { return };
+        let (mut create, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        let name = naming.name.trim().to_owned();
+        let rename = naming.rename;
+        let own = rename && same_file(&name, &self.plans[self.current].name);
+        let taken = !own && self.name_taken(&name);
+        let screen = ctx.screen_rect().with_min_y(below_menu);
+        let area = egui::Area::new(egui::Id::new("new_plan")).order(egui::Order::Foreground);
+        area.fixed_pos(screen.min).show(ctx, |ui| {
+            ui.allocate_rect(screen, Sense::click_and_drag());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+            let rect = Rect::from_center_size(screen.center(), vec2(360.0, 170.0));
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+                egui::Frame::window(ui.style()).inner_margin(16.0).show(ui, |ui| {
+                    ui.heading(if rename { "Rename plan" } else { "New plan" });
+                    ui.add_space(8.0);
+                    ui.label("Name");
+                    let mut edit = egui::TextEdit::singleline(&mut naming.name)
+                        .desired_width(f32::INFINITY)
+                        .margin(vec2(8.0, 7.0))
+                        .show(ui);
+                    if naming.fresh {
+                        // Typing replaces the text; Enter accepts it.
+                        naming.fresh = false;
+                        edit.response.request_focus();
+                        let end = egui::text::CCursor::new(naming.name.chars().count());
+                        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+                        edit.state.cursor.set_char_range(Some(all));
+                        edit.state.store(ui.ctx(), edit.response.id);
+                    }
+                    create =
+                        edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let (text, color) = match &naming.problem {
+                        _ if taken => ("This name is already in use", AMBER),
+                        Some(problem) => (problem.as_str(), AMBER),
+                        None if rename => ("Its file is renamed too", DIM),
+                        None => ("Your current plan stays in the list", DIM),
+                    };
+                    ui.label(RichText::new(text).size(12.0).color(color));
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ok = !name.is_empty() && !taken;
+                        create |= ui
+                            .add_enabled(ok, primary(if rename { "Rename" } else { "Create" }))
+                            .clicked();
+                        create &= ok;
+                        cancel |= ui.button("Cancel").clicked();
+                    });
+                });
+            });
+        });
+        if create && rename {
+            if let Err(problem) = self.rename_plan(name) {
+                self.naming = Some(Naming { problem: Some(problem), fresh: true, ..naming });
+            }
+        } else if create {
+            self.new_plan(name);
+        } else if !cancel {
+            self.naming = Some(naming);
+        }
+    }
+
+    /// Choosing a plan and making a new one, from the right.
+    fn plan_picker(&mut self, ui: &mut egui::Ui) {
+        if ui.add(egui::Button::new("New Plan").min_size(vec2(80.0, 26.0))).clicked() {
+            let name = self.suggested_name();
+            self.naming = Some(Naming { name, rename: false, problem: None, fresh: true });
+        }
+        if pencil_button(ui).on_hover_text("Rename this plan").clicked() {
+            let name = self.plans[self.current].name.clone();
+            self.naming = Some(Naming { name, rename: true, problem: None, fresh: true });
+        }
+        let mut chosen = self.current;
+        egui::ComboBox::from_id_salt("plans")
+            .width(170.0)
+            .truncate()
+            .selected_text(&self.plans[self.current].name)
+            .show_ui(ui, |ui| {
+                for (i, p) in self.plans.iter().enumerate().rev() {
+                    ui.selectable_value(&mut chosen, i, &p.name);
+                }
+            });
+        ui.label("Select Plan:");
+        self.select_plan(chosen);
     }
 
     fn target_panel(&mut self, ui: &mut egui::Ui, app: &Context) -> Option<Action> {
@@ -477,12 +936,19 @@ impl Tonight {
             });
             return;
         };
+        let (title, darkness, moon) = (n.title(), n.darkness(), n.moon_text());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(22.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.plan_picker(ui);
+            });
+        });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
-            ui.label(RichText::new(n.title()).size(22.0).strong());
-            ui.label(n.darkness());
-            ui.label(RichText::new(n.moon_text()).color(AMBER));
+            ui.label(darkness);
+            ui.label(RichText::new(moon).color(AMBER));
         });
+        self.refresh(app.now); // another plan can bring targets along
         ui.add_space(6.0);
         self.chart(ui, app.now);
         ui.add_space(10.0);
@@ -609,8 +1075,13 @@ impl Tonight {
         let mut drag_to = None;
         let mut remove = None;
         for (i, b) in self.blocks.iter().enumerate() {
+            // A plan from a longer night can reach past this one's edges.
             let rect =
-                Rect::from_x_y_ranges(x_at(b.start) + 1.0..=x_at(b.end) - 1.0, line.y_range());
+                Rect::from_x_y_ranges(x_at(b.start) + 1.0..=x_at(b.end) - 1.0, line.y_range())
+                    .intersect(line);
+            if !rect.is_positive() {
+                continue;
+            }
             let r = ui.interact(rect, ui.id().with(("block", i)), Sense::click_and_drag());
             let grip_at = |x: f32| {
                 let edge = EDGE.min(rect.width() / 4.0);
@@ -775,7 +1246,7 @@ impl Tonight {
                 .on_hover_text("Targets lower than this are marked");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if app.running {
-                    ui.label(RichText::new("The plan is running").color(style::GREEN));
+                    ui.label(RichText::new("The telescope is running a plan").color(style::GREEN));
                     return;
                 }
                 let blocked = match self.blocks.is_empty() {
@@ -935,7 +1406,7 @@ mod tests {
         let choice = b.find("30 s");
         b.drag(choice, choice);
         assert_eq!(b.tonight.targets[0].exposure_s, Some(30));
-        assert_eq!(Tonight::load(&b.tonight.save()).targets, b.tonight.targets);
+        assert_eq!(Tonight::load(&b.tonight.settings(), None).targets, b.tonight.targets);
 
         let extra = |action| match action {
             Action::Start(plan, _) => {
@@ -966,10 +1437,222 @@ mod tests {
             modifiers: Default::default(),
         }]);
         b.frame(vec![Event::Text("\"Trees\" east".into())]);
-        let mut again = Tonight::load(&b.tonight.save());
+        let mut again = Tonight::load(&b.tonight.settings(), None);
         assert_eq!(again.notes, "Dew after 2.\n\"Trees\" east");
         again.refresh(b.now + 86_400); // the next night
         assert_eq!(again.notes, b.tonight.notes);
+    }
+
+    #[test]
+    fn plans_are_named_kept_and_reopened() {
+        let mut b = Bench::new();
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.4));
+        b.tonight.targets[0].exposure_s = Some(10);
+        b.tonight.notes = "first".into();
+        let first = b.tonight.blocks.clone();
+
+        // The suggested name is selected, so typing replaces it.
+        let button = b.find("New Plan");
+        b.drag(button, button);
+        b.frame(vec![Event::Text("Galaxies".into())]);
+        let create = b.find("Create");
+        b.drag(create, create);
+        let t = &b.tonight;
+        assert_eq!(t.plans[t.current].name, "Galaxies");
+        assert!(t.blocks.is_empty() && t.notes.is_empty() && t.naming.is_none());
+        assert_eq!((t.targets.len(), t.targets[0].exposure_s), (2, None));
+
+        // A name can be used only once.
+        b.drag(button, button);
+        b.frame(vec![Event::Text("galaxies".into())]);
+        let create = b.find("Create");
+        b.drag(create, create);
+        assert!(b.tonight.naming.is_some() && b.tonight.plans.len() == 2);
+        let cancel = b.find("Cancel");
+        b.drag(cancel, cancel);
+        assert!(b.tonight.naming.is_none());
+
+        // Back to the first one, although its target has left the list.
+        let row = b.find("M 81");
+        b.drag(row, b.line(0.5));
+        b.tonight.remove(0);
+        let combo = b.find("Galaxies");
+        b.drag(combo, combo);
+        let item = b.find(UNTITLED);
+        b.drag(item, item);
+        let t = &b.tonight;
+        assert_eq!((t.notes.as_str(), t.blocks.len()), ("first", 1));
+        let m31 = &t.targets[t.blocks[0].target];
+        assert_eq!((m31.name.as_str(), m31.exposure_s), ("M 31", Some(10)));
+        assert_eq!((t.blocks[0].start, t.blocks[0].end), (first[0].start, first[0].end));
+
+        // Both survive a restart.
+        let mut again = Tonight::load(&t.settings(), None);
+        assert_eq!((again.current, &again.blocks), (0, &t.blocks));
+        again.select_plan(1);
+        assert_eq!(again.targets[again.blocks[0].target].name, "M 81");
+    }
+
+    #[test]
+    fn older_settings_become_a_plan() {
+        let text = r#"{"noon": 1000000, "notes": "old", "park": false,
+            "targets": [{"name": "M 31", "ra": 0.7, "dec": 41.0, "exposure_s": 30}],
+            "blocks": [[0, 1019800, 1030000]]}"#;
+        let t = Tonight::load(text, None);
+        assert_eq!(t.blocks, [Block { target: 0, start: 1_019_800, end: 1_030_000 }]);
+        assert_eq!((t.notes.as_str(), t.park, t.targets[0].exposure_s), ("old", false, Some(30)));
+        assert_eq!(Tonight::load(&t.settings(), None).blocks, t.blocks);
+        assert_eq!(t.plans[0].name, UNTITLED);
+    }
+
+    #[test]
+    fn each_plan_has_a_file() {
+        let temp = store::tests::Temp::new("plans");
+        let folder = Some(temp.0.clone());
+        let mut b = Bench::new();
+        b.tonight.folder = folder.clone();
+        b.tonight.write_plans().unwrap();
+        assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 0, "nothing to save yet");
+
+        b.tonight.new_plan("Winter: 1/2".into());
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.4));
+        b.tonight.notes = "cold".into();
+        b.tonight.write_plans().unwrap();
+        let path = temp.0.join("Winter_ 1_2.json");
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((&file["name"], &file["notes"]), (&json!("Winter: 1/2"), &json!("cold")));
+        let block = b.tonight.blocks[0];
+        assert_eq!(file["blocks"][0]["start"], json!(clock(block.start)));
+        assert_eq!(file["blocks"][0]["end"], json!(clock(block.end)));
+        assert!(b.tonight.name_taken("winter_ 1_2"), "would be the same file");
+
+        b.tonight.new_plan("Second".into());
+        b.tonight.select_plan(0);
+        let settings = b.tonight.settings();
+        assert!(settings.contains("\"plans\":[]"), "{settings}");
+        let mut again = Tonight::load(&settings, folder.clone());
+        assert_eq!((&again.blocks, again.notes.as_str()), (&b.tonight.blocks, "cold"));
+        assert_eq!(again.plans.iter().map(|p| &p.name).collect::<Vec<_>>().len(), 2);
+
+        // A plan that cannot be written stays in the settings.
+        let blocker = temp.0.join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        again.folder = Some(blocker);
+        again.notes = "changed".into();
+        assert!(again.write_plans().is_err());
+        assert_eq!(Tonight::load(&again.settings(), folder).notes, "changed");
+    }
+
+    #[test]
+    fn targets_have_a_file() {
+        let temp = store::tests::Temp::new("targets");
+        let folder = Some(temp.0.clone());
+        let path = temp.0.join("My Targets.json");
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let mut t = Tonight::load("", folder.clone());
+        t.write_files().unwrap();
+        assert!(!path.exists(), "nothing to save yet");
+        assert!(t.name_taken("my targets"), "a plan would overwrite the list");
+
+        // From the settings of an earlier version.
+        let old = r#"{"targets": [{"name": "M 31", "ra": 0.7, "dec": 41.0, "color": 2}]}"#;
+        let mut t = Tonight::load(old, folder.clone());
+        t.write_files().unwrap();
+        assert_eq!(read(), json!([{"name": "M 31", "ra": 0.7, "dec": 41.0, "color": 2}]));
+        assert!(t.settings().contains("\"targets\":[]"));
+        t.add("M 81".into(), 9.926, 69.07);
+        assert_eq!(read().as_array().unwrap().len(), 2, "saved at once");
+
+        // The file had another name at first.
+        let first = temp.0.join("My Targets.txt");
+        std::fs::rename(&path, &first).unwrap();
+        let t = Tonight::load(&t.settings(), folder.clone());
+        assert!(path.exists() && !first.exists() && t.targets.len() == 2);
+        assert_eq!(t.plans.len(), 1, "it is not a plan");
+
+        // Edited by hand: a new property, a bare target and an unfinished one.
+        let mut edited = read();
+        edited[0]["magnitude"] = json!(3.4);
+        edited.as_array_mut().unwrap().push(json!({"name": "M 42", "ra": 5.588, "dec": -5.39}));
+        edited.as_array_mut().unwrap().push(json!({"name": "later"}));
+        std::fs::write(&path, edited.to_string()).unwrap();
+        let mut t = Tonight::load(&t.settings(), folder.clone());
+        assert_eq!(t.targets.iter().map(|t| &t.name).collect::<Vec<_>>(), ["M 31", "M 81", "M 42"]);
+        t.remove(1);
+        let now = read();
+        assert_eq!((&now[0]["magnitude"], &now[1]["name"]), (&json!(3.4), &json!("M 42")));
+        assert_eq!(now[2], json!({"name": "later"}));
+
+        // A typing mistake must not cost the user the file or new targets.
+        std::fs::write(&path, "[{\"name\": ").unwrap();
+        let mut t = Tonight::load(&t.settings(), folder.clone());
+        t.add("M 13".into(), 16.695, 36.46);
+        assert!(t.write_files().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{\"name\": ");
+        std::fs::write(&path, now.to_string()).unwrap();
+        let mut t = Tonight::load(&t.settings(), folder);
+        t.write_files().unwrap();
+        assert_eq!((t.targets.len(), read().as_array().unwrap().len()), (3, 4));
+    }
+
+    #[test]
+    fn renaming_a_plan_renames_its_file() {
+        let temp = store::tests::Temp::new("rename");
+        let files = || {
+            let names = std::fs::read_dir(&temp.0).unwrap();
+            let mut names: Vec<_> =
+                names.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        let mut b = Bench::new();
+        b.tonight.folder = Some(temp.0.clone());
+        b.tonight.new_plan("Other".into());
+        b.tonight.new_plan("First".into());
+        b.tonight.notes = "cold".into();
+        let pencil = b.find("New Plan") - vec2(62.0, 0.0);
+        let rename = |b: &mut Bench, name: &str| {
+            b.drag(pencil, pencil);
+            assert!(b.tonight.naming.as_ref().is_some_and(|n| n.rename));
+            b.frame(vec![Event::Text(name.into())]);
+            let button = b.find("Rename");
+            b.drag(button, button);
+        };
+
+        rename(&mut b, "Better");
+        assert!(b.tonight.naming.is_none());
+        assert_eq!(files(), ["Better.json", "Other.json"]);
+        // Only upper and lower case differ: the same file, but not taken.
+        rename(&mut b, "BETTER");
+        assert_eq!(files(), ["BETTER.json", "Other.json"]);
+
+        rename(&mut b, "other");
+        assert!(b.tonight.naming.is_some(), "the name is taken");
+        let cancel = b.find("Cancel");
+        b.drag(cancel, cancel);
+        assert_eq!(files(), ["BETTER.json", "Other.json"]);
+
+        std::fs::remove_file(temp.0.join("BETTER.json")).unwrap();
+        rename(&mut b, "Again");
+        assert_eq!(files(), ["Again.json", "Other.json"]);
+        let again = Tonight::load(&b.tonight.settings(), Some(temp.0.clone()));
+        assert_eq!(again.plans[again.current].name, "Again");
+        assert_eq!((again.plans.len(), again.notes.as_str()), (2, "cold"));
+    }
+
+    #[test]
+    fn times_of_day() {
+        for (seconds, text) in
+            [(0, "12:00"), (27_000, "19:30"), (43_200, "00:00"), (68_400, "07:00")]
+        {
+            assert_eq!(time_of_day(seconds), text);
+            assert_eq!(after_noon(&json!(text)), Some(seconds));
+        }
+        assert_eq!(after_noon(&json!(27_000)), Some(27_000));
+        assert_eq!(after_noon(&json!("25:00")), None);
     }
 
     #[test]
@@ -983,20 +1666,20 @@ mod tests {
     }
 
     #[test]
-    fn survives_a_restart_but_not_the_next_day() {
+    fn survives_a_restart_and_moves_to_the_next_night() {
         let mut b = Bench::new();
         let row = b.find("M 81");
         b.drag(row, b.line(0.4));
-        let mut again = Tonight::load(&b.tonight.save());
+        let mut again = Tonight::load(&b.tonight.settings(), None);
         assert_eq!((&again.targets, &again.blocks), (&b.tonight.targets, &b.tonight.blocks));
         again.refresh(b.now + 60);
         assert_eq!(again.blocks.len(), 1);
         again.refresh(b.now + 86_400);
-        assert!(again.blocks.is_empty() && again.targets.len() == 2);
+        assert_eq!(again.blocks[0].start, b.tonight.blocks[0].start + 86_400);
         again.remove(0);
         assert_eq!(again.targets[0].name, "M 81");
         // Damaged settings are not fatal.
-        assert!(Tonight::load("{\"targets\": 3, \"blocks\": [[9, 1, 2]]").targets.is_empty());
+        assert!(Tonight::load("{\"targets\": 3, \"blocks\": [[9, 1, 2]]", None).targets.is_empty());
     }
 
     #[test]
