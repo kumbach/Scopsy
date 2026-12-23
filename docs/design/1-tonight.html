@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tonight</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Ubuntu:wght@400;500;700&display=swap">
+<style>
+body{margin:0;background:#1b1b1b}
+a{color:#d8d8d8;text-decoration:none}a:hover{color:#ffffff}
+button,input{font:inherit}
+.plan{border-collapse:separate;border-spacing:0;overflow:clip}
+.plan tbody tr:last-child td,.plan tbody tr:last-child th{border-bottom:0}
+</style>
+</helmet>
+<div style="min-height:850px;box-sizing:border-box;display:flex;flex-direction:column;background:#1b1b1b;color:#d8d8d8;font-family:Ubuntu,system-ui,sans-serif;font-size:15px;line-height:1.4">
+  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;padding:8px 12px;background:#282828;border-bottom:1px solid #3a3a3a">
+    <a href="Main.dc.html" aria-current="page" style="padding:9px 16px;border-radius:4px;background:#1f5fb4;color:#ffffff;font-weight:500">Tonight</a>
+    <a href="Live.dc.html" style="padding:9px 16px;border-radius:4px">Live view</a>
+    <a href="Scope.dc.html" style="padding:9px 16px;border-radius:4px">At the scope</a>
+    <a href="Overnight.dc.html" style="padding:9px 16px;border-radius:4px">Overnight</a>
+    <button type="button" style="height:40px;padding:0 16px;border:0;border-radius:4px;background:transparent;color:#d8d8d8">Files</button>
+    <span style="margin-left:auto;padding-right:12px;color:#b4b4b4">Seestar S50 Pro, battery 81%</span>
+    <button type="button" style="height:40px;padding:0 26px;border:0;border-radius:4px;background:#b02a2a;color:#ffffff;font-weight:700;letter-spacing:.04em">STOP</button>
+  </div>
+
+  <div style="flex:1;display:flex;flex-wrap:wrap;align-items:stretch">
+    <div style="flex:1 1 270px;max-width:100%;box-sizing:border-box;padding:16px;background:#242424;display:flex;flex-direction:column;gap:12px">
+      <label for="add" style="font-weight:500;color:#ffffff">Add a target</label>
+      <div style="display:flex;gap:8px">
+        <input id="add" type="text" placeholder="Name, such as M 42" style="flex:1;min-width:0;height:40px;box-sizing:border-box;padding:0 10px;border:1px solid #6a6a6a;border-radius:4px;background:#111111;color:#ffffff">
+        <button type="button" style="height:40px;padding:0 14px;border:0;border-radius:4px;background:#444444;color:#ffffff">Add</button>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:10px">
+        <span style="font-weight:500;color:#ffffff">My targets</span>
+        <span style="font-size:13px;color:#b4b4b4">highest tonight</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px">
+        <sc-for list="{{ targets }}" as="t" hint-placeholder-count="5">
+          <button type="button" onClick="{{ t.pick }}" aria-pressed="{{ t.on }}" style="display:flex;align-items:center;gap:10px;width:100%;min-height:54px;padding:7px 10px;border:0;border-radius:4px;text-align:left;color:#e6e6e6;background:{{ t.bg }}">
+            <span aria-hidden="true" style="width:12px;height:12px;border-radius:2px;flex:none;background:{{ t.color }}"></span>
+            <span style="flex:1;min-width:0"><span style="display:block;font-weight:500">{{ t.name }}</span><span style="display:block;font-size:13px;color:#bcbcbc">{{ t.note }}</span></span>
+            <span style="text-align:right"><span style="display:block">{{ t.max }}</span><span style="display:block;font-size:13px;color:#bcbcbc">{{ t.at }}</span></span>
+          </button>
+        </sc-for>
+      </div>
+      <p style="margin:auto 0 0;font-size:13px;color:#bcbcbc">Click a target to trace it on the chart. Drag it onto the timeline to schedule it.</p>
+    </div>
+
+    <div style="flex:999 1 700px;min-width:0;box-sizing:border-box;padding:16px 20px 14px;display:flex;flex-direction:column;gap:12px">
+      <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 24px">
+        <h1 style="margin:0;font-size:24px;font-weight:500;color:#ffffff">Wednesday night, 23 December</h1>
+        <span>Dark 19:19 to 07:20</span>
+        <span style="color:#f0cf7a">Full Moon, up all night</span>
+      </div>
+
+      <svg viewBox="-36 -8 1044 402" role="img" aria-label="Altitude of each target from 17:00 to 09:00, with the planned blocks underneath" style="display:block;width:100%;height:auto">
+        <rect x="0" y="0" width="1000" height="300" fill="#34373d"></rect>
+        <rect x="104" y="0" width="854" height="300" fill="#23262c"></rect>
+        <rect x="145" y="0" width="751" height="300" fill="#121419"></rect>
+        <rect x="0" y="233" width="1000" height="67" fill="#5a3020" opacity=".35"></rect>
+        <g stroke="#4a4e57" stroke-width="1"><path d="M0 200H1000M0 100H1000M0 0H1000"></path><path d="M0 300H1000" stroke="#8a8a8a"></path></g>
+        <g fill="#c4c4c4" font-size="13" font-family="Ubuntu,sans-serif" text-anchor="end"><text x="-7" y="304">0°</text><text x="-7" y="204">30°</text><text x="-7" y="104">60°</text><text x="-7" y="10">90°</text></g>
+        <text x="80" y="291" fill="#dba78f" font-size="13" font-family="Ubuntu,sans-serif">Below 20°</text>
+        <polyline fill="none" stroke="#f0cf7a" stroke-width="1.5" stroke-dasharray="3 5" points="0,293 62,271 125,246 188,219 250,191 312,162 375,135 438,111 500,95 562,90 625,99 688,119 750,144 812,173 875,201 938,230 1000,257"></polyline>
+        <text x="560" y="82" fill="#f0cf7a" font-size="13" font-family="Ubuntu,sans-serif" text-anchor="middle">Moon</text>
+        <polyline fill="none" stroke="#b9b9b9" stroke-width="{{ w.ic }}" opacity="{{ o.ic }}" points="146,300 188,280 229,261 271,243 312,226 354,212 396,200 438,192 479,187 521,187 562,190 604,198 646,209 688,223 729,239 771,256 812,275 854,295"></polyline>
+        <polyline fill="none" stroke="#9f9fd8" stroke-width="{{ w.m42 }}" opacity="{{ o.m42 }}" points="167,295 208,276 250,257 292,241 333,226 375,213 417,204 458,198 500,196 542,198 583,204 625,214 667,226 708,241 750,258 792,276 833,295"></polyline>
+        <polyline fill="none" stroke="#6fb1ff" stroke-width="{{ w.m31 }}" opacity="{{ o.m31 }}" points="0,111 42,91 83,72 125,55 167,43 188,40 208,41 250,50 292,65 333,84 375,103 417,123 458,143 500,162 542,181 583,199 625,215 667,231 708,245 750,257 792,267 833,275 875,280 917,283 1000,281"></polyline>
+        <polyline fill="none" stroke="#ff9d76" stroke-width="{{ w.ros }}" opacity="{{ o.ros }}" points="146,305 188,285 229,265 271,246 312,227 354,209 396,194 438,180 479,170 521,164 562,162 604,165 646,172 688,183 729,197 771,213 812,231 854,250 896,269 938,289 958,299"></polyline>
+        <polyline fill="none" stroke="#8fd694" stroke-width="{{ w.m81 }}" opacity="{{ o.m81 }}" points="0,192 62,191 125,187 188,181 250,171 312,158 375,144 438,127 500,110 562,92 604,80 646,69 688,60 729,54 771,51 812,54 854,60 896,69 938,80 1000,98"></polyline>
+        <g font-size="14" font-weight="500" font-family="Ubuntu,sans-serif"><text x="222" y="34" fill="#6fb1ff">M 31</text><text x="640" y="160" fill="#ff9d76">Rosette</text><text x="782" y="42" fill="#8fd694">M 81</text></g>
+        <g font-size="14" font-weight="500" font-family="Ubuntu,sans-serif" fill="#101010">
+          <rect x="146" y="310" width="186" height="38" rx="3" fill="#6fb1ff"></rect><text x="156" y="334">M 31, 3 h</text>
+          <rect x="334" y="310" width="269" height="38" rx="3" fill="#ff9d76"></rect><text x="344" y="334">Rosette, 4 h 20 min</text>
+          <rect x="605" y="310" width="286" height="38" rx="3" fill="#8fd694"></rect><text x="615" y="334">M 81, 4 h 35 min</text>
+        </g>
+        <g fill="#c4c4c4" font-size="13" font-family="Ubuntu,sans-serif" text-anchor="middle"><text x="62" y="370">18:00</text><text x="187" y="370">20:00</text><text x="312" y="370">22:00</text><text x="437" y="370">00:00</text><text x="562" y="370">02:00</text><text x="687" y="370">04:00</text><text x="812" y="370">06:00</text><text x="937" y="370">08:00</text></g>
+      </svg>
+
+      <div style="overflow-x:auto">
+      <table class="plan" style="width:100%;min-width:640px;background:#242424;border-radius:4px;text-align:left">
+        <thead><tr>
+          <th scope="col" style="width:22%;padding:9px 14px;font-weight:500;color:#bcbcbc;border-bottom:1px solid #484848">Target</th>
+          <th scope="col" style="width:20%;padding:9px 14px;font-weight:500;color:#bcbcbc;border-bottom:1px solid #484848">Time</th>
+          <th scope="col" style="width:16%;padding:9px 14px;font-weight:500;color:#bcbcbc;border-bottom:1px solid #484848">Altitude</th>
+          <th scope="col" style="width:22%;padding:9px 14px;font-weight:500;color:#bcbcbc;border-bottom:1px solid #484848">Moon distance</th>
+          <th scope="col" style="width:20%;padding:9px 14px;font-weight:500;color:#bcbcbc;border-bottom:1px solid #484848">Filter</th>
+        </tr></thead>
+        <tbody>
+        <tr>
+          <th scope="row" style="padding:10px 14px;font-weight:500;color:#6fb1ff;border-bottom:1px solid #383838">M 31</th>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">19:20 to 22:20</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">65° to 78°</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">69°</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">None</td>
+        </tr>
+        <tr>
+          <th scope="row" style="padding:10px 14px;font-weight:500;color:#ff9d76;border-bottom:1px solid #383838">Rosette</th>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">22:20 to 02:40</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">25° to 41°</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838;color:#f0cf7a">19°, very close</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">Light pollution</td>
+        </tr>
+        <tr>
+          <th scope="row" style="padding:10px 14px;font-weight:500;color:#8fd694;border-bottom:1px solid #383838">M 81</th>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">02:40 to 07:15</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">66° to 75°</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">57°</td>
+          <td style="padding:10px 14px;border-bottom:1px solid #383838">None</td>
+        </tr>
+        </tbody>
+      </table>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px 24px;margin-top:auto">
+        <label style="display:flex;align-items:center;gap:8px;min-height:44px"><input type="checkbox" checked style="width:18px;height:18px;accent-color:#2d7deb">Refocus on each target</label>
+        <label style="display:flex;align-items:center;gap:8px;min-height:44px"><input type="checkbox" checked style="width:18px;height:18px;accent-color:#2d7deb">Park when finished</label>
+        <button type="button" style="margin-left:auto;height:44px;padding:0 22px;border:0;border-radius:4px;background:#1f5fb4;color:#ffffff;font-weight:500">Start this plan</button>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1400,"height":850}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { sel: null }; }
+  renderVals() {
+    const sel = this.state.sel;
+    const list = [
+      ['m31', 'M 31', 'Planned', '78°', '20:00', '#6fb1ff'],
+      ['ros', 'Rosette', 'Planned', '41°', '02:00', '#ff9d76'],
+      ['m81', 'M 81', 'Planned', '75°', '05:20', '#8fd694'],
+      ['ic', 'IC 434', 'Not planned', '34°', '01:00', '#b9b9b9'],
+      ['m42', 'M 42', 'Not planned', '31°', '01:00', '#9f9fd8']
+    ];
+    const w = {}, o = {};
+    const targets = list.map(([id, name, note, max, at, color]) => {
+      const planned = note === 'Planned', on = sel === id;
+      w[id] = on ? 5 : planned ? 3 : 1.5;
+      o[id] = sel ? (on ? 1 : 0.3) : planned ? 1 : 0.6;
+      return { name, note, max, at, color, on, bg: on ? '#1d4778' : 'transparent',
+        pick: () => this.setState({ sel: on ? null : id }) };
+    });
+    return { targets, w, o };
+  }
+}
+</script>
+</body>
+</html>

@@ -2,6 +2,9 @@
 //!
 //! It covers the common commands and sends plausible events, based on
 //! seestarpy's documentation. It is NOT a faithful copy of the firmware.
+//!
+//! With `-- --fast`, a plan starts at once and each of its minutes takes a
+//! second.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -29,6 +32,9 @@ struct Scope {
     heater: bool,
     /// Bumped to cancel whatever is in progress.
     job: u64,
+    /// The loaded plan, and a number bumped to cancel it.
+    plan: Option<Value>,
+    plan_job: u64,
 }
 
 type Shared = Arc<Mutex<Scope>>;
@@ -154,7 +160,37 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
                     view["target_ra_dec"] = json!([ra, dec]);
                 }
             }
-            json!({"View": view, "FocuserMove": {"position": s.focus}})
+            let mut state = json!({"View": view, "FocuserMove": {"position": s.focus}});
+            if let Some(plan) = &s.plan {
+                state["ViewPlan"] = plan.clone();
+            }
+            state
+        }
+        "get_user_location" => json!([-113.5, 53.5]), // longitude first
+        "set_view_plan" => {
+            let list = p["list"].as_array().cloned().unwrap_or_default();
+            let valid = |t: &Value| {
+                t["target_ra_dec"][0].as_f64().is_some_and(|ra| (0.0..24.0).contains(&ra))
+                    && t["target_ra_dec"][1].as_f64().is_some()
+                    && t["start_min"].is_u64()
+                    && t["duration_min"].as_u64().is_some_and(|d| d > 0)
+            };
+            if list.is_empty() || !list.iter().all(valid) {
+                return Err((109, "unexpected param".into()));
+            }
+            s.plan = Some(json!({"state": "working", "lapse_ms": 0, "plan": p}));
+            s.plan_job += 1;
+            let (job, shared, clients) = (s.plan_job, shared.clone(), clients.clone());
+            let park = p["viewplan_gohome"].as_bool().unwrap_or(false);
+            thread::spawn(move || run_plan(job, list, park, &shared, &clients));
+            json!(0)
+        }
+        "stop_func" if p["name"] == "ViewPlan" => {
+            s.plan_job += 1;
+            if let Some(plan) = &mut s.plan {
+                plan["state"] = json!("cancel");
+            }
+            json!(0)
         }
         "get_setting" => json!({
             "exp_ms": {"stack_l": s.exposure_ms}, "heater_enable": s.heater,
@@ -298,6 +334,58 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         | "pi_shutdown" => json!(0),
         _ => return Err((103, "method not found".into())),
     })
+}
+
+/// Work through a plan by giving the ordinary commands at the right times.
+/// Stopping only the view does not end it: the next target still starts.
+fn run_plan(job: u64, list: Vec<Value>, park: bool, scope: &Shared, clients: &Clients) {
+    let fast = std::env::args().any(|a| a == "--fast");
+    let midnight = chrono::Local::now().date_naive();
+    let now = || {
+        let since = chrono::Local::now().naive_local() - midnight.and_time(Default::default());
+        since.num_seconds()
+    };
+    // Sleep, unless the plan is cancelled.
+    let wait = |seconds: i64| {
+        for _ in 0..seconds.max(0) * 2 {
+            thread::sleep(Duration::from_millis(500));
+            if scope.lock().unwrap().plan_job != job {
+                return false;
+            }
+        }
+        scope.lock().unwrap().plan_job == job
+    };
+    let state = |s: &str| emit(clients, json!({"Event": "ViewPlan", "state": s, "lapse_ms": 1}));
+    let give = |method: &str, params: Value| {
+        println!("  plan: {method} {params}");
+        let _ = handle(method, &params, scope, clients);
+    };
+    state("working");
+    for t in &list {
+        let (start, minutes) = (t["start_min"].as_i64().unwrap(), t["duration_min"].as_i64().unwrap());
+        // A start in the past begins at once, but keeps its end.
+        let end = if fast { now() + minutes.max(8) } else { (start + minutes) * 60 };
+        if !fast && !wait(start * 60 - now()) {
+            return state("cancel");
+        }
+        give("iscope_start_view", t.clone());
+        if !wait(6) {
+            return state("cancel");
+        }
+        give("iscope_start_stack", json!({"restart": true}));
+        if !wait(end - now()) {
+            return state("cancel");
+        }
+        give("iscope_stop_view", json!({}));
+    }
+    if park {
+        let eq_mode = scope.lock().unwrap().eq_mode;
+        give("scope_park", json!({"equ_mode": eq_mode}));
+    }
+    if let Some(plan) = &mut scope.lock().unwrap().plan {
+        plan["state"] = json!("complete");
+    }
+    state("complete");
 }
 
 /// 2 MB of nothing for any path, slowly enough to see progress.

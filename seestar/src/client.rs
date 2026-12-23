@@ -281,7 +281,9 @@ impl Inner {
             Err(Error::Timeout(msg["method"].as_str().unwrap_or_default().into()))
         })?;
 
-        stream.set_read_timeout(None)?;
+        // On the handle that reads: Windows keeps this setting per handle, so
+        // clearing it on `stream` would leave the reader timing out when idle.
+        lines.stream.set_read_timeout(None)?;
         let (sealer, opener) = session.unzip();
         let pending = Arc::new(Mutex::new(Pending::default()));
         self.subscribers.publish(Notice::Connected);

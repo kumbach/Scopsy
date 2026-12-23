@@ -20,6 +20,10 @@ pub enum Msg {
     Connected(u64, Box<Ready>),
     ConnectFailed(u64, seestar::Error),
     Resolved(String, Result<(f64, f64), String>),
+    /// Coordinates of a target to add to the night's list.
+    FoundTarget(String, Result<(f64, f64), String>),
+    /// Latitude and longitude, if the telescope knows them.
+    Location(u64, Option<(f64, f64)>),
     Status(u64, Box<Status>),
     Notice(u64, Notice),
     /// A command finished. `op` is set for the long, exclusive ones.
@@ -80,11 +84,14 @@ pub fn find(out: &Outbox) {
     });
 }
 
-pub fn resolve(name: String, out: &Outbox) {
+/// What [`Msg::Resolved`] and [`Msg::FoundTarget`] have in common.
+type Answer = fn(String, Result<(f64, f64), String>) -> Msg;
+
+pub fn resolve(name: String, out: &Outbox, answer: Answer) {
     let out = out.clone();
     thread::spawn(move || {
         let result = seestar::plan::resolve_name(&name).map_err(|e| e.to_string());
-        out.send(Msg::Resolved(name, result));
+        out.send(answer(name, result));
     });
 }
 
@@ -180,6 +187,13 @@ impl Session {
         });
     }
 
+    pub fn load_location(&self) {
+        let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
+        thread::spawn(move || {
+            out.send(Msg::Location(id, scope.location().ok().flatten()));
+        });
+    }
+
     pub fn load_folders(&self) {
         let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
         thread::spawn(move || {
@@ -256,6 +270,35 @@ mod tests {
         assert_eq!(local_name("../x"), "_x");
         assert_eq!(local_name(".."), "seestar");
         assert_eq!(local_name("a:b?"), "a_b_");
+    }
+
+    /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn a_plan_runs_to_its_end_and_parks() {
+        use seestar::plan::{schedule, Slot};
+        let scope = Seestar::connect_with("127.0.0.1", Options::default()).unwrap();
+        let slot = |name, start| Slot { name, ra: 1.0, dec: 50.0, start, lp_filter: false };
+        let slots = [slot("first", "22:00"), slot("second", "22:08")];
+        let mut plan = schedule("test", &slots, "22:16").unwrap();
+        plan.park_at_end = Some(true);
+        scope.set_view_plan(&plan).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..100 {
+            let status = scope.status().unwrap();
+            if let Some(name) = status.target_name.filter(|n| !seen.contains(n)) {
+                seen.push(name);
+            }
+            if status.plan_state.as_deref() == Some("complete") {
+                break;
+            }
+            assert_eq!(status.plan_state.as_deref(), Some("working"));
+            thread::sleep(Duration::from_millis(400));
+        }
+        assert_eq!(seen, ["first", "second"]);
+        thread::sleep(Duration::from_secs(4));
+        let status = scope.status().unwrap();
+        assert_eq!((status.plan_state.as_deref(), status.parked), (Some("complete"), Some(true)));
     }
 
     /// Run `cargo run -p seestar --example simulator` first.

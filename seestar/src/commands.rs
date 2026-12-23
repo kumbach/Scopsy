@@ -131,9 +131,12 @@ impl Seestar {
 
     /// Set the telescope's clock from this computer's local time and zone.
     pub fn pi_set_time_now(&self) -> Result<Value> {
-        let zone = iana_time_zone::get_timezone()
-            .map_err(|e| invalid(format!("could not determine the local time zone: {e}")))?;
         let now = chrono::Local::now();
+        let zone = zone_name(
+            iana_time_zone::get_timezone().ok(),
+            chrono::Offset::fix(now.offset()).local_minus_utc(),
+        )
+        .ok_or_else(|| invalid("could not determine the local time zone"))?;
         self.call(
             "pi_set_time",
             json!([{
@@ -269,5 +272,34 @@ impl Seestar {
             .filter(|(k, _)| k.starts_with("can_"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect())
+    }
+}
+
+/// The time zone to tell the telescope. Windows can be in a zone too new to
+/// have a known name ("Alberta Standard Time" in 2026 gives `Etc/Unknown`), so
+/// fall back to the offset in use. Those names count westward: UTC-6 is
+/// `Etc/GMT+6`.
+fn zone_name(name: Option<String>, offset_seconds: i32) -> Option<String> {
+    match name {
+        Some(name) if !name.is_empty() && name != "Etc/Unknown" => Some(name),
+        _ if offset_seconds == 0 => Some("Etc/GMT".into()),
+        _ if offset_seconds % 3600 == 0 => Some(format!("Etc/GMT{:+}", -offset_seconds / 3600)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_zones_become_offsets() {
+        let zone = |name: &str, hours: f64| zone_name(Some(name.into()), (hours * 3600.0) as i32);
+        assert_eq!(zone("Europe/Vienna", 1.0).as_deref(), Some("Europe/Vienna"));
+        assert_eq!(zone("Etc/Unknown", -6.0).as_deref(), Some("Etc/GMT+6"));
+        assert_eq!(zone("Etc/Unknown", 10.0).as_deref(), Some("Etc/GMT-10"));
+        assert_eq!(zone("Etc/Unknown", 0.0).as_deref(), Some("Etc/GMT"));
+        assert_eq!(zone("Etc/Unknown", 5.5), None);
+        assert_eq!(zone_name(None, 3600).as_deref(), Some("Etc/GMT-1"));
     }
 }

@@ -5,6 +5,13 @@ use eframe::egui::{self, Color32, RichText};
 pub const PANEL_BG: Color32 = Color32::from_gray(40);
 pub const PANEL_TEXT: Color32 = Color32::from_gray(210);
 pub const IMAGE_BG: Color32 = Color32::from_gray(20);
+/// The newer screens: background, and panels on it.
+pub const SCREEN_BG: Color32 = Color32::from_gray(27);
+pub const SIDE_BG: Color32 = Color32::from_gray(36);
+/// Warnings, and the Moon.
+pub const AMBER: Color32 = Color32::from_rgb(240, 207, 122);
+/// The screen being shown.
+pub const TAB: Color32 = Color32::from_rgb(31, 95, 180);
 pub const BLUE: Color32 = Color32::from_rgb(45, 125, 235);
 pub const RED: Color32 = Color32::from_rgb(255, 110, 110);
 pub const GREEN: Color32 = Color32::from_rgb(110, 200, 120);

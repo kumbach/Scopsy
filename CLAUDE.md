@@ -1,0 +1,34 @@
+# Scopsy
+
+Windows desktop app (Rust, egui/eframe 0.29) that controls a ZWO Seestar S50 Pro
+over the local network. Companion to github.com/kumbach/fitsy; same visual family.
+
+## Layout
+- `src/app.rs` window and state, `session.rs` connection threads and messages,
+  `live.rs` image stream, `sky.rs` coordinates, Sun and Moon, `style.rs` look,
+  `night.rs` one night and its plan (no drawing), `tonight.rs` the Tonight screen
+- `seestar/` control library, a port of seestarpy (GPL-3.0-only, so the app is too;
+  don't copy this code into MIT-licensed Fitsy)
+
+## Commands
+- `cargo test --workspace`
+- `cargo clippy --workspace --all-targets`
+- `cargo run --release -p seestar --example simulator`, then `cargo run --release`
+  and connect to 127.0.0.1. The simulator only approximates the firmware.
+- `cargo run --release -p seestar --example seestar -- probe` reads from the real
+  telescope and never moves it
+
+## Rules
+- Never block the UI thread. Requests go through `Session::run` and come back as `Msg`.
+- Never resend a command that may move the telescope after a lost connection.
+- Moving and focusing stay locked while stacking. STOP is always visible.
+- Slews near the Sun need confirmation.
+- Never commit, print or read out `seestar.pem` (gitignored). The one exception is
+  `seestar/tests/data/test_key.pem`, a throwaway key.
+- Don't move the real telescope unless the user asks for that action.
+- RA is in decimal hours, Dec in degrees, everywhere in the library.
+
+## Status
+- Tested against the original Python and the simulator. When this was written, it had
+  not been confirmed working with a real telescope or as a Windows build. Ask the user.
+- The Tonight screen is built. Next: the other screens in `docs/design/README.md`.

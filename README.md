@@ -28,9 +28,16 @@ cargo run --release
 To try it indoors, run `cargo run --release -p seestar --example simulator` in
 another terminal and connect to `127.0.0.1`.
 
+## Plan a night
+
+**Tonight** shows how high your targets get between sunset and sunrise. Add targets,
+drag them onto the chart, adjust the blocks underneath, and press **Start this
+plan**. The telescope then works through the plan by itself, even if the app closes.
+Set exposure and gain in **Live view** first. Not yet tried with a real telescope.
+
 ## Good to know
 
-- **STOP** ends slewing, focusing, alignment and stacking. Whether the firmware
+- **STOP** ends a plan, slewing, focusing, alignment and stacking. Whether the firmware
   lets it interrupt opening or parking the arm is not known.
 - Moving and focusing are locked while stacking. Stop stacking first.
 - A direction button moves the telescope for up to a second after release.

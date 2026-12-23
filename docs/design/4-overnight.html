@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Overnight</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Ubuntu:wght@400;500;700&display=swap">
+<style>
+body{margin:0;background:#121212}
+a{color:#d8d8d8;text-decoration:none}a:hover{color:#ffffff}
+button{font:inherit}
+</style>
+</helmet>
+<div style="min-height:850px;box-sizing:border-box;display:flex;flex-direction:column;background:#121212;color:#d8d8d8;font-family:Ubuntu,system-ui,sans-serif;font-size:17px;line-height:1.4">
+  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;padding:8px 12px;background:#282828;border-bottom:1px solid #3a3a3a;font-size:15px">
+    <a href="Main.dc.html" style="padding:9px 16px;border-radius:4px">Tonight</a>
+    <a href="Live.dc.html" style="padding:9px 16px;border-radius:4px">Live view</a>
+    <a href="Scope.dc.html" style="padding:9px 16px;border-radius:4px">At the scope</a>
+    <a href="Overnight.dc.html" aria-current="page" style="padding:9px 16px;border-radius:4px;background:#1f5fb4;color:#ffffff;font-weight:500">Overnight</a>
+    <button type="button" style="height:40px;padding:0 16px;border:0;border-radius:4px;background:transparent;color:#d8d8d8">Files</button>
+    <span style="margin-left:auto;padding-right:12px;color:#b4b4b4">Seestar S50 Pro, battery 52%</span>
+    <button type="button" style="height:40px;padding:0 26px;border:0;border-radius:4px;background:#b02a2a;color:#ffffff;font-weight:700;letter-spacing:.04em">STOP</button>
+  </div>
+
+  <div style="flex:1;display:flex;flex-wrap:wrap;gap:36px 56px;padding:36px 48px 20px;align-items:flex-start">
+    <img src="/_blob/e03c03be09ec243053475147acf058c3" alt="Latest stacked image, from the simulator" style="display:block;width:270px;height:auto">
+    <div style="flex:2 1 440px;display:flex;flex-direction:column;gap:22px">
+      <div>
+        <span style="display:block;font-size:22px;color:#8fd694">All good. Stacking M 81</span>
+        <h1 style="margin:4px 0 0;font-size:104px;line-height:1.05;font-weight:400;color:#ffffff">46 min</h1>
+        <span style="font-size:22px;color:#c4c4c4">of 4 h 35 min, until 07:15</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:20px 44px">
+        <span><span style="display:block;color:#bcbcbc">Frames kept</span><span style="font-size:34px;color:#ffffff">46</span></span>
+        <span><span style="display:block;color:#bcbcbc">Dropped</span><span style="font-size:34px;color:#ffffff">1</span></span>
+        <span><span style="display:block;color:#bcbcbc">Altitude</span><span style="font-size:34px;color:#ffffff">71°</span></span>
+        <span><span style="display:block;color:#bcbcbc">Battery</span><span style="font-size:34px;color:#ffffff">52%</span></span>
+      </div>
+    </div>
+    <div style="flex:1 1 320px;display:flex;flex-direction:column;gap:28px">
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <h2 style="margin:0;font-size:19px;font-weight:500;color:#ffffff">While you were away</h2>
+        <div><span style="color:#8fd694">M 31 finished</span><span style="display:block;color:#c4c4c4">168 frames, 2 h 48 min</span></div>
+        <div><span style="color:#8fd694">Rosette finished</span><span style="display:block;color:#c4c4c4">231 frames, 3 h 51 min</span></div>
+        <div><span style="color:#f0cf7a">01:12, 9 frames dropped in a row</span><span style="display:block;color:#c4c4c4">Recovered by itself at 01:21</span></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px">
+        <h2 style="margin:0 0 6px;font-size:19px;font-weight:500;color:#ffffff">Wake me if</h2>
+        <label style="display:flex;align-items:center;gap:12px;min-height:44px"><input type="checkbox" checked style="width:20px;height:20px;accent-color:#2d7deb">Frames keep being dropped</label>
+        <label style="display:flex;align-items:center;gap:12px;min-height:44px"><input type="checkbox" checked style="width:20px;height:20px;accent-color:#2d7deb">The connection is lost</label>
+        <label style="display:flex;align-items:center;gap:12px;min-height:44px"><input type="checkbox" checked style="width:20px;height:20px;accent-color:#2d7deb">The battery falls below 20%</label>
+        <label style="display:flex;align-items:center;gap:12px;min-height:44px"><input type="checkbox" style="width:20px;height:20px;accent-color:#2d7deb">The plan finishes</label>
+      </div>
+    </div>
+  </div>
+
+  <div style="padding:0 48px 24px">
+    <svg viewBox="140 0 760 86" role="img" aria-label="Tonight's plan. M 31 and Rosette are finished, M 81 is running at 03:30." style="display:block;width:100%;height:auto">
+      <g font-size="11" font-weight="500" font-family="Ubuntu,sans-serif">
+        <rect x="146" y="22" width="186" height="30" rx="2" fill="#2a4a6c"></rect><text x="154" y="41" fill="#d5e7ff">M 31, done</text>
+        <rect x="334" y="22" width="269" height="30" rx="2" fill="#6b3f2d"></rect><text x="342" y="41" fill="#ffe3d7">Rosette, done</text>
+        <rect x="605" y="22" width="286" height="30" rx="2" fill="#3b5e3e"></rect><rect x="605" y="22" width="51" height="30" rx="2" fill="#8fd694"></rect><text x="664" y="41" fill="#ddf5df">M 81</text>
+      </g>
+      <path d="M656 16V58" stroke="#ffffff" stroke-width="2"></path>
+      <text x="656" y="11" fill="#ffffff" font-size="11" font-family="Ubuntu,sans-serif" text-anchor="middle">Now 03:30</text>
+      <g fill="#c4c4c4" font-size="10" font-family="Ubuntu,sans-serif" text-anchor="middle"><text x="187" y="72">20:00</text><text x="312" y="72">22:00</text><text x="437" y="72">00:00</text><text x="562" y="72">02:00</text><text x="687" y="72">04:00</text><text x="812" y="72">06:00</text></g>
+    </svg>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1400,"height":850}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

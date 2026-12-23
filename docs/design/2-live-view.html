@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Live view</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Ubuntu:wght@400;500;700&display=swap">
+<style>
+body{margin:0;background:#1b1b1b}
+a{color:#d8d8d8;text-decoration:none}a:hover{color:#ffffff}
+button,input,select{font:inherit}
+button:disabled{background:#303030 !important;color:#949494 !important}
+</style>
+</helmet>
+<div style="min-height:850px;box-sizing:border-box;display:flex;flex-direction:column;background:#1b1b1b;color:#d8d8d8;font-family:Ubuntu,system-ui,sans-serif;font-size:15px;line-height:1.4">
+  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;padding:8px 12px;background:#282828;border-bottom:1px solid #3a3a3a">
+    <a href="Main.dc.html" style="padding:9px 16px;border-radius:4px">Tonight</a>
+    <a href="Live.dc.html" aria-current="page" style="padding:9px 16px;border-radius:4px;background:#1f5fb4;color:#ffffff;font-weight:500">Live view</a>
+    <a href="Scope.dc.html" style="padding:9px 16px;border-radius:4px">At the scope</a>
+    <a href="Overnight.dc.html" style="padding:9px 16px;border-radius:4px">Overnight</a>
+    <button type="button" style="height:40px;padding:0 16px;border:0;border-radius:4px;background:transparent;color:#d8d8d8">Files</button>
+    <span style="margin-left:auto;padding-right:12px;color:#b4b4b4">Seestar S50 Pro, battery 74%</span>
+    <button type="button" style="height:40px;padding:0 26px;border:0;border-radius:4px;background:#b02a2a;color:#ffffff;font-weight:700;letter-spacing:.04em">STOP</button>
+  </div>
+
+  <div style="flex:1;display:flex;flex-wrap:wrap;align-items:stretch">
+    <div style="flex:1 1 280px;max-width:100%;box-sizing:border-box;padding:16px;background:#242424;display:flex;flex-direction:column;gap:20px">
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <span style="font-weight:500;color:#ffffff">Target</span>
+        <div style="display:flex;gap:8px">
+          <input aria-label="Target name" type="text" value="Rosette" style="flex:1;min-width:0;height:40px;box-sizing:border-box;padding:0 10px;border:1px solid #6a6a6a;border-radius:4px;background:#111111;color:#ffffff">
+          <button type="button" style="height:40px;padding:0 12px;border:0;border-radius:4px;background:#444444;color:#ffffff">Look up</button>
+        </div>
+        <span style="color:#bcbcbc">06h 31m 55s, +04° 57m 00s</span>
+        <label style="display:flex;align-items:center;gap:8px"><input type="checkbox" checked style="width:18px;height:18px;accent-color:#2d7deb">Light pollution filter</label>
+        <button type="button" disabled style="height:42px;border:0;border-radius:4px;background:#1f5fb4;color:#ffffff;font-weight:500">Go to target</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px;padding-top:16px;border-top:1px solid #444444">
+        <span style="font-weight:500;color:#ffffff">Capture</span>
+        <div style="display:flex;gap:12px">
+          <label style="flex:1;display:flex;flex-direction:column;gap:4px;font-size:13px;color:#bcbcbc">Exposure<select disabled style="height:40px;padding:0 8px;border:1px solid #555555;border-radius:4px;background:#303030;color:#b0b0b0;font-size:15px"><option>60 s</option></select></label>
+          <label style="flex:1;display:flex;flex-direction:column;gap:4px;font-size:13px;color:#bcbcbc">Gain<input disabled type="text" value="80" style="width:100%;height:40px;box-sizing:border-box;padding:0 10px;border:1px solid #555555;border-radius:4px;background:#303030;color:#b0b0b0;font-size:15px"></label>
+        </div>
+        <button type="button" style="height:42px;border:0;border-radius:4px;background:#4a4a4a;color:#ffffff;font-weight:500">Stop stacking</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px;padding-top:16px;border-top:1px solid #444444">
+        <span style="font-weight:500;color:#ffffff">Mount and focus</span>
+        <span style="font-size:13px;color:#bcbcbc">Locked while stacking, so a stray click can't ruin it.</span>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+          <button type="button" disabled style="height:40px;border:0;border-radius:4px">Open arm</button>
+          <button type="button" disabled style="height:40px;border:0;border-radius:4px">Park</button>
+          <button type="button" disabled style="height:40px;border:0;border-radius:4px">Autofocus</button>
+          <button type="button" disabled style="height:40px;border:0;border-radius:4px">Polar align</button>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px"><input type="checkbox" checked style="width:18px;height:18px;accent-color:#2d7deb">Dew heater</label>
+      </div>
+    </div>
+
+    <div style="flex:999 1 420px;min-width:0;display:flex;flex-direction:column;background:#101010">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 12px">
+        <button type="button" aria-pressed="true" style="height:36px;padding:0 14px;border:0;border-radius:4px;background:#1f5fb4;color:#ffffff">Telescope</button>
+        <button type="button" aria-pressed="false" style="height:36px;padding:0 14px;border:0;border-radius:4px;background:#303030;color:#e0e0e0">Wide</button>
+        <span style="padding-left:10px;color:#c4c4c4">Stacked image, 41%</span>
+        <button type="button" style="margin-left:auto;height:36px;padding:0 14px;border:0;border-radius:4px;background:#303030;color:#e0e0e0">Fit</button>
+        <button type="button" style="height:36px;padding:0 14px;border:0;border-radius:4px;background:#303030;color:#e0e0e0">Save image</button>
+      </div>
+      <div style="flex:1;display:flex;align-items:center;justify-content:center;padding:0 12px 12px">
+        <img src="/_blob/e03c03be09ec243053475147acf058c3" alt="Stacked nebula image from the simulator" style="display:block;width:425px;max-width:100%;height:auto">
+      </div>
+    </div>
+
+    <div style="flex:1 1 290px;max-width:100%;box-sizing:border-box;padding:16px;background:#242424;display:flex;flex-direction:column;gap:18px">
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <span style="color:#bcbcbc">Stacking Rosette</span>
+        <span style="font-size:38px;line-height:1.1;color:#ffffff">1 h 12 min</span>
+        <div role="progressbar" aria-label="Progress on this target" aria-valuenow="28" aria-valuemin="0" aria-valuemax="100" style="height:8px;border-radius:4px;background:#444444"><div style="width:28%;height:8px;border-radius:4px;background:#ff9d76"></div></div>
+        <span style="color:#c4c4c4">of 4 h 20 min planned, until 02:40</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px;padding-top:16px;border-top:1px solid #444444">
+        <span><span style="display:block;font-size:13px;color:#bcbcbc">Frames kept</span><span style="font-size:20px;color:#ffffff">72</span></span>
+        <span><span style="display:block;font-size:13px;color:#bcbcbc">Dropped</span><span style="font-size:20px;color:#ffffff">3</span></span>
+        <span><span style="display:block;font-size:13px;color:#bcbcbc">Altitude</span><span style="font-size:20px;color:#ffffff">34°, rising</span></span>
+        <span><span style="display:block;font-size:13px;color:#bcbcbc">Moon distance</span><span style="font-size:20px;color:#f0cf7a">19°</span></span>
+        <span><span style="display:block;font-size:13px;color:#bcbcbc">Focus</span><span style="font-size:20px;color:#ffffff">1612</span></span>
+        <span><span style="display:block;font-size:13px;color:#bcbcbc">Free space</span><span style="font-size:20px;color:#ffffff">96 GB</span></span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;padding-top:16px;border-top:1px solid #444444">
+        <span style="font-weight:500;color:#ffffff">Next</span>
+        <span>02:40, M 81 for 4 h 35 min</span>
+        <span>07:15, park</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;padding-top:16px;border-top:1px solid #444444">
+        <span style="font-weight:500;color:#ffffff">Log</span>
+        <span><span style="color:#b0b0b0">22:27</span> Stacking started</span>
+        <span><span style="color:#b0b0b0">22:26</span> Autofocus done, 1612</span>
+        <span><span style="color:#b0b0b0">22:24</span> Plate solve complete</span>
+        <span><span style="color:#b0b0b0">22:20</span> Going to Rosette</span>
+        <span><span style="color:#b0b0b0">22:20</span> M 31 finished, 168 frames</span>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1400,"height":850}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

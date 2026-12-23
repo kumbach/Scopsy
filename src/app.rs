@@ -14,6 +14,7 @@ use crate::live::{lock, Live, Picture};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::style::{self, header, primary, row, BLUE, DIM, GREEN, IMAGE_BG, RED};
+use crate::tonight::{self, Tonight};
 
 const EXPOSURES: [u32; 6] = [2, 5, 10, 20, 30, 60];
 const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
@@ -38,6 +39,7 @@ const QUIET: [&str; 10] = [
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
+    Tonight,
     Live,
     Files,
 }
@@ -59,6 +61,7 @@ struct Operation {
 /// Something to confirm before doing it.
 enum Confirm {
     NearSun(f64),
+    PlanNearSun(f64, Box<seestar::plan::Plan>),
     PowerOff,
 }
 
@@ -99,6 +102,9 @@ pub struct App {
     last_nudge: Option<Instant>,
 
     tab: Tab,
+    tonight: Tonight,
+    /// Looking up a target for the Tonight list.
+    finding: bool,
     live: Option<Live>,
     live_on: bool,
     pattern: String,
@@ -116,12 +122,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext) -> Self {
-        style::apply(&cc.egui_ctx);
+    pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
+        style::apply(ctx);
         let (tx, inbox) = channel();
-        let saved = |key: &str| cc.storage.and_then(|s| s.get_string(key));
+        let saved = |key: &str| storage.and_then(|s| s.get_string(key));
         App {
-            out: Outbox { tx, ctx: cc.egui_ctx.clone() },
+            out: Outbox { tx, ctx: ctx.clone() },
             inbox,
             link: Link::Offline,
             next_id: 1,
@@ -146,7 +152,9 @@ impl App {
             heater: None,
             speed: 1,
             last_nudge: None,
-            tab: Tab::Live,
+            tab: Tab::Tonight,
+            tonight: Tonight::load(&saved("tonight").unwrap_or_default()),
+            finding: false,
             live: None,
             live_on: true,
             pattern: "GR".into(),
@@ -176,7 +184,12 @@ impl App {
 
     /// Nothing is running that a slew or focus change would spoil.
     fn idle(&self) -> bool {
-        self.operation.is_none() && !self.stacking()
+        self.operation.is_none() && !self.stacking() && !self.plan_running()
+    }
+
+    /// The telescope is working through a plan, moving by itself.
+    fn plan_running(&self) -> bool {
+        self.status.plan_state.as_deref() == Some("working")
     }
 
     fn note(&mut self, color: Color32, text: impl Into<String>) {
@@ -250,6 +263,9 @@ impl App {
         let firmware = self.status.device.firmware.clone().unwrap_or("unknown".into());
         self.say(GREEN, format!("Connected to {model} at {ip}, firmware {firmware}"));
         self.start_live(Camera::Tele);
+        if let Some(s) = self.session() {
+            s.load_location();
+        }
         if let (Tab::Files, Some(s)) = (self.tab, self.session()) {
             s.load_folders();
         }
@@ -313,6 +329,16 @@ impl App {
                         Ok(_) => {}
                         Err(e) => self.say(RED, format!("Look up {name}: {e}")),
                     }
+                }
+                Msg::FoundTarget(name, result) => {
+                    self.finding = false;
+                    match result {
+                        Ok((ra, dec)) => self.tonight.add(name, ra, dec),
+                        Err(e) => self.say(RED, format!("Look up {name}: {e}")),
+                    }
+                }
+                Msg::Location(id, Some((lat, lon))) if current == Some(id) => {
+                    self.tonight.telescope_at(lat, lon);
                 }
                 Msg::Status(id, status) if current == Some(id) => self.status = *status,
                 Msg::Notice(id, notice) if current == Some(id) => self.notice(notice),
@@ -390,6 +416,9 @@ impl App {
                 self.say(RED, format!("Connection lost ({reason}). Reconnecting..."));
             }
             Notice::Event(e) => {
+                if let ("ViewPlan", Some(state)) = (e.name.as_str(), e.state()) {
+                    self.status.plan_state = Some(state.to_owned());
+                }
                 let fresh = e.state() != Some("working");
                 if (fresh || e.error().is_some()) && !QUIET.contains(&e.name.as_str()) {
                     let color = match e.state() {
@@ -467,12 +496,29 @@ impl App {
         });
     }
 
+    fn start_plan(&mut self, plan: seestar::plan::Plan) {
+        self.reset_live();
+        // Locks moving and focusing at once; the next status corrects it if
+        // the telescope refuses.
+        self.status.plan_state = Some("working".into());
+        self.quick("Plan", "sent, the telescope starts it now", move |s| {
+            // The plan's times are read against the telescope's own clock.
+            s.pi_set_time_now()?;
+            s.set_view_plan(&plan).map(drop)
+        });
+    }
+
     fn stop(&mut self) {
         let was = self.operation.take().map(|o| o.name);
+        let plan = self.plan_running();
         self.reset_live();
         self.say(style::PANEL_TEXT, "Stopping...");
         if let Some(s) = self.session() {
             s.run(None, "Stop", move |scope, _| {
+                // First, or the plan could carry on with its next target.
+                if plan {
+                    drop(scope.stop_view_plan());
+                }
                 // These two are not views, so they have their own commands.
                 match was.as_deref() {
                     Some("Autofocus") => drop(scope.stop_auto_focuse()),
@@ -533,6 +579,7 @@ fn describe(e: &Event) -> String {
         "ScopeTrack" => "Tracking",
         "ScopeHome" => "Park",
         "ScopeMoveToHorizon" => "Open arm",
+        "ViewPlan" => "Plan",
         "EqModePA" | "3PPA" => "Polar alignment",
         other => other,
     };
@@ -567,21 +614,6 @@ fn summarise(outcome: Outcome) -> seestar::Result<String> {
 
 impl App {
     fn left_panel(&mut self, ui: &mut egui::Ui) {
-        // The stop button stays in view however far the panel is scrolled.
-        egui::TopBottomPanel::bottom("stop").resizable(false).show_inside(ui, |ui| {
-            ui.add_space(6.0);
-            let button =
-                egui::Button::new(RichText::new("STOP").size(18.0).strong().color(Color32::WHITE))
-                    .fill(Color32::from_rgb(170, 40, 40));
-            let online = self.session().is_some();
-            let tip = "Stop slewing, focusing and stacking";
-            let size = egui::vec2(ui.available_width(), 38.0);
-            let r = ui.add_enabled_ui(online, |ui| ui.add_sized(size, button)).inner;
-            if r.on_hover_text(tip).clicked() {
-                self.stop();
-            }
-            ui.add_space(4.0);
-        });
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let ready = self.session().is_some() && !self.reconnecting;
             ui.add_enabled_ui(ready, |ui| {
@@ -630,7 +662,7 @@ impl App {
         });
         if look_up && !self.resolving && !self.target.trim().is_empty() {
             self.resolving = true;
-            session::resolve(self.target.trim().to_owned(), &self.out);
+            session::resolve(self.target.trim().to_owned(), &self.out, Msg::Resolved);
         }
         ui.checkbox(&mut self.lp_filter, "Light pollution filter");
         let filled = !self.ra.trim().is_empty() && !self.dec.trim().is_empty();
@@ -1067,6 +1099,8 @@ impl App {
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        // The whole height of the bar, so that everything is centred in it.
+        ui.spacing_mut().interact_size.y = 34.0;
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("Connect...").clicked() {
@@ -1102,7 +1136,73 @@ impl App {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+            ui.separator();
+            ui.spacing_mut().button_padding.x = 14.0;
+            for (tab, name) in
+                [(Tab::Tonight, "Tonight"), (Tab::Live, "Live view"), (Tab::Files, "Files")]
+            {
+                let on = self.tab == tab;
+                let b = egui::Button::new(name).min_size(egui::vec2(0.0, 32.0));
+                let b = b.fill(if on { style::TAB } else { Color32::TRANSPARENT });
+                if ui.add(b).clicked() {
+                    self.tab = tab;
+                    if let (Tab::Files, None, Some(s)) = (tab, &self.folders, self.session()) {
+                        s.load_folders();
+                    }
+                }
+            }
+            // On every screen, so that it can always be reached.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = RichText::new("STOP").size(16.0).strong().color(Color32::WHITE);
+                let button = egui::Button::new(text)
+                    .fill(Color32::from_rgb(170, 40, 40))
+                    .min_size(egui::vec2(90.0, 34.0));
+                let tip = "Stop the plan, slewing, focusing and stacking";
+                let online = self.session().is_some();
+                if ui.add_enabled(online, button).on_hover_text(tip).clicked() {
+                    self.stop();
+                }
+                let model = self.status.device.model.as_deref().unwrap_or("Seestar");
+                let text = match (&self.link, self.status.battery_percent) {
+                    (Link::Online(_), Some(b)) => format!("{model}, battery {b:.0}%"),
+                    (Link::Online(_), None) => model.to_owned(),
+                    _ => "Not connected".into(),
+                };
+                ui.label(RichText::new(text).color(DIM));
+            });
         });
+    }
+
+    fn tonight_screen(&mut self, ctx: &egui::Context, enabled: bool) {
+        let blocked = match () {
+            _ if self.session().is_none() => Some("Connect to the telescope first"),
+            _ if self.reconnecting => Some("The connection is down"),
+            _ if !self.idle() => Some("The telescope is busy"),
+            _ => None,
+        };
+        let exposure = self.exposure_s.filter(|_| self.session().is_some());
+        let context = tonight::Context {
+            now: chrono::Utc::now().timestamp(),
+            blocked,
+            running: self.plan_running(),
+            plan_options: self.status.device.firmware_int.is_some_and(|v| v >= 2900),
+            camera: exposure.map(|s| format!("{s} s exposures, gain {}", self.gain)),
+            resolving: self.finding,
+        };
+        match self.tonight.show(ctx, &context, enabled) {
+            Some(tonight::Action::Find(name)) => {
+                self.finding = true;
+                session::resolve(name, &self.out, Msg::FoundTarget);
+            }
+            Some(tonight::Action::Start(plan, sun)) if sun < SUN_LIMIT_DEG => {
+                self.confirm = Some(Confirm::PlanNearSun(sun, plan));
+            }
+            Some(tonight::Action::Start(plan, _)) => self.start_plan(*plan),
+            Some(tonight::Action::Problem(text)) => self.say(RED, text),
+            None => {}
+        }
+        // The line that shows the time has to move.
+        ctx.request_repaint_after(Duration::from_secs(30));
     }
 
     fn show_connect_dialog(&mut self, ctx: &egui::Context) {
@@ -1129,6 +1229,14 @@ impl App {
                      filter can destroy the camera."
                 ),
                 "Slew anyway",
+            ),
+            Confirm::PlanNearSun(degrees, _) => (
+                "Close to the Sun",
+                format!(
+                    "This plan has a target {degrees:.0}° from the Sun. Pointing there without a \
+                     solar filter can destroy the camera."
+                ),
+                "Start anyway",
             ),
             Confirm::PowerOff => (
                 "Power off the telescope?",
@@ -1159,6 +1267,7 @@ impl App {
         if let Some(yes) = answer {
             match (yes, self.confirm.take()) {
                 (true, Some(Confirm::NearSun(_))) => self.goto(true),
+                (true, Some(Confirm::PlanNearSun(_, plan))) => self.start_plan(*plan),
                 (true, Some(Confirm::PowerOff)) => {
                     self.quick("Power off", "shutting down", |s| s.pi_shutdown().map(drop))
                 }
@@ -1170,6 +1279,22 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let save_dir = self.save_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
+        storage.set_string("host", self.host.clone());
+        storage.set_string("save_dir", save_dir.unwrap_or_default());
+        storage.set_string("target", self.target.clone());
+        storage.set_string("ra", self.ra.clone());
+        storage.set_string("dec", self.dec.clone());
+        storage.set_string("tonight", self.tonight.save());
+    }
+}
+
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
         self.receive();
         // Keeps the keyboard, too, away from what is behind the dialog.
         let modal = self.connect_dialog.is_some();
@@ -1186,6 +1311,22 @@ impl eframe::App for App {
             .exact_height(27.0)
             .frame(style::panel_frame(ctx))
             .show(ctx, |ui| self.bottom_bar(ui));
+        if self.tab == Tab::Tonight {
+            self.tonight_screen(ctx, !modal);
+        } else {
+            self.telescope_screen(ctx, modal);
+        }
+        self.confirm_dialog(ctx);
+        self.show_connect_dialog(ctx);
+    }
+
+    /// Live view and Files, between the controls and the status.
+    fn telescope_screen(&mut self, ctx: &egui::Context, modal: bool) {
+        let block = |ui: &mut egui::Ui| {
+            if modal {
+                ui.disable();
+            }
+        };
         egui::SidePanel::left("controls")
             .resizable(true)
             .default_width(310.0)
@@ -1207,33 +1348,123 @@ impl eframe::App for App {
             .frame(egui::Frame::none().fill(IMAGE_BG).inner_margin(egui::Margin::same(4.0)))
             .show(ctx, |ui| {
                 block(ui);
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Live, "Live view");
-                    if ui.selectable_value(&mut self.tab, Tab::Files, "Files").clicked()
-                        && self.folders.is_none()
-                    {
-                        if let Some(s) = self.session() {
-                            s.load_folders();
-                        }
-                    }
-                });
                 match self.tab {
-                    Tab::Live => self.live_tab(ui),
                     Tab::Files => self.files_tab(ui),
+                    _ => self.live_tab(ui),
                 }
             });
-        self.confirm_dialog(ctx);
-        self.show_connect_dialog(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{pos2, Event as Input, PointerButton, Pos2, RawInput, Rect};
+
+    struct Bench {
+        ctx: egui::Context,
+        app: App,
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let path = |p: &Option<PathBuf>| {
-            p.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
-        };
-        storage.set_string("host", self.host.clone());
-        storage.set_string("save_dir", path(&self.save_dir));
-        storage.set_string("target", self.target.clone());
-        storage.set_string("ra", self.ra.clone());
-        storage.set_string("dec", self.dec.clone());
+    impl Bench {
+        fn frame(&mut self, events: Vec<Input>) -> egui::FullOutput {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 850.0)));
+            let input = RawInput { screen_rect, events, ..Default::default() };
+            self.ctx.clone().run(input, |ctx| self.app.draw(ctx))
+        }
+
+        /// The last text drawn that is exactly `text`.
+        fn find(&mut self, text: &str) -> Option<Pos2> {
+            self.frame(vec![]).shapes.iter().rev().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            let button = |pos, pressed| Input::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![Input::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            if from != to {
+                self.frame(vec![Input::PointerMoved(from.lerp(to, 0.5))]);
+                self.frame(vec![Input::PointerMoved(to)]);
+            }
+            self.frame(vec![button(to, false)]);
+            self.frame(vec![]);
+        }
+
+        fn click(&mut self, text: &str) {
+            let pos = self.find(text).unwrap_or_else(|| panic!("{text:?} is not shown"));
+            self.drag(pos, pos);
+        }
+
+        fn wait(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+            let started = Instant::now();
+            while !done(&self.app) {
+                let log: Vec<_> = self.app.log.iter().map(|l| &l.2).collect();
+                assert!(started.elapsed() < Duration::from_secs(25), "waiting for {what}: {log:?}");
+                std::thread::sleep(Duration::from_millis(50));
+                self.frame(vec![]);
+            }
+        }
+    }
+
+    /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn plans_a_night_starts_it_and_stops_it() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None), ctx };
+        // Two coordinates typed in, so that the test does not need the internet.
+        b.app.tonight.add("M 31".into(), 0.7123, 41.269);
+        b.app.tonight.add("M 81".into(), 9.926, 69.07);
+        assert!(b.find("Where are you observing from?").is_some());
+
+        b.click("File");
+        b.click("Connect...");
+        b.click("192.168.1.55"); // the hint
+        b.frame(vec![Input::Text("127.0.0.1".into())]);
+        b.click("Connect");
+        b.wait("the connection", |a| a.session().is_some());
+        b.wait("the site", |a| a.tonight.save().contains("\"lat\":\"53.500\""));
+
+        // The night in progress, or the coming one, has room near its end.
+        for (name, x) in [("M 31", 1150.0), ("M 81", 1250.0)] {
+            let row = b.find(name).unwrap();
+            // The names are on the chart too; the list is on the left.
+            b.drag(pos2(80.0, row.y), pos2(80.0, row.y));
+            let row = b.frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name && t.pos.x < 270.0 => Some(t.pos),
+                _ => None,
+            });
+            b.drag(row.unwrap() + egui::vec2(5.0, 5.0), pos2(x, 250.0));
+        }
+        assert_eq!(b.app.tonight.blocks.len(), 2, "{:?}", b.app.tonight.blocks);
+
+        b.click("Start this plan");
+        assert!(b.app.plan_running() && !b.app.idle());
+        b.wait("stacking", |a| a.stacking());
+        assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
+        assert!(b.app.plan_running());
+        assert!(b.find("The plan is running").is_some());
+
+        b.click("STOP");
+        b.wait("the stop", |a| !a.plan_running() && !a.stacking());
+        // The plan must not go on to its next target.
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+            b.frame(vec![]);
+            assert!(!b.app.plan_running() && !b.app.stacking());
+        }
+        let stage = b.app.status.stage.clone();
+        assert!(stage.is_none_or(|s| s.is_empty()));
     }
 }

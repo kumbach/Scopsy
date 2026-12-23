@@ -3,9 +3,11 @@
 mod app;
 mod connect;
 mod live;
+mod night;
 mod session;
 mod sky;
 mod style;
+mod tonight;
 
 use std::path::PathBuf;
 
@@ -38,6 +40,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Scopsy - Seestar Control",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, cc.storage)))),
     )
 }

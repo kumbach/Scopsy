@@ -56,6 +56,9 @@ pub struct Status {
     pub stacked_frames: Option<i64>,
     pub dropped_frames: Option<i64>,
     pub focus_position: Option<i64>,
+    /// `"working"` while an observation plan runs. A finished or cancelled
+    /// plan stays loaded, with another state.
+    pub plan_state: Option<String>,
     pub plate_solve_state: Option<String>,
     pub plate_solve_error: Option<String>,
     pub battery_percent: Option<f64>,
@@ -74,6 +77,14 @@ fn pair(v: &Value, a: &str, b: &str) -> (Option<f64>, Option<f64>) {
         Value::Array(l) if l.len() >= 2 => (l[0].as_f64(), l[1].as_f64()),
         _ => (v[a].as_f64(), v[b].as_f64()),
     }
+}
+
+/// As a list, the longitude comes first.
+fn location(v: &Value) -> Option<(f64, f64)> {
+    let (lon, lat) = pair(v, "lon", "lat");
+    let (lat, lon) = (lat?, lon?);
+    let known = (lat, lon) != (0.0, 0.0);
+    (known && lat.abs() <= 90.0 && lon.abs() <= 360.0).then_some((lat, lon))
 }
 
 fn device_info(d: &Value) -> DeviceInfo {
@@ -104,6 +115,12 @@ impl Seestar {
         self.get_device_state(&["mount"])?["mount"]["equ_mode"]
             .as_bool()
             .ok_or_else(|| Error::Protocol("no mount mode in the device state".into()))
+    }
+
+    /// Where the telescope thinks it is: latitude and longitude in degrees.
+    /// `None` if it has not been told.
+    pub fn location(&self) -> Result<Option<(f64, f64)>> {
+        Ok(location(&self.get_user_location()?))
     }
 
     pub fn coords(&self) -> Result<Coords> {
@@ -165,6 +182,7 @@ impl Seestar {
             stacked_frames: stack["stacked_frame"].as_i64(),
             dropped_frames: stack["dropped_frame"].as_i64(),
             focus_position: app["FocuserMove"]["position"].as_i64(),
+            plan_state: text(&app["ViewPlan"]["state"]),
             plate_solve_state: text(&solve["state"]),
             plate_solve_error: text(&solve["error"]),
             battery_percent: dev["pi_status"]["battery_capacity"].as_f64(),
@@ -190,6 +208,15 @@ mod tests {
         for (deg, want) in [(0.0, "N"), (359.0, "N"), (90.0, "E"), (-90.0, "W"), (22.5, "NNE")] {
             assert_eq!(azimuth_to_compass(deg), want);
         }
+    }
+
+    #[test]
+    fn location_lists_longitude_first() {
+        use serde_json::json;
+        assert_eq!(location(&json!([14.79, 47.95])), Some((47.95, 14.79)));
+        assert_eq!(location(&json!({"lat": 47.95, "lon": 14.79})), Some((47.95, 14.79)));
+        assert_eq!(location(&json!([0.0, 0.0])), None);
+        assert_eq!(location(&json!(0)), None);
     }
 
     #[test]
