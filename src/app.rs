@@ -334,6 +334,12 @@ impl App {
                         Err(text) => self.say(RED, format!("{name}: {text}")),
                     }
                 }
+                Msg::ExposureRejected { session, wanted, actual } if current == Some(session) => {
+                    // Leave it alone if another one was picked meanwhile.
+                    if self.exposure_s == Some(wanted) {
+                        self.exposure_s = actual;
+                    }
+                }
                 Msg::Folders(id, result) if current == Some(id) => match result {
                     Ok(folders) => self.folders = Some(folders),
                     Err(e) => {
@@ -651,9 +657,9 @@ impl App {
                         for s in EXPOSURES {
                             let label = format!("{s} s");
                             if ui.selectable_value(&mut self.exposure_s, Some(s), label).changed() {
-                                self.quick(&format!("Exposure {s} s"), "changed", move |scope| {
-                                    scope.set_exposure(s)
-                                });
+                                if let Some(session) = self.session() {
+                                    session.set_exposure(s);
+                                }
                             }
                         }
                     },

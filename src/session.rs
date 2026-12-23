@@ -30,6 +30,12 @@ pub enum Msg {
         result: Result<String, String>,
     },
     Progress(u64, u64, String),
+    /// The telescope refused an exposure; `actual` is the one it still uses.
+    ExposureRejected {
+        session: u64,
+        wanted: u32,
+        actual: Option<u32>,
+    },
     Folders(u64, Result<Vec<(String, u64)>, String>),
     Files(u64, String, Result<Vec<RemoteFile>, String>),
     Download(u64, DownloadState),
@@ -157,6 +163,20 @@ impl Session {
             };
             let result = job(&scope, &progress).map_err(|e| e.to_string());
             out.send(Msg::Done { session, op, name, result });
+        });
+    }
+
+    /// Set the exposure. If that fails, also report the one still in use.
+    pub fn set_exposure(&self, wanted: u32) {
+        let (out, session) = (self.out.clone(), self.id);
+        self.run(None, &format!("Exposure {wanted} s"), move |scope, _| {
+            let result = scope.set_exposure(wanted);
+            if result.is_err() {
+                let ms = scope.exposure_ms().ok().flatten();
+                let actual = ms.map(|ms| (ms / 1000) as u32);
+                out.send(Msg::ExposureRejected { session, wanted, actual });
+            }
+            result.map(|_| "changed".into())
         });
     }
 
