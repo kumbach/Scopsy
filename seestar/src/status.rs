@@ -1,0 +1,200 @@
+use serde_json::Value;
+
+use crate::{Error, Result, Seestar};
+
+/// Main-camera pixel pitch, the same on the S50, S30 Pro and S50 Pro.
+const PIXEL_SIZE_UM: f64 = 2.9;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coords {
+    /// Right ascension in hours.
+    pub ra: f64,
+    /// Declination in degrees.
+    pub dec: f64,
+    pub alt: f64,
+    pub az: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DeviceInfo {
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub firmware: Option<String>,
+    pub firmware_int: Option<i64>,
+    pub focal_length_mm: Option<f64>,
+}
+
+impl DeviceInfo {
+    /// Main-camera image scale in arcseconds per pixel.
+    pub fn pixel_scale(&self) -> Option<f64> {
+        self.focal_length_mm.filter(|f| *f > 0.0).map(|f| 206.265 * PIXEL_SIZE_UM / f)
+    }
+}
+
+/// A snapshot of the telescope. Fields the firmware did not report are `None`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Status {
+    pub device: DeviceInfo,
+    pub mode: Option<String>,
+    pub state: Option<String>,
+    pub stage: Option<String>,
+    pub error: Option<String>,
+    pub target_name: Option<String>,
+    pub target_ra: Option<f64>,
+    pub target_dec: Option<f64>,
+    pub ra: Option<f64>,
+    pub dec: Option<f64>,
+    pub alt: Option<f64>,
+    pub az: Option<f64>,
+    pub tracking: Option<bool>,
+    pub eq_mode: Option<bool>,
+    /// The arm is folded.
+    pub parked: Option<bool>,
+    pub lp_filter: Option<bool>,
+    pub exposure_ms: Option<f64>,
+    pub gain: Option<f64>,
+    pub stacked_frames: Option<i64>,
+    pub dropped_frames: Option<i64>,
+    pub focus_position: Option<i64>,
+    pub plate_solve_state: Option<String>,
+    pub plate_solve_error: Option<String>,
+    pub battery_percent: Option<f64>,
+    pub free_mb: Option<i64>,
+    /// Tilt of the base in degrees.
+    pub balance_angle: Option<f64>,
+}
+
+fn text(v: &Value) -> Option<String> {
+    v.as_str().map(str::to_owned)
+}
+
+/// Coordinates arrive as an object on some firmware and a list on others.
+fn pair(v: &Value, a: &str, b: &str) -> (Option<f64>, Option<f64>) {
+    match v {
+        Value::Array(l) if l.len() >= 2 => (l[0].as_f64(), l[1].as_f64()),
+        _ => (v[a].as_f64(), v[b].as_f64()),
+    }
+}
+
+fn device_info(d: &Value) -> DeviceInfo {
+    DeviceInfo {
+        model: text(&d["product_model"]),
+        serial: text(&d["sn"]),
+        firmware: text(&d["firmware_ver_string"]),
+        firmware_int: d["firmware_ver_int"].as_i64(),
+        focal_length_mm: d["focal_len"].as_f64(),
+    }
+}
+
+/// `"N"`, `"NNE"`, ... for an azimuth in degrees.
+pub fn azimuth_to_compass(degrees: f64) -> &'static str {
+    const DIRECTIONS: [&str; 16] = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW",
+        "NW", "NNW",
+    ];
+    DIRECTIONS[(degrees.rem_euclid(360.0) / 22.5 + 0.5) as usize % 16]
+}
+
+impl Seestar {
+    pub fn device_info(&self) -> Result<DeviceInfo> {
+        Ok(device_info(&self.get_device_state(&["device"])?["device"]))
+    }
+
+    pub fn is_eq_mode(&self) -> Result<bool> {
+        self.get_device_state(&["mount"])?["mount"]["equ_mode"]
+            .as_bool()
+            .ok_or_else(|| Error::Protocol("no mount mode in the device state".into()))
+    }
+
+    pub fn coords(&self) -> Result<Coords> {
+        let (ra, dec) = pair(&self.scope_get_equ_coord()?, "ra", "dec");
+        let (alt, az) = pair(&self.scope_get_horiz_coord()?, "alt", "az");
+        match (ra, dec, alt, az) {
+            (Some(ra), Some(dec), Some(alt), Some(az)) => Ok(Coords { ra, dec, alt, az }),
+            _ => Err(Error::Protocol("incomplete coordinates".into())),
+        }
+    }
+
+    /// Everything a status display needs. Makes four requests; use
+    /// [`Seestar::subscribe`] for live updates in between.
+    pub fn status(&self) -> Result<Status> {
+        let dev = self.get_device_state(&[
+            "balance_sensor",
+            "mount",
+            "pi_status",
+            "storage",
+            "setting",
+            "device",
+        ])?;
+        let app = self.iscope_get_app_state()?;
+        // Coordinates can be refused while parked; that is not an error here.
+        let equ = optional(self.scope_get_equ_coord())?;
+        let horiz = optional(self.scope_get_horiz_coord())?;
+        let (ra, dec) = pair(&equ, "ra", "dec");
+        let (alt, az) = pair(&horiz, "alt", "az");
+
+        let (view, mount) = (&app["View"], &dev["mount"]);
+        let stack = &view["Stack"];
+        let solve = match &app["PlateSolve"] {
+            Value::Null => &view["PlateSolve"]["PlateSolve"],
+            top => top,
+        };
+        let (target_ra, target_dec) = pair(&view["target_ra_dec"], "ra", "dec");
+        Ok(Status {
+            device: device_info(&dev["device"]),
+            mode: text(&view["mode"]),
+            state: text(&view["state"]),
+            stage: text(&view["stage"]),
+            error: text(&view["error"]),
+            target_name: text(&view["target_name"]),
+            target_ra,
+            target_dec,
+            ra,
+            dec,
+            alt,
+            az,
+            tracking: mount["tracking"].as_bool(),
+            eq_mode: mount["equ_mode"].as_bool(),
+            parked: mount["close"].as_bool(),
+            lp_filter: view["lp_filter"].as_bool(),
+            exposure_ms: stack["Exposure"]["exp_ms"].as_f64(),
+            // A negative isp_gain means "automatic", not a value.
+            gain: view["gain"]
+                .as_f64()
+                .or_else(|| dev["setting"]["isp_gain"].as_f64().filter(|g| *g >= 0.0)),
+            stacked_frames: stack["stacked_frame"].as_i64(),
+            dropped_frames: stack["dropped_frame"].as_i64(),
+            focus_position: app["FocuserMove"]["position"].as_i64(),
+            plate_solve_state: text(&solve["state"]),
+            plate_solve_error: text(&solve["error"]),
+            battery_percent: dev["pi_status"]["battery_capacity"].as_f64(),
+            free_mb: dev["storage"]["storage_volume"][0]["free_mb"].as_i64(),
+            balance_angle: dev["balance_sensor"]["data"]["angle"].as_f64(),
+        })
+    }
+}
+
+fn optional(r: Result<Value>) -> Result<Value> {
+    match r {
+        Err(Error::Command { .. }) => Ok(Value::Null),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compass() {
+        for (deg, want) in [(0.0, "N"), (359.0, "N"), (90.0, "E"), (-90.0, "W"), (22.5, "NNE")] {
+            assert_eq!(azimuth_to_compass(deg), want);
+        }
+    }
+
+    #[test]
+    fn s50_pro_pixel_scale() {
+        let d = DeviceInfo { focal_length_mm: Some(260.0), ..Default::default() };
+        assert!((d.pixel_scale().unwrap() - 2.30).abs() < 0.005);
+    }
+}

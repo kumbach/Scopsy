@@ -1,0 +1,49 @@
+# Scopsy
+
+A desktop app for controlling ZWO Seestar telescopes from a computer on the
+same network. Written in Rust with egui, as a companion to
+[Fitsy](https://github.com/kumbach/fitsy).
+
+![Live view, connected to the simulator](docs/live_view.png)
+
+**Not yet used with a real telescope**, only with the included simulator. Stay
+next to the telescope for the first few sessions.
+
+## Run
+
+```
+cargo run --release
+```
+
+1. Firmware 7.18 and later needs a signing key file, which is not included. See
+   [seestarpy's guide](https://seestarpy.readthedocs.io/en/latest/info/authentication.html),
+   then choose it with **Key file...**.
+2. Check the connection without moving anything:
+   `cargo run --release -p seestar --example seestar -- probe`
+3. Pick your telescope, or type its address, and press **Connect**.
+
+To try it indoors, run `cargo run --release -p seestar --example simulator` in
+another terminal and connect to `127.0.0.1`.
+
+## Good to know
+
+- **STOP** ends slewing, focusing, alignment and stacking. Whether the firmware
+  lets it interrupt opening or parking the arm is not known.
+- Moving and focusing are locked while stacking. Stop stacking first.
+- A direction button moves the telescope for up to a second after release.
+- Slewing within 20 degrees of the Sun asks for confirmation. The direction
+  buttons do not check.
+- Closing the app or losing Wi-Fi does not stop a running stack.
+- Downloads skip files you already have, so an interrupted one can be resumed.
+- Settings are kept in `settings.cfg` next to the exe.
+
+## Layout
+
+- `src/`: the app
+- `seestar/`: the control library, usable by itself ([README](seestar/README.md))
+
+## Licence
+
+GPL-3.0-only, because the library is derived from
+[seestarpy](https://github.com/astronomyk/seestarpy) by Kieran Leschinski.
+Not affiliated with ZWO.

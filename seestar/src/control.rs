@@ -1,0 +1,229 @@
+//! Checked settings, and operations that wait for the telescope to finish.
+
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::error::invalid;
+use crate::{Error, Event, Notice, Result, Seestar};
+
+/// How a slew, focus run or alignment ended.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub state: OutcomeState,
+    /// The event that ended it, with details such as `lapse_ms`, `error`,
+    /// `code`, `dist_deg` (goto) or `total`/`x`/`y` (polar alignment).
+    /// `Null` after a timeout.
+    pub detail: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeState {
+    Complete,
+    Failed,
+    Cancelled,
+    /// No final event arrived. The telescope may still be working.
+    TimedOut,
+}
+
+impl Outcome {
+    pub fn is_complete(&self) -> bool {
+        self.state == OutcomeState::Complete
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.detail.get("error")?.as_str()
+    }
+
+    fn from_event(event: Event) -> Self {
+        let state = match event.state() {
+            Some("complete") => OutcomeState::Complete,
+            Some("cancel") => OutcomeState::Cancelled,
+            _ => OutcomeState::Failed,
+        };
+        Outcome { state, detail: event.data }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    /// Shutter closed, for dark frames.
+    Dark = 0,
+    /// Broadband.
+    Open = 1,
+    /// Dual narrowband / light pollution.
+    Narrowband = 2,
+}
+
+/// Dither settings. `pixels` is the maximum offset, `every` the number of
+/// sub-exposures between moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dither {
+    pub enabled: bool,
+    pub pixels: u32,
+    pub every: u32,
+}
+
+impl Seestar {
+    /// Start something and wait for the event that ends it.
+    ///
+    /// `terminal` is the event name to wait for. `on_event` sees every event
+    /// that arrives meanwhile, which is handy for a progress display.
+    pub fn run_until(
+        &self,
+        terminal: &str,
+        timeout: Duration,
+        mut on_event: impl FnMut(&Event),
+        start: impl FnOnce(&Seestar) -> Result<Value>,
+    ) -> Result<Outcome> {
+        let events = self.subscribe();
+        let deadline = Instant::now() + timeout;
+        start(self)?;
+        // An inner step can finish without the outer frame ever arriving.
+        // Remember it as the best answer available at the deadline.
+        let mut inner = None;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events.recv_timeout(left) {
+                Ok(Notice::Event(event)) => {
+                    on_event(&event);
+                    if event.name == terminal && event.is_terminal() {
+                        if event.is_outer() {
+                            return Ok(Outcome::from_event(event));
+                        }
+                        inner = Some(event);
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::Closed),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Ok(inner.map(Outcome::from_event).unwrap_or(Outcome {
+                        state: OutcomeState::TimedOut,
+                        detail: Value::Null,
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Open the arm and wait until it is in position.
+    pub fn open_arm(&self, on_event: impl FnMut(&Event)) -> Result<Outcome> {
+        self.run_until("ScopeMoveToHorizon", Duration::from_secs(180), on_event, |s| {
+            s.scope_move_to_horizon()
+        })
+    }
+
+    /// Fold the arm, staying in the current mount mode, and wait.
+    pub fn park(&self, on_event: impl FnMut(&Event)) -> Result<Outcome> {
+        let eq = self.is_eq_mode()?;
+        self.run_until("ScopeHome", Duration::from_secs(180), on_event, |s| s.scope_park(eq))
+    }
+
+    /// Slew to RA (hours), Dec (degrees) without plate solving, and wait.
+    pub fn goto(&self, ra: f64, dec: f64, on_event: impl FnMut(&Event)) -> Result<Outcome> {
+        self.run_until("ScopeGoto", Duration::from_secs(180), on_event, |s| s.scope_goto(ra, dec))
+    }
+
+    /// Slew to a target, plate solve until centred, and start the live view.
+    ///
+    /// `name` becomes the folder name for saved frames. Use
+    /// [`crate::plan::resolve_name`] to look up coordinates.
+    pub fn goto_target(
+        &self,
+        name: &str,
+        ra: f64,
+        dec: f64,
+        lp_filter: bool,
+        on_event: impl FnMut(&Event),
+    ) -> Result<Outcome> {
+        self.run_until("AutoGoto", Duration::from_secs(300), on_event, |s| {
+            s.iscope_start_view(Some((ra, dec)), name, lp_filter, "star", None)
+        })
+    }
+
+    /// Run autofocus and wait. Needs a live view with stars in it.
+    pub fn autofocus(&self, on_event: impl FnMut(&Event)) -> Result<Outcome> {
+        self.run_until("AutoFocus", Duration::from_secs(180), on_event, |s| s.start_auto_focuse())
+    }
+
+    /// Measure the polar alignment error and wait for the result.
+    ///
+    /// The telescope must be in EQ mode. `restart` runs the full three-point
+    /// sequence; `false` re-measures in place after you adjust the tripod.
+    /// `dec_pos_index` picks the declination band (3 is overhead, each step is
+    /// 30 degrees). On success `detail` holds `total`, `x` (azimuth) and `y`
+    /// (altitude) in degrees.
+    pub fn polar_align(
+        &self,
+        restart: bool,
+        dec_pos_index: i64,
+        on_event: impl FnMut(&Event),
+    ) -> Result<Outcome> {
+        self.run_until("EqModePA", Duration::from_secs(300), on_event, |s| {
+            s.start_polar_align(restart, Some(dec_pos_index))
+        })
+    }
+
+    /// Set the stacking exposure: 2, 5, 10, 20, 30 or 60 seconds.
+    pub fn set_exposure(&self, seconds: u32) -> Result<()> {
+        if ![2, 5, 10, 20, 30, 60].contains(&seconds) {
+            return Err(invalid(format!(
+                "exposure must be 2, 5, 10, 20, 30 or 60 s, got {seconds}"
+            )));
+        }
+        self.set_setting(json!({"expert_mode": true, "exp_ms": {"stack_l": seconds * 1000}}))?;
+        Ok(())
+    }
+
+    /// Current stacking exposure in milliseconds.
+    pub fn exposure_ms(&self) -> Result<Option<i64>> {
+        Ok(self.get_setting()?["exp_ms"]["stack_l"].as_i64())
+    }
+
+    pub fn set_filter(&self, filter: Filter) -> Result<()> {
+        self.set_wheel_position(filter as u8).map(drop)
+    }
+
+    /// Switch the dew heater on at a power from 1 to 100 (the app uses 90),
+    /// or off with 0.
+    pub fn set_dew_heater(&self, power: u8) -> Result<()> {
+        if power > 100 {
+            return Err(invalid(format!("dew heater power must be 0 to 100, got {power}")));
+        }
+        // One call saves the setting the app shows; the other drives the heater.
+        self.set_setting(json!({"heater_enable": power > 0}))?;
+        self.pi_output_set2(power > 0, power).map(drop)
+    }
+
+    pub fn dither(&self) -> Result<Option<Dither>> {
+        let setting = self.get_setting()?;
+        let d = &setting["stack_dither"];
+        let num = |k: &str| d[k].as_u64().and_then(|v| u32::try_from(v).ok());
+        Ok((|| {
+            Some(Dither {
+                enabled: d["enable"].as_bool()?,
+                pixels: num("pix")?,
+                every: num("interval")?,
+            })
+        })())
+    }
+
+    /// Convert arcminutes to pixels with [`crate::DeviceInfo::pixel_scale`].
+    pub fn set_dither(&self, d: Dither) -> Result<()> {
+        if !(1..=500).contains(&d.pixels) || d.every == 0 {
+            return Err(invalid("dither needs 1 to 500 pixels and at least 1 sub between moves"));
+        }
+        self.set_setting(json!({
+            "stack_dither": {"pix": d.pixels, "interval": d.every, "enable": d.enabled}
+        }))
+        .map(drop)
+    }
+
+    /// Choose between ready-stretched JPEG (small, fast) and raw 16-bit frames
+    /// (about 50 MB each on a 4K sensor) for the live stacked image.
+    pub fn set_raw_images(&self, raw: bool) -> Result<()> {
+        let mode = if raw { "Raw" } else { "Jpg" };
+        self.set_setting(json!({"preview": {"image_transfer_mode": mode}})).map(drop)
+    }
+}

@@ -1,0 +1,397 @@
+//! A pretend Seestar for trying software indoors. Connect to 127.0.0.1.
+//!
+//! It covers the common commands and sends plausible events, based on
+//! seestarpy's documentation. It is NOT a faithful copy of the firmware.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+#[derive(Default)]
+struct Scope {
+    parked: bool,
+    eq_mode: bool,
+    tracking: bool,
+    radec: (f64, f64),
+    altaz: (f64, f64),
+    target: Option<(String, f64, f64)>,
+    lp: bool,
+    stage: Option<&'static str>,
+    stacked: i64,
+    dropped: i64,
+    exposure_ms: i64,
+    gain: i64,
+    focus: i64,
+    heater: bool,
+    /// Bumped to cancel whatever is in progress.
+    job: u64,
+}
+
+type Shared = Arc<Mutex<Scope>>;
+type Clients = Arc<Mutex<Vec<TcpStream>>>;
+
+const FILES: usize = 12;
+
+fn main() {
+    let scope: Shared = Arc::new(Mutex::new(Scope {
+        parked: true,
+        eq_mode: true,
+        radec: (5.0, 53.5),
+        altaz: (10.0, 180.0),
+        exposure_ms: 20_000,
+        gain: 80,
+        focus: 1580,
+        ..Default::default()
+    }));
+    let clients: Clients = Default::default();
+    for port in [4800, 4804] {
+        let scope = scope.clone();
+        listen(port, move |s| images(s, &scope));
+    }
+    listen(80, files);
+    let (s, c) = (scope.clone(), clients.clone());
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(5));
+        emit(&c, json!({"Event": "PiStatus", "temp": 21.5, "battery_capacity": 81}));
+        let mut s = s.lock().unwrap();
+        if s.tracking {
+            s.altaz.1 = (s.altaz.1 + 0.02) % 360.0;
+        }
+    });
+    println!("Simulated Seestar ready. Connect to 127.0.0.1");
+    let listener = TcpListener::bind("127.0.0.1:4700").expect("port 4700 is in use");
+    for stream in listener.incoming().flatten() {
+        let (scope, clients) = (scope.clone(), clients.clone());
+        clients.lock().unwrap().push(stream.try_clone().unwrap());
+        thread::spawn(move || control(stream, &scope, &clients));
+    }
+}
+
+fn listen(port: u16, handler: impl Fn(TcpStream) + Clone + Send + 'static) {
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => drop(thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let handler = handler.clone();
+                thread::spawn(move || handler(s));
+            }
+        })),
+        Err(e) => println!("port {port} unavailable, that part is off: {e}"),
+    }
+}
+
+fn emit(clients: &Clients, event: Value) {
+    let line = format!("{event}\r\n");
+    clients.lock().unwrap().retain_mut(|c| c.write_all(line.as_bytes()).is_ok());
+}
+
+fn control(stream: TcpStream, scope: &Shared, clients: &Clients) {
+    for line in BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok) {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let method = msg["method"].as_str().unwrap_or_default();
+        if !method.contains("get_") && method != "test_connection" {
+            println!("{method} {}", msg["params"]);
+        }
+        let mut reply = match handle(method, &msg["params"], scope, clients) {
+            Ok(result) => json!({"code": 0, "result": result}),
+            Err((code, error)) => json!({"code": code, "error": error}),
+        };
+        reply["id"] = msg["id"].clone();
+        reply["method"] = json!(method);
+        if (&stream).write_all(format!("{reply}\r\n").as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Value, (i64, String)> {
+    let mut s = shared.lock().unwrap();
+    // Run `steps` in the background: (delay, event, change), until cancelled.
+    type Step = (u64, Value, fn(&mut Scope));
+    let run = |s: &mut Scope, steps: Vec<Step>| {
+        s.job += 1;
+        let (job, shared, clients) = (s.job, shared.clone(), clients.clone());
+        thread::spawn(move || {
+            for (delay, event, change) in steps {
+                thread::sleep(Duration::from_millis(delay));
+                let mut s = shared.lock().unwrap();
+                if s.job != job {
+                    let name = event["Event"].clone();
+                    drop(s);
+                    emit(&clients, json!({"Event": name, "state": "cancel", "lapse_ms": 1}));
+                    return;
+                }
+                change(&mut s);
+                drop(s);
+                emit(&clients, event);
+            }
+        });
+    };
+    let ev = |name: &str, state: &str| json!({"Event": name, "state": state, "lapse_ms": 1000, "route": []});
+    Ok(match m {
+        "get_device_state" => json!({
+            "device": {"product_model": "Seestar S50 Pro (simulated)", "sn": "simulator",
+                       "firmware_ver_string": "9.31", "firmware_ver_int": 2931, "focal_len": 260.0},
+            "camera": {"debayer_pattern": "GR"},
+            "mount": {"close": s.parked, "tracking": s.tracking, "equ_mode": s.eq_mode},
+            "pi_status": {"battery_capacity": 81},
+            "storage": {"storage_volume": [{"free_mb": 98_304}]},
+            "balance_sensor": {"data": {"angle": 0.4}},
+            "setting": {"isp_gain": -9990.0},
+        }),
+        "iscope_get_app_state" => {
+            let mut view = json!({"mode": "none", "state": "complete"});
+            if let Some(stage) = s.stage {
+                view = json!({"mode": "star", "state": "working", "stage": stage,
+                              "lp_filter": s.lp, "gain": s.gain,
+                              "Stack": {"stacked_frame": s.stacked, "dropped_frame": s.dropped,
+                                        "Exposure": {"exp_ms": s.exposure_ms}}});
+                if let Some((name, ra, dec)) = &s.target {
+                    view["target_name"] = json!(name);
+                    view["target_ra_dec"] = json!([ra, dec]);
+                }
+            }
+            json!({"View": view, "FocuserMove": {"position": s.focus}})
+        }
+        "get_setting" => json!({
+            "exp_ms": {"stack_l": s.exposure_ms}, "heater_enable": s.heater,
+            "stack_dither": {"pix": 50, "interval": 5, "enable": true}}),
+        "set_setting" => {
+            if let Some(ms) = p["exp_ms"]["stack_l"].as_i64() {
+                s.exposure_ms = ms;
+            }
+            if let Some(on) = p["heater_enable"].as_bool() {
+                s.heater = on;
+            }
+            json!(0)
+        }
+        "set_control_value" => {
+            s.gain = p[1].as_i64().unwrap_or(80);
+            json!(0)
+        }
+        "scope_get_equ_coord" => json!({"ra": s.radec.0, "dec": s.radec.1}),
+        "scope_get_horiz_coord" => json!({"alt": s.altaz.0, "az": s.altaz.1}),
+        "scope_move_to_horizon" => {
+            run(&mut s, vec![
+                (300, ev("ScopeMoveToHorizon", "working"), |_| {}),
+                (2500, ev("ScopeMoveToHorizon", "complete"), |s| s.parked = false),
+            ]);
+            json!(0)
+        }
+        "scope_park" => {
+            s.eq_mode = p["equ_mode"].as_bool().unwrap_or(false);
+            s.stage = None;
+            run(&mut s, vec![
+                (300, ev("ScopeHome", "working"), |s| s.tracking = false),
+                (2500, ev("ScopeHome", "complete"), |s| s.parked = true),
+            ]);
+            json!(0)
+        }
+        "scope_set_track_state" => {
+            s.tracking = p.as_bool().unwrap_or(false);
+            json!(0)
+        }
+        "scope_speed_move" => {
+            let (angle, speed) = (p["angle"].as_f64().unwrap_or(0.0), p["speed"].as_f64().unwrap_or(0.0));
+            let step = speed / 240.0 * p["dur_sec"].as_f64().unwrap_or(0.0);
+            s.altaz.0 = (s.altaz.0 + step * angle.to_radians().sin()).clamp(-5.0, 90.0);
+            s.altaz.1 = (s.altaz.1 + step * angle.to_radians().cos()).rem_euclid(360.0);
+            json!(0)
+        }
+        "iscope_start_view" => {
+            let at = (p["target_ra_dec"][0].as_f64(), p["target_ra_dec"][1].as_f64());
+            s.lp = p["lp_filter"].as_bool().unwrap_or(false);
+            (s.stacked, s.dropped, s.parked) = (0, 0, false);
+            let (Some(ra), Some(dec)) = at else {
+                s.stage = Some("ContinuousExposure");
+                return Ok(json!(0));
+            };
+            s.target = Some((p["target_name"].as_str().unwrap_or("").into(), ra, dec));
+            s.stage = Some("AutoGoto");
+            run(&mut s, vec![
+                (200, ev("AutoGoto", "start"), |_| {}),
+                (300, ev("ScopeGoto", "working"), |_| {}),
+                (2500, ev("ScopeGoto", "complete"), |s| {
+                    let (_, ra, dec) = s.target.clone().unwrap();
+                    s.radec = (ra, dec);
+                    s.altaz = (55.0, 140.0);
+                }),
+                (300, ev("PlateSolve", "working"), |_| {}),
+                (1500, ev("PlateSolve", "complete"), |s| s.tracking = true),
+                (200, ev("AutoGoto", "complete"), |s| s.stage = Some("ContinuousExposure")),
+            ]);
+            json!(0)
+        }
+        "iscope_start_stack" => {
+            if s.stage != Some("ContinuousExposure") {
+                return Err((207, "fail to operate".into()));
+            }
+            (s.stage, s.stacked, s.dropped) = (Some("Stack"), 0, 0);
+            s.job += 1;
+            let (job, shared, clients) = (s.job, shared.clone(), clients.clone());
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_secs(3));
+                let mut s = shared.lock().unwrap();
+                if s.job != job {
+                    return;
+                }
+                if s.stacked % 7 == 6 && s.dropped * 7 < s.stacked {
+                    s.dropped += 1;
+                } else {
+                    s.stacked += 1;
+                }
+                let event = json!({"Event": "Stack", "state": "working",
+                    "stacked_frame": s.stacked, "dropped_frame": s.dropped, "lapse_ms": 1});
+                drop(s);
+                emit(&clients, event);
+            });
+            json!(0)
+        }
+        "iscope_stop_view" => {
+            s.job += 1;
+            s.stage = match p["stage"].as_str() {
+                Some("Stack") if s.stage == Some("Stack") => Some("ContinuousExposure"),
+                _ => None,
+            };
+            json!(0)
+        }
+        "start_auto_focuse" => {
+            run(&mut s, vec![
+                (200, ev("AutoFocus", "start"), |_| {}),
+                (3000, ev("AutoFocus", "complete"), |s| s.focus = 1612),
+            ]);
+            json!(0)
+        }
+        "move_focuser" => {
+            s.focus = p["step"].as_i64().unwrap_or(s.focus);
+            json!({"step": s.focus})
+        }
+        "get_focuser_position" => json!(s.focus),
+        "start_polar_align" => {
+            if !s.eq_mode {
+                return Err((207, "fail to operate".into()));
+            }
+            let mut done = ev("EqModePA", "complete");
+            (done["total"], done["x"], done["y"]) = (json!(0.42), json!(-0.31), json!(0.28));
+            run(&mut s, vec![
+                (300, ev("EqModePA", "start"), |s| s.parked = false),
+                (1500, ev("3PPA", "working"), |_| {}),
+                (3000, done, |_| {}),
+            ]);
+            json!(0)
+        }
+        "stop_auto_focuse" | "stop_polar_align" => {
+            s.job += 1;
+            json!(0)
+        }
+        "get_albums" => json!({"list": [{"files": [
+            {"name": "M 42", "count": 2}, {"name": "M 42_sub", "count": FILES}]}]}),
+        "get_img_file_page_number" => json!(1),
+        "get_img_file_page_name" => json!((0..FILES)
+            .map(|i| json!({"name": format!("Light_M 42_20.0s_LP_20261220-0{:05}.fit", 10_000 + i * 21),
+                            "size_k": 2048, "is_dir": false}))
+            .collect::<Vec<_>>()),
+        "test_connection" | "set_wheel_position" | "pi_output_set2" | "pi_set_time"
+        | "pi_shutdown" => json!(0),
+        _ => return Err((103, "method not found".into())),
+    })
+}
+
+/// 2 MB of nothing for any path, slowly enough to see progress.
+fn files(mut s: TcpStream) {
+    let _ = s.read(&mut [0u8; 4096]);
+    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2097152\r\n\r\n");
+    for _ in 0..16 {
+        thread::sleep(Duration::from_millis(40));
+        if s.write_all(&[0u8; 131_072]).is_err() {
+            return;
+        }
+    }
+}
+
+fn images(s: TcpStream, scope: &Shared) {
+    for line in BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok) {
+        let wanted = ["get_stacked_img", "get_current_img", "begin_streaming"];
+        if !wanted.iter().any(|w| line.contains(w)) {
+            continue;
+        }
+        let (stage, depth) = {
+            let s = scope.lock().unwrap();
+            (s.stage, s.stacked)
+        };
+        let stacked = line.contains("get_stacked_img");
+        let (kind, payload) = match stage {
+            None => return, // the real one hangs up too when it has no view
+            Some("Stack") if stacked && depth > 0 => (5, stars(depth as f64, true)),
+            Some("ContinuousExposure" | "Stack") if !stacked => (1, stars(1.0, false)),
+            _ => (0, Vec::new()),
+        };
+        let mut header = [0u8; 80];
+        header[..2].copy_from_slice(&[0x03, 0xC3]);
+        header[4..6].copy_from_slice(&80u16.to_be_bytes());
+        header[6..10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        header[13] = kind;
+        if kind != 0 {
+            header[16..18].copy_from_slice(&(W as u16).to_be_bytes());
+            header[18..20].copy_from_slice(&(H as u16).to_be_bytes());
+        }
+        if (&s).write_all(&header).and_then(|_| (&s).write_all(&payload)).is_err() {
+            return;
+        }
+    }
+}
+
+const W: usize = 1080;
+const H: usize = 1920;
+
+/// A star field with a nebula. Noise falls as `depth` grows.
+fn stars(depth: f64, rgb: bool) -> Vec<u8> {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut img = vec![[0f64; 3]; W * H];
+    for (i, px) in img.iter_mut().enumerate() {
+        let (x, y) = ((i % W) as f64 / W as f64 - 0.5, (i / W) as f64 / W as f64 - 0.9);
+        let r = x.hypot(y * 0.8) * 4.0;
+        let swirl = 1.0 + 0.5 * (x * 17.0 + (y * 11.0).sin() * 2.0).sin();
+        let glow = 420.0 * swirl * (-r * r).exp();
+        *px = [1100.0 + glow, 1100.0 + glow * 0.35, 1100.0 + glow * 0.5];
+    }
+    for _ in 0..400 {
+        let (cx, cy) = (random() * W as f64, random() * H as f64);
+        let (peak, tint) = (300.0 / (random() + 0.006), random());
+        for y in (cy as usize).saturating_sub(9)..(cy as usize + 9).min(H) {
+            for x in (cx as usize).saturating_sub(9)..(cx as usize + 9).min(W) {
+                let d2 = (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2);
+                let v = peak * (-d2 / 5.0).exp();
+                let px = &mut img[y * W + x];
+                px[0] += v * (0.7 + 0.3 * tint);
+                px[1] += v * 0.9;
+                px[2] += v * (1.0 - 0.3 * tint);
+            }
+        }
+    }
+    let noise = 160.0 / depth.sqrt();
+    let mut value = |v: f64| {
+        let n = random() + random() + random() - 1.5;
+        ((v + n * noise).clamp(0.0, 65535.0) as u16).to_le_bytes()
+    };
+    let mut out = Vec::with_capacity(W * H * 6);
+    for (i, px) in img.iter().enumerate() {
+        if rgb {
+            px.iter().for_each(|&v| out.extend(value(v)));
+        } else {
+            // First row G R, second row B G.
+            let channel = [[1, 0], [2, 1]][i / W % 2][i % W % 2];
+            out.extend(value(px[channel]));
+        }
+    }
+    out
+}

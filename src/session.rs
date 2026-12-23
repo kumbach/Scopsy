@@ -1,0 +1,269 @@
+//! One connection to a telescope and the threads that serve it.
+//!
+//! Nothing here blocks the window: every request runs on its own thread and
+//! answers through a channel.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui;
+use seestar::{Discovered, Notice, Options, RemoteFile, Seestar, SigningKey, Status};
+
+/// Answers from background threads. `u64` is the session they belong to, so
+/// that late answers from a previous connection can be ignored.
+pub enum Msg {
+    Found(Result<Vec<Discovered>, String>),
+    Connected(u64, Box<Ready>),
+    ConnectFailed(u64, seestar::Error),
+    Resolved(String, Result<(f64, f64), String>),
+    Status(u64, Box<Status>),
+    Notice(u64, Notice),
+    /// A command finished. `op` is set for the long, exclusive ones.
+    Done {
+        session: u64,
+        op: Option<u64>,
+        name: String,
+        result: Result<String, String>,
+    },
+    Progress(u64, u64, String),
+    Folders(u64, Result<Vec<(String, u64)>, String>),
+    Files(u64, String, Result<Vec<RemoteFile>, String>),
+    Download(u64, DownloadState),
+}
+
+/// What the window needs right after connecting.
+pub struct Ready {
+    pub scope: Seestar,
+    pub status: Status,
+    pub exposure_s: Option<u32>,
+    pub heater: Option<bool>,
+    pub debayer_pattern: String,
+}
+
+#[derive(Clone)]
+pub struct DownloadState {
+    pub done: usize,
+    pub total: usize,
+    pub skipped: usize,
+    pub finished: Option<Result<PathBuf, String>>,
+}
+
+/// Sends messages to the window and wakes it up.
+#[derive(Clone)]
+pub struct Outbox {
+    pub tx: Sender<Msg>,
+    pub ctx: egui::Context,
+}
+
+impl Outbox {
+    pub fn send(&self, msg: Msg) {
+        let _ = self.tx.send(msg);
+        self.ctx.request_repaint();
+    }
+}
+
+pub fn find(out: &Outbox) {
+    let out = out.clone();
+    thread::spawn(move || {
+        let found = seestar::discover(Duration::from_secs(2)).map_err(|e| e.to_string());
+        out.send(Msg::Found(found));
+    });
+}
+
+pub fn resolve(name: String, out: &Outbox) {
+    let out = out.clone();
+    thread::spawn(move || {
+        let result = seestar::plan::resolve_name(&name).map_err(|e| e.to_string());
+        out.send(Msg::Resolved(name, result));
+    });
+}
+
+pub fn connect(id: u64, host: String, key: Option<PathBuf>, out: &Outbox) {
+    let out = out.clone();
+    thread::spawn(move || match open(&host, key.as_deref()) {
+        Ok(ready) => out.send(Msg::Connected(id, Box::new(ready))),
+        Err(e) => out.send(Msg::ConnectFailed(id, e)),
+    });
+}
+
+fn open(host: &str, key: Option<&Path>) -> seestar::Result<Ready> {
+    let key = match key {
+        Some(path) => Some(SigningKey::from_file(path)?),
+        None => SigningKey::discover()?,
+    };
+    let scope = Seestar::connect_with(host, Options { key, ..Options::default() })?;
+    let setting = scope.get_setting()?;
+    let camera = scope.get_device_state(&["camera"])?;
+    Ok(Ready {
+        status: scope.status()?,
+        exposure_s: setting["exp_ms"]["stack_l"].as_u64().map(|ms| (ms / 1000) as u32),
+        heater: setting["heater_enable"].as_bool(),
+        debayer_pattern: camera["camera"]["debayer_pattern"].as_str().unwrap_or("GR").into(),
+        scope,
+    })
+}
+
+pub struct Session {
+    pub id: u64,
+    pub scope: Seestar,
+    out: Outbox,
+    cancel_download: Arc<AtomicBool>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel_download();
+        self.scope.close();
+    }
+}
+
+impl Session {
+    pub fn new(id: u64, scope: Seestar, out: Outbox) -> Self {
+        let (notices, o) = (scope.subscribe(), out.clone());
+        thread::spawn(move || {
+            for notice in notices {
+                o.send(Msg::Notice(id, notice));
+            }
+        });
+        let (s, o) = (scope.clone(), out.clone());
+        thread::spawn(move || loop {
+            match s.status() {
+                Ok(status) => o.send(Msg::Status(id, Box::new(status))),
+                Err(seestar::Error::Closed) => return,
+                Err(_) => {} // reported through the connection notices
+            }
+            thread::sleep(Duration::from_secs(3));
+        });
+        Session { id, scope, out, cancel_download: Default::default() }
+    }
+
+    /// Run a command in the background and report how it went.
+    pub fn run<F>(&self, op: Option<u64>, name: &str, job: F)
+    where
+        F: FnOnce(&Seestar, &dyn Fn(String)) -> seestar::Result<String> + Send + 'static,
+    {
+        let (scope, out, session, name) =
+            (self.scope.clone(), self.out.clone(), self.id, name.to_owned());
+        thread::spawn(move || {
+            let progress = |text: String| {
+                if let Some(op) = op {
+                    out.send(Msg::Progress(session, op, text));
+                }
+            };
+            let result = job(&scope, &progress).map_err(|e| e.to_string());
+            out.send(Msg::Done { session, op, name, result });
+        });
+    }
+
+    pub fn load_folders(&self) {
+        let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
+        thread::spawn(move || {
+            out.send(Msg::Folders(id, scope.list_folders().map_err(|e| e.to_string())))
+        });
+    }
+
+    pub fn load_files(&self, folder: String) {
+        let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
+        thread::spawn(move || {
+            let files = scope.list_files(&folder).map_err(|e| e.to_string());
+            out.send(Msg::Files(id, folder, files));
+        });
+    }
+
+    pub fn cancel_download(&self) {
+        self.cancel_download.store(true, Ordering::Release);
+    }
+
+    /// Fetch files into a folder of the same name inside `dest`, skipping the
+    /// ones that are already there.
+    pub fn download(&mut self, folder: String, names: Vec<String>, dest: &Path) {
+        self.cancel_download = Default::default();
+        let (scope, out, id, cancel) =
+            (self.scope.clone(), self.out.clone(), self.id, self.cancel_download.clone());
+        let dir = dest.join(local_name(&folder));
+        thread::spawn(move || {
+            let mut state =
+                DownloadState { done: 0, total: names.len(), skipped: 0, finished: None };
+            out.send(Msg::Download(id, state.clone()));
+            for name in names {
+                if cancel.load(Ordering::Acquire) {
+                    state.finished = Some(Err("download cancelled".into()));
+                    break;
+                }
+                // Partial downloads carry a .part suffix, so an existing file
+                // is a complete one.
+                if dir.join(&name).is_file() {
+                    state.skipped += 1;
+                } else if let Err(e) = scope.download_file(&folder, &name, &dir) {
+                    state.finished = Some(Err(format!("{name}: {e}")));
+                    break;
+                }
+                state.done += 1;
+                out.send(Msg::Download(id, state.clone()));
+            }
+            state.finished.get_or_insert(Ok(dir));
+            out.send(Msg::Download(id, state));
+        });
+    }
+}
+
+/// A folder name that Windows accepts and that cannot leave `dest`.
+fn local_name(folder: &str) -> String {
+    let name: String = folder
+        .chars()
+        .map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '_' } else { c })
+        .collect();
+    let name = name.trim_matches([' ', '.']);
+    if name.is_empty() {
+        "seestar".into()
+    } else {
+        name.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_names_stay_inside() {
+        assert_eq!(local_name("IC 434_sub"), "IC 434_sub");
+        assert_eq!(local_name("../x"), "_x");
+        assert_eq!(local_name(".."), "seestar");
+        assert_eq!(local_name("a:b?"), "a_b_");
+    }
+
+    /// Run `cargo run -p seestar --example simulator` first.
+    #[test]
+    #[ignore = "needs the simulator"]
+    fn download_skips_existing_files_and_can_be_cancelled() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = Outbox { tx, ctx: egui::Context::default() };
+        let scope = Seestar::connect_with("127.0.0.1", Options::default()).unwrap();
+        let mut s = Session::new(1, scope, out);
+        let dest = std::env::temp_dir().join(format!("scopsy-{}", std::process::id()));
+        let names = |n: usize| (0..n).map(|i| format!("{i}.fit")).collect::<Vec<_>>();
+        let finish = || loop {
+            if let Msg::Download(_, d) = rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+                if d.finished.is_some() {
+                    return d;
+                }
+            }
+        };
+        s.download("M 42_sub".into(), names(2), &dest);
+        let d = finish();
+        assert_eq!((d.done, d.skipped), (2, 0));
+        assert_eq!(dest.join("M 42_sub/1.fit").metadata().unwrap().len(), 2_097_152);
+        s.download("M 42_sub".into(), names(3), &dest);
+        assert_eq!(finish().skipped, 2);
+        s.download("M 42_sub".into(), names(50), &dest);
+        thread::sleep(Duration::from_millis(500));
+        s.cancel_download();
+        assert!(finish().finished.unwrap().is_err());
+        std::fs::remove_dir_all(dest).unwrap();
+    }
+}

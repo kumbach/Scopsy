@@ -1,0 +1,3 @@
+/target
+*.pem
+!tests/data/test_key.pem
