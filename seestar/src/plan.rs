@@ -44,6 +44,15 @@ pub struct Target {
     pub extra: serde_json::Map<String, Value>,
 }
 
+impl Target {
+    /// Use this exposure instead of the telescope's general setting
+    /// (firmware 9+).
+    pub fn set_exposure(&mut self, seconds: u32) {
+        let camera = json!({"exp_ms": {"stack_l": seconds * 1000}});
+        self.extra.insert("camera".into(), camera);
+    }
+}
+
 /// Timing and panel settings shared by the mosaic builders.
 #[derive(Debug, Clone)]
 pub struct Mosaic<'a> {

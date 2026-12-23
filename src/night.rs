@@ -187,6 +187,8 @@ pub struct Target {
     pub ra: f64,
     pub dec: f64,
     pub lp_filter: bool,
+    /// Seconds, or `None` for whatever the telescope is set to.
+    pub exposure_s: Option<u32>,
     /// Index into the palette, fixed so that colours survive a removal.
     pub color: usize,
 }
@@ -308,6 +310,9 @@ pub fn to_plan(targets: &[Target], blocks: &[Block], now: i64) -> Result<Plan, S
     for (t, b) in plan.targets.iter_mut().zip(&blocks) {
         t.start_min = minutes(b.start);
         t.duration_min = ((b.end - b.start) / 60) as u32;
+        if let Some(s) = targets[b.target].exposure_s {
+            t.set_exposure(s);
+        }
     }
     Ok(plan)
 }
@@ -332,7 +337,14 @@ pub mod tests {
     }
 
     fn target(name: &str) -> Target {
-        Target { name: name.into(), ra: 0.712, dec: 41.27, lp_filter: false, color: 0 }
+        Target {
+            name: name.into(),
+            ra: 0.712,
+            dec: 41.27,
+            lp_filter: false,
+            exposure_s: None,
+            color: 0,
+        }
     }
 
     #[test]

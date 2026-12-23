@@ -6,7 +6,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 ## Layout
 - `src/app.rs` window and state, `session.rs` connection threads and messages,
   `live.rs` image stream, `sky.rs` coordinates, Sun and Moon, `style.rs` look,
-  `night.rs` one night and its plan (no drawing), `tonight.rs` the Tonight screen
+  `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab
 - `seestar/` control library, a port of seestarpy (GPL-3.0-only, so the app is too;
   don't copy this code into MIT-licensed Fitsy)
 
@@ -31,4 +31,4 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 ## Status
 - Tested against the original Python and the simulator. When this was written, it had
   not been confirmed working with a real telescope or as a Windows build. Ask the user.
-- The Tonight screen is built. Next: the other screens in `docs/design/README.md`.
+- The Tonight screen is built (its tab is called Plan). Next: the other screens in `docs/design/README.md`.

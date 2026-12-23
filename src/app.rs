@@ -16,7 +16,7 @@ use crate::sky;
 use crate::style::{self, header, primary, row, BLUE, DIM, GREEN, IMAGE_BG, RED};
 use crate::tonight::{self, Tonight};
 
-const EXPOSURES: [u32; 6] = [2, 5, 10, 20, 30, 60];
+pub const EXPOSURES: [u32; 6] = [2, 5, 10, 20, 30, 60];
 const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
 /// Refuse to slew this close to the Sun without a confirmation.
 const SUN_LIMIT_DEG: f64 = 20.0;
@@ -39,8 +39,8 @@ const QUIET: [&str; 10] = [
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
-    Tonight,
     Live,
+    Tonight,
     Files,
 }
 
@@ -88,6 +88,7 @@ pub struct App {
     confirm: Option<Confirm>,
     log: VecDeque<(String, Color32, String)>,
     message: Option<(Color32, String)>,
+    show_log: bool,
 
     target: String,
     ra: String,
@@ -142,6 +143,7 @@ impl App {
             confirm: None,
             log: VecDeque::new(),
             message: None,
+            show_log: saved("show_log").is_none_or(|v| v != "false"),
             target: saved("target").unwrap_or_default(),
             ra: saved("ra").unwrap_or_default(),
             dec: saved("dec").unwrap_or_default(),
@@ -152,7 +154,7 @@ impl App {
             heater: None,
             speed: 1,
             last_nudge: None,
-            tab: Tab::Tonight,
+            tab: Tab::Live,
             tonight: Tonight::load(&saved("tonight").unwrap_or_default()),
             finding: false,
             live: None,
@@ -266,9 +268,7 @@ impl App {
         if let Some(s) = self.session() {
             s.load_location();
         }
-        if let (Tab::Files, Some(s)) = (self.tab, self.session()) {
-            s.load_folders();
-        }
+        self.tab = Tab::Live;
     }
 
     fn start_live(&mut self, camera: Camera) {
@@ -504,6 +504,11 @@ impl App {
         self.quick("Plan", "sent, the telescope starts it now", move |s| {
             // The plan's times are read against the telescope's own clock.
             s.pi_set_time_now()?;
+            let ms =
+                |t: &seestar::plan::Target| t.extra.get("camera")?["exp_ms"]["stack_l"].as_u64();
+            if plan.targets.iter().filter_map(ms).any(|ms| ms < 10_000) {
+                s.unlock_short_exposures()?;
+            }
             s.set_view_plan(&plan).map(drop)
         });
     }
@@ -868,7 +873,9 @@ impl App {
             row(ui, "Battery", s.battery_percent.map(|v| format!("{v:.0}%")));
             row(ui, "Free space", s.free_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0)));
         });
+    }
 
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
         let mut clear = false;
         header(ui, "Log", |ui| clear = ui.small_button("Clear").clicked());
         if clear {
@@ -1131,6 +1138,10 @@ impl App {
                     self.confirm = Some(Confirm::PowerOff);
                 }
                 ui.separator();
+                if ui.checkbox(&mut self.show_log, "Show Log").clicked() {
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Exit").clicked() {
                     ui.close_menu();
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1139,7 +1150,7 @@ impl App {
             ui.separator();
             ui.spacing_mut().button_padding.x = 14.0;
             for (tab, name) in
-                [(Tab::Tonight, "Tonight"), (Tab::Live, "Live view"), (Tab::Files, "Files")]
+                [(Tab::Live, "Live View"), (Tab::Tonight, "Plan"), (Tab::Files, "Files")]
             {
                 let on = self.tab == tab;
                 let b = egui::Button::new(name).min_size(egui::vec2(0.0, 32.0));
@@ -1181,11 +1192,14 @@ impl App {
             _ => None,
         };
         let exposure = self.exposure_s.filter(|_| self.session().is_some());
+        let firmware = self.status.device.firmware_int;
         let context = tonight::Context {
             now: chrono::Utc::now().timestamp(),
             blocked,
             running: self.plan_running(),
-            plan_options: self.status.device.firmware_int.is_some_and(|v| v >= 2900),
+            plan_options: firmware.is_some_and(|v| v >= 2900),
+            old_firmware: firmware.is_some_and(|v| v < 2900),
+            exposure_s: exposure,
             camera: exposure.map(|s| format!("{s} s exposures, gain {}", self.gain)),
             resolving: self.finding,
         };
@@ -1289,6 +1303,7 @@ impl eframe::App for App {
         storage.set_string("target", self.target.clone());
         storage.set_string("ra", self.ra.clone());
         storage.set_string("dec", self.dec.clone());
+        storage.set_string("show_log", self.show_log.to_string());
         storage.set_string("tonight", self.tonight.save());
     }
 }
@@ -1311,6 +1326,17 @@ impl App {
             .exact_height(27.0)
             .frame(style::panel_frame(ctx))
             .show(ctx, |ui| self.bottom_bar(ui));
+        if self.show_log {
+            egui::TopBottomPanel::bottom("log")
+                .resizable(true)
+                .default_height(130.0)
+                .height_range(70.0..=300.0)
+                .frame(style::panel_frame(ctx))
+                .show(ctx, |ui| {
+                    block(ui);
+                    self.log_panel(ui);
+                });
+        }
         if self.tab == Tab::Tonight {
             self.tonight_screen(ctx, !modal);
         } else {
@@ -1416,6 +1442,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_log_is_on_every_tab_until_hidden() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None), ctx };
+        b.app.note(DIM, "something happened");
+        for tab in ["Live View", "Plan", "Files"] {
+            b.click(tab);
+            assert!(b.find("something happened").is_some(), "{tab}");
+        }
+        for shown in [false, true] {
+            b.click("File");
+            b.click("Show Log");
+            for tab in ["Live View", "Plan", "Files"] {
+                b.click(tab);
+                assert_eq!(b.find("something happened").is_some(), shown, "{tab}");
+            }
+        }
+    }
+
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
     #[test]
     #[ignore = "needs the simulator, started with --fast"]
@@ -1425,6 +1470,7 @@ mod tests {
         // Two coordinates typed in, so that the test does not need the internet.
         b.app.tonight.add("M 31".into(), 0.7123, 41.269);
         b.app.tonight.add("M 81".into(), 9.926, 69.07);
+        b.click("Plan");
         assert!(b.find("Where are you observing from?").is_some());
 
         b.click("File");
@@ -1433,6 +1479,8 @@ mod tests {
         b.frame(vec![Input::Text("127.0.0.1".into())]);
         b.click("Connect");
         b.wait("the connection", |a| a.session().is_some());
+        assert!(b.app.tab == Tab::Live);
+        b.click("Plan");
         b.wait("the site", |a| a.tonight.save().contains("\"lat\":\"53.500\""));
 
         // The night in progress, or the coming one, has room near its end.
@@ -1448,10 +1496,12 @@ mod tests {
         }
         assert_eq!(b.app.tonight.blocks.len(), 2, "{:?}", b.app.tonight.blocks);
 
+        b.app.tonight.targets[0].exposure_s = Some(5);
         b.click("Start this plan");
         assert!(b.app.plan_running() && !b.app.idle());
         b.wait("stacking", |a| a.stacking());
         assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
+        assert_eq!(b.app.status.exposure_ms, Some(5000.0));
         assert!(b.app.plan_running());
         assert!(b.find("The plan is running").is_some());
 

@@ -30,10 +30,10 @@ another terminal and connect to `127.0.0.1`.
 
 ## Plan a night
 
-**Tonight** shows how high your targets get between sunset and sunrise. Add targets,
+**Plan** shows how high your targets get between sunset and sunrise. Add targets,
 drag them onto the chart, adjust the blocks underneath, and press **Start this
 plan**. The telescope then works through the plan by itself, even if the app closes.
-Set exposure and gain in **Live view** first. Not yet tried with a real telescope.
+Set the gain in **Live View** first; the exposure can be chosen for each target. Not yet tried with a real telescope.
 
 ## Good to know
 

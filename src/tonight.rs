@@ -1,9 +1,10 @@
-//! The Tonight screen: what is up, when, and in which order to observe it.
+//! The Plan tab, for tonight: what is up, when, and in which order to observe it.
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke};
 use seestar::plan::Plan;
 use serde_json::{json, Value};
 
+use crate::app::EXPOSURES;
 use crate::night::{self, clock, duration, Block, Grip, Night, Target, Track};
 use crate::sky::Site;
 use crate::style::{self, primary, AMBER, DIM};
@@ -39,6 +40,10 @@ pub struct Context {
     pub running: bool,
     /// Plans can refocus and park (firmware 9 or later).
     pub plan_options: bool,
+    /// Connected to a telescope that cannot do those things.
+    pub old_firmware: bool,
+    /// The telescope's general exposure setting, in seconds.
+    pub exposure_s: Option<u32>,
     /// Exposure and gain in use, which a plan does not carry.
     pub camera: Option<String>,
     /// Looking up a target's coordinates.
@@ -69,6 +74,8 @@ pub struct Tonight {
     pub min_altitude: f64,
     pub refocus: bool,
     pub park: bool,
+    /// Free text. Unlike the blocks, it is kept when the night is over.
+    pub notes: String,
     /// Typed by the user; otherwise the site follows the telescope.
     own_site: bool,
     lat: String,
@@ -103,6 +110,7 @@ impl Default for Tonight {
             min_altitude: 20.0,
             refocus: true,
             park: true,
+            notes: String::new(),
             own_site: false,
             lat: String::new(),
             lon: String::new(),
@@ -131,6 +139,7 @@ impl Tonight {
         s.min_altitude = v["min_altitude"].as_f64().unwrap_or(20.0).clamp(0.0, 80.0);
         s.refocus = v["refocus"].as_bool().unwrap_or(true);
         s.park = v["park"].as_bool().unwrap_or(true);
+        s.notes = field("notes");
         s.noon = v["noon"].as_i64().unwrap_or(0);
         for t in v["targets"].as_array().into_iter().flatten() {
             let (Some(name), Some(ra), Some(dec)) =
@@ -143,6 +152,9 @@ impl Tonight {
                 ra,
                 dec,
                 lp_filter: t["lp_filter"].as_bool().unwrap_or(false),
+                exposure_s: t["exposure_s"]
+                    .as_u64()
+                    .and_then(|s| EXPOSURES.into_iter().find(|&e| e as u64 == s)),
                 color: t["color"].as_u64().unwrap_or(0) as usize % COLORS.len(),
             });
         }
@@ -165,7 +177,7 @@ impl Tonight {
             .targets
             .iter()
             .map(|t| {
-                json!({"name": t.name, "ra": t.ra, "dec": t.dec, "lp_filter": t.lp_filter,
+                json!({"name": t.name, "ra": t.ra, "dec": t.dec, "lp_filter": t.lp_filter, "exposure_s": t.exposure_s,
                        "color": t.color})
             })
             .collect();
@@ -173,7 +185,7 @@ impl Tonight {
             self.blocks.iter().map(|b| json!([b.target, b.start, b.end])).collect();
         json!({"lat": self.lat, "lon": self.lon, "own_site": self.own_site,
                "min_altitude": self.min_altitude, "refocus": self.refocus, "park": self.park,
-               "noon": self.noon, "targets": targets, "blocks": blocks})
+               "noon": self.noon, "notes": self.notes, "targets": targets, "blocks": blocks})
         .to_string()
     }
 
@@ -199,7 +211,7 @@ impl Tonight {
         if self.name.trim() == name {
             self.name.clear();
         }
-        self.targets.push(Target { name, ra, dec, lp_filter: false, color });
+        self.targets.push(Target { name, ra, dec, lp_filter: false, exposure_s: None, color });
         self.selected = Some(self.targets.len() - 1);
     }
 
@@ -241,6 +253,9 @@ impl Tonight {
                 if plan_options {
                     plan.refocus = Some(self.refocus);
                     plan.park_at_end = Some(self.park);
+                } else {
+                    // Only newer firmware knows these.
+                    plan.targets.iter_mut().for_each(|t| t.extra.clear());
                 }
                 let sun = night::remaining(&self.blocks, now)
                     .iter()
@@ -284,7 +299,7 @@ impl Tonight {
                 action = action.take().or(footer.inner);
                 egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        self.plan_area(ui, app.now);
+                        self.plan_area(ui, app);
                     });
                 });
             });
@@ -450,7 +465,7 @@ impl Tonight {
         }
     }
 
-    fn plan_area(&mut self, ui: &mut egui::Ui, now: i64) {
+    fn plan_area(&mut self, ui: &mut egui::Ui, app: &Context) {
         let Some(n) = &self.night else {
             self.dropped = None;
             ui.add_space(80.0);
@@ -469,16 +484,27 @@ impl Tonight {
             ui.label(RichText::new(n.moon_text()).color(AMBER));
         });
         ui.add_space(6.0);
-        self.chart(ui, now);
+        self.chart(ui, app.now);
         ui.add_space(10.0);
-        self.table(ui);
+        self.table(ui, app);
+        ui.add_space(10.0);
+        ui.label(RichText::new("Notes").strong());
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.notes)
+                .id_salt("plan_notes")
+                .desired_width(f32::INFINITY)
+                .desired_rows(4)
+                .margin(vec2(8.0, 7.0))
+                .hint_text("Anything to remember about this plan"),
+        );
     }
 
     fn chart(&mut self, ui: &mut egui::Ui, now: i64) {
         let Some(n) = &self.night else { return };
         let width = ui.available_width();
         // Leave room for a few rows of the table when the window is low.
-        let height = (width * 0.3).min(ui.available_height() - 230.0).max(160.0);
+        let height = (width * 0.3).min(ui.available_height() - 280.0).max(160.0);
         let (outer, _) = ui.allocate_exact_size(vec2(width, height + 72.0), Sense::hover());
         let plot =
             Rect::from_min_size(outer.min + vec2(34.0, 8.0), vec2(outer.width() - 46.0, height));
@@ -658,16 +684,18 @@ impl Tonight {
         }
     }
 
-    fn table(&mut self, ui: &mut egui::Ui) {
+    fn table(&mut self, ui: &mut egui::Ui, app: &Context) {
         if self.blocks.is_empty() {
             return;
         }
         let mut remove = None;
         egui::Frame::none().fill(style::SIDE_BG).rounding(4.0).inner_margin(10.0).show(ui, |ui| {
-            let column = (ui.available_width() / 6.0 - 12.0).max(80.0);
-            let grid = egui::Grid::new("plan").num_columns(6).min_col_width(column);
+            let column = (ui.available_width() / 6.5 - 12.0).max(80.0);
+            let grid = egui::Grid::new("plan").num_columns(7).min_col_width(column);
             grid.spacing(vec2(12.0, 10.0)).show(ui, |ui| {
-                for title in ["Target", "Time", "Altitude", "Moon distance", "Filter", ""] {
+                for title in
+                    ["Target", "Time", "Altitude", "Moon distance", "Exposure", "Filter", ""]
+                {
                     ui.label(RichText::new(title).color(DIM));
                 }
                 ui.end_row();
@@ -691,6 +719,25 @@ impl Tonight {
                         }
                         m => RichText::new(format!("{m:.0}°")),
                     });
+                    let default = match app.exposure_s {
+                        Some(s) => format!("Default ({s} s)"),
+                        None => "Default".into(),
+                    };
+                    let chosen = t.exposure_s.filter(|_| !app.old_firmware);
+                    ui.add_enabled_ui(!app.old_firmware, |ui| {
+                        egui::ComboBox::from_id_salt(("exposure", i))
+                            .selected_text(chosen.map_or(default.clone(), |s| format!("{s} s")))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut t.exposure_s, None, default);
+                                for s in EXPOSURES {
+                                    let label = format!("{s} s");
+                                    ui.selectable_value(&mut t.exposure_s, Some(s), label);
+                                }
+                            })
+                            .response
+                            .on_hover_text("Default is the exposure set in Live View")
+                            .on_disabled_hover_text("Needs firmware 9 or later");
+                    });
                     let names = ["None", "Light pollution"];
                     egui::ComboBox::from_id_salt(("filter", i))
                         .selected_text(names[t.lp_filter as usize])
@@ -698,7 +745,7 @@ impl Tonight {
                             ui.selectable_value(&mut t.lp_filter, false, names[0]);
                             ui.selectable_value(&mut t.lp_filter, true, names[1]);
                         });
-                    if ui.small_button("Remove").clicked() {
+                    if ui.button("✖").on_hover_text("Take out of the plan").clicked() {
                         remove = Some(i);
                     }
                     ui.end_row();
@@ -742,8 +789,9 @@ impl Tonight {
                     action = Some(self.start(app.now, app.plan_options));
                 }
                 if let Some(camera) = &app.camera {
-                    ui.label(RichText::new(camera).color(DIM))
-                        .on_hover_text("Set these in Live view before starting the plan");
+                    ui.label(RichText::new(camera).color(DIM)).on_hover_text(
+                        "Set these in Live View. An exposure chosen in the table is used instead.",
+                    );
                 }
             });
         });
@@ -791,6 +839,8 @@ mod tests {
                 blocked: self.blocked,
                 running: false,
                 plan_options: true,
+                old_firmware: false,
+                exposure_s: Some(20),
                 camera: None,
                 resolving: false,
             };
@@ -871,6 +921,55 @@ mod tests {
         b.blocked = Some("The telescope is busy");
         let start = b.find("Start this plan");
         assert_eq!(b.drag(start, start), None);
+    }
+
+    #[test]
+    fn exposure_goes_with_the_plan_and_the_cross_removes() {
+        let mut b = Bench::new();
+        for (name, at) in [("M 31", 0.3), ("M 81", 0.6)] {
+            let row = b.find(name);
+            b.drag(row, b.line(at));
+        }
+        let combo = b.find("Default (20 s)");
+        b.drag(combo, combo);
+        let choice = b.find("30 s");
+        b.drag(choice, choice);
+        assert_eq!(b.tonight.targets[0].exposure_s, Some(30));
+        assert_eq!(Tonight::load(&b.tonight.save()).targets, b.tonight.targets);
+
+        let extra = |action| match action {
+            Action::Start(plan, _) => {
+                plan.targets.into_iter().map(|t| Value::Object(t.extra)).collect::<Vec<_>>()
+            }
+            other => panic!("{other:?}"),
+        };
+        let camera = json!({"camera": {"exp_ms": {"stack_l": 30_000}}});
+        assert_eq!(extra(b.tonight.start(b.now, true)), [camera, json!({})]);
+        assert_eq!(extra(b.tonight.start(b.now, false)), [json!({}), json!({})]);
+
+        let cross = b.find("✖"); // the first row
+        b.drag(cross, cross);
+        assert_eq!(b.tonight.blocks.iter().map(|b| b.target).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn notes_are_typed_saved_and_kept() {
+        let mut b = Bench::new();
+        let hint = b.find("Anything to remember about this plan");
+        b.drag(hint, hint);
+        b.frame(vec![Event::Text("Dew after 2.".into())]);
+        b.frame(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        b.frame(vec![Event::Text("\"Trees\" east".into())]);
+        let mut again = Tonight::load(&b.tonight.save());
+        assert_eq!(again.notes, "Dew after 2.\n\"Trees\" east");
+        again.refresh(b.now + 86_400); // the next night
+        assert_eq!(again.notes, b.tonight.notes);
     }
 
     #[test]

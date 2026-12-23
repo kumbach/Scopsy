@@ -1,6 +1,6 @@
 # Interface redesign
 
-Tonight is built (`src/tonight.rs`, `src/night.rs`); the other three are not.
+Tonight is built, as the tab **Plan** (`src/tonight.rs`, `src/night.rs`); the other three are not.
 `screens.png` shows all four screens. The `.html` files are the mockup sources: read them for exact colours,
 sizes and wording, but build in egui. They need the design tool to display.
 
@@ -25,7 +25,7 @@ the scope, at a desk and unattended. Style: Fitsy's family, more polished.
   telescope, as is everything below; it comes from seestarpy's documentation.
 - `start_min` counts from midnight on the telescope's clock, so the app sets that
   clock first. Times past midnight are above 1440. A start in the past begins at once.
-- A plan does not carry exposure or gain; those are set beforehand.
+- A plan can carry an exposure per target (firmware 9 or later), but not the gain.
 - STOP ends the plan before the view, or the next target could still start.
 - `Plan::refocus` and `Plan::park_at_end` need firmware 9 or later.
 - `cargo run -p seestar --example simulator -- --fast` runs a plan minute per second.

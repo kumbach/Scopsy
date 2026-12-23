@@ -368,6 +368,9 @@ fn run_plan(job: u64, list: Vec<Value>, park: bool, scope: &Shared, clients: &Cl
         if !fast && !wait(start * 60 - now()) {
             return state("cancel");
         }
+        if let Some(ms) = t["camera"]["exp_ms"]["stack_l"].as_i64() {
+            scope.lock().unwrap().exposure_ms = ms;
+        }
         give("iscope_start_view", t.clone());
         if !wait(6) {
             return state("cancel");
