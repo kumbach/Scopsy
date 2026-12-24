@@ -47,7 +47,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Scopsy - Seestar Control",
+        "Scopsy",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, cc.storage, folder)))),
     )

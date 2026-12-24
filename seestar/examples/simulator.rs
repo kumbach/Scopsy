@@ -144,6 +144,7 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         "get_device_state" => json!({
             "device": {"product_model": "Seestar S50 Pro (simulated)", "sn": "simulator",
                        "firmware_ver_string": "9.31", "firmware_ver_int": 2931, "focal_len": 260.0},
+            "ap": {"ssid": "S50-Simulator"},
             "camera": {"debayer_pattern": "GR"},
             "mount": {"close": s.parked, "tracking": s.tracking, "equ_mode": s.eq_mode},
             "pi_status": {"battery_capacity": 81, "charge_online": false, "temp": 21.5},

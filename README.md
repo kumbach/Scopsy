@@ -44,9 +44,9 @@ The pencil renames the current one. Not yet tried with a real telescope.
   lets it interrupt opening or parking the arm is not known.
 - Moving and focusing are locked while stacking. Stop stacking first.
 - A direction button moves the telescope for up to a second after release.
-- **Mount** at the top of **Live View**, or **File / Preferences...**, sets the mount mode.
+- **Mount** at the top of **Live View** sets the mount mode.
   The telescope can change it only by folding its arm, so choosing a different mode moves it.
-- **File / Preferences...** also sets how stacked images reach the live preview: **JPG** is
+- **File / Preferences...** sets how stacked images reach the live preview: **JPG** is
   quick and already stretched, **FIT (raw)** is unstretched 16-bit data, but about 50 MB an
   image. The telescope keeps this setting, and shares it with the phone app.
 - Slewing within 20 degrees of the Sun asks for confirmation. The direction

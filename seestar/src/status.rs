@@ -17,6 +17,9 @@ pub struct Coords {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeviceInfo {
+    /// The name its owner gave it, which is also that of its own Wi-Fi network.
+    /// Only [`Seestar::status`] asks for it.
+    pub name: Option<String>,
     pub model: Option<String>,
     pub serial: Option<String>,
     pub firmware: Option<String>,
@@ -96,8 +99,11 @@ fn location(v: &Value) -> Option<(f64, f64)> {
     (known && lat.abs() <= 90.0 && lon.abs() <= 360.0).then_some((lat, lon))
 }
 
-fn device_info(d: &Value) -> DeviceInfo {
+/// From the `device` and `ap` parts of the device state.
+fn device_info(state: &Value) -> DeviceInfo {
+    let d = &state["device"];
     DeviceInfo {
+        name: text(&state["ap"]["ssid"]).filter(|n| !n.is_empty()),
         model: text(&d["product_model"]),
         serial: text(&d["sn"]),
         firmware: text(&d["firmware_ver_string"]),
@@ -117,7 +123,7 @@ pub fn azimuth_to_compass(degrees: f64) -> &'static str {
 
 impl Seestar {
     pub fn device_info(&self) -> Result<DeviceInfo> {
-        Ok(device_info(&self.get_device_state(&["device"])?["device"]))
+        Ok(device_info(&self.get_device_state(&["device"])?))
     }
 
     pub fn is_eq_mode(&self) -> Result<bool> {
@@ -151,6 +157,7 @@ impl Seestar {
             "storage",
             "setting",
             "device",
+            "ap",
         ])?;
         let app = self.iscope_get_app_state()?;
         // Coordinates can be refused while parked; that is not an error here.
@@ -169,7 +176,7 @@ impl Seestar {
         };
         let (target_ra, target_dec) = pair(&view["target_ra_dec"], "ra", "dec");
         Ok(Status {
-            device: device_info(&dev["device"]),
+            device: device_info(&dev),
             mode: text(&view["mode"]),
             state: text(&view["state"]),
             stage: text(&view["stage"]),

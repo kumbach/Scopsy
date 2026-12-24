@@ -44,9 +44,8 @@ const QUIET: [&str; 10] = [
 /// The preferences as chosen in the dialog, not saved yet.
 #[derive(Default)]
 struct Preferences {
-    /// `None` until the telescope has told its mode.
-    eq_mode: Option<bool>,
-    /// The live preview's stacked images: raw, or else JPEG.
+    /// The live preview's stacked images: raw, or else JPEG. `None` until the
+    /// telescope has told.
     raw_images: Option<bool>,
 }
 
@@ -99,6 +98,8 @@ pub struct App {
     preferences: Option<Preferences>,
     /// Set by STOP, for operations of more than one step.
     stopped: Arc<AtomicBool>,
+    /// The window title as last set.
+    title: String,
 
     status: Status,
     /// The connection is down and being re-established.
@@ -171,6 +172,7 @@ impl App {
             connect_dialog: None,
             preferences: None,
             stopped: Default::default(),
+            title: String::new(),
             status: Status::default(),
             reconnecting: false,
             operation: None,
@@ -954,7 +956,6 @@ impl App {
     fn summary(&mut self, ui: &mut egui::Ui) {
         let s = &self.status;
         let online = matches!(self.link, Link::Online(_));
-        let name = online.then(|| s.device.model.clone().unwrap_or("Seestar".into()));
         let mount = s.eq_mode.map(|eq| {
             let mode = mode_name(eq);
             match (s.parked, s.tracking) {
@@ -973,7 +974,6 @@ impl App {
         let degrees = |t: f64| format!("{t:.1} °C");
         let source = "Weather data by Open-Meteo.com, for your observing site";
         let items = [
-            ("Telescope", name, PANEL_TEXT),
             ("Activity", self.activity(), PANEL_TEXT),
             ("Mount", mount, PANEL_TEXT),
             ("Tilt", s.balance_angle.map(|v| format!("{v:.2}°")), PANEL_TEXT),
@@ -1413,7 +1413,9 @@ impl App {
                 if ui.add_enabled(online, button).on_hover_text(tip).clicked() {
                     self.stop();
                 }
-                if !online {
+                if online {
+                    self.telescope_name(ui);
+                } else {
                     ui.label(RichText::new("Not connected").color(DIM));
                 }
             });
@@ -1469,48 +1471,56 @@ impl App {
         }
     }
 
+    /// "Scopsy", with the name of the telescope while there is one.
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let device = &self.status.device;
+        let title = match device.name.as_ref().or(device.model.as_ref()) {
+            Some(name) if self.session().is_some() => format!("Scopsy - {name}"),
+            _ => "Scopsy".into(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    /// The telescope's name, and below it what kind it is.
+    fn telescope_name(&self, ui: &mut egui::Ui) {
+        let device = &self.status.device;
+        let model = device.model.as_deref().unwrap_or("Seestar");
+        let mut text = egui::text::LayoutJob::default();
+        let mut add = |line: &str, size, color| {
+            text.append(
+                line,
+                0.0,
+                egui::TextFormat::simple(egui::FontId::proportional(size), color),
+            );
+        };
+        if let Some(name) = &device.name {
+            add(&format!("{name}\n"), 14.0, PANEL_TEXT);
+        }
+        add(model, 11.0, DIM);
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(text).halign(egui::Align::Max).extend());
+    }
+
     fn show_preferences(&mut self, ctx: &egui::Context, below_menu: f32) {
         let Some(mut prefs) = self.preferences.take() else { return };
-        let current = self.session().and(self.status.eq_mode);
-        prefs.eq_mode = prefs.eq_mode.or(current);
-        let current_raw = self.session().and(self.status.raw_images);
-        prefs.raw_images = prefs.raw_images.or(current_raw);
-        // Without a connection there is nothing to compare with, or to change.
-        let changed = current.is_some() && prefs.eq_mode != current;
-        let blocked = changed && !self.idle();
+        let current = self.session().and(self.status.raw_images);
+        prefs.raw_images = prefs.raw_images.or(current);
         let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        let choice =
-            |ui: &mut egui::Ui, title: &str, value: &mut Option<bool>, names: [&str; 2]| {
-                ui.add_enabled_ui(value.is_some(), |ui| {
-                    ui.horizontal(|ui| {
-                        let left = ui.cursor().left();
-                        ui.label(title);
-                        ui.add_space(left + 100.0 - ui.cursor().left());
-                        ui.radio_value(value, Some(false), names[0]);
-                        ui.add_space(8.0);
-                        ui.radio_value(value, Some(true), names[1]);
-                    });
+        style::dialog(ctx, below_menu, egui::vec2(420.0, 180.0), "Preferences", |ui| {
+            ui.add_enabled_ui(current.is_some(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Live Preview");
+                    ui.add_space(12.0);
+                    ui.radio_value(&mut prefs.raw_images, Some(false), "JPG");
+                    ui.add_space(8.0);
+                    ui.radio_value(&mut prefs.raw_images, Some(true), "FIT (raw)");
                 });
-                ui.add_space(4.0);
-            };
-        style::dialog(ctx, below_menu, egui::vec2(420.0, 270.0), "Preferences", |ui| {
-            choice(ui, "Mount Mode", &mut prefs.eq_mode, [mode_name(false), mode_name(true)]);
-            let (text, color) = match current {
-                None => ("Connect to a telescope to see and change its mount mode.", DIM),
-                _ if blocked => {
-                    ("The telescope is busy. Stop it, or wait, before changing the mode.", RED)
-                }
-                _ if changed => (
-                    "Saving moves the telescope: it opens the arm if it is folded, then folds \
-                     it in the new mode. Keep the arm clear.",
-                    style::AMBER,
-                ),
-                _ => ("Changing the mode makes the telescope fold its arm.", DIM),
-            };
-            ui.label(RichText::new(text).size(12.0).color(color));
-            ui.add_space(14.0);
-            choice(ui, "Live Preview", &mut prefs.raw_images, ["JPG", "FIT (raw)"]);
-            let text = match (current, prefs.raw_images) {
+            });
+            ui.add_space(6.0);
+            let text = match (self.session(), prefs.raw_images) {
                 (None, _) => "Connect to a telescope to see and change its image format.",
                 (_, None) => "This telescope does not offer a choice of image format.",
                 (_, Some(false)) => {
@@ -1524,7 +1534,7 @@ impl App {
             ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                save = ui.add_enabled(!blocked, primary("Save")).clicked();
+                save = ui.add(primary("Save")).clicked();
                 cancel |= ui.button("Cancel").clicked();
             });
         });
@@ -1535,14 +1545,11 @@ impl App {
             self.preferences = Some(prefs);
             return;
         }
-        if let (Some(raw), true) = (prefs.raw_images, prefs.raw_images != current_raw) {
+        if let (Some(raw), true) = (prefs.raw_images, prefs.raw_images != current) {
             // The next status report corrects this if it fails.
             self.status.raw_images = Some(raw);
             let done = if raw { "FIT (raw)" } else { "JPG" };
             self.quick("Live preview format", done, move |s| s.set_raw_images(raw));
-        }
-        if let (Some(eq), true) = (prefs.eq_mode, changed) {
-            self.change_mount_mode(eq);
         }
     }
 
@@ -1646,6 +1653,7 @@ impl eframe::App for App {
 impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         self.receive();
+        self.update_title(ctx);
         // Keeps the keyboard, too, away from what is behind the dialog.
         let modal = self.connect_dialog.is_some() || self.preferences.is_some();
         let block = |ui: &mut egui::Ui| {
@@ -1855,13 +1863,14 @@ mod tests {
     fn preferences_need_a_telescope() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        (b.app.status.eq_mode, b.app.status.raw_images) = (Some(true), Some(true)); // left over
+        b.app.status.raw_images = Some(true); // left over
+        b.app.status.device.name = Some("Old".into());
+        b.frame(vec![]);
+        assert_eq!(b.app.title, "Scopsy");
         b.click("File");
         b.click("Preferences...");
-        b.click("ALT/AZ");
         b.click("JPG");
-        let prefs = b.app.preferences.as_ref().unwrap();
-        assert_eq!((prefs.eq_mode, prefs.raw_images), (None, None));
+        assert_eq!(b.app.preferences.as_ref().unwrap().raw_images, None);
         b.click("Plan"); // the menu bar stays in reach, with STOP
         assert!(b.app.tab == Tab::Tonight && b.app.preferences.is_some());
         b.click("Save");
@@ -1878,6 +1887,20 @@ mod tests {
         b.app.connect("127.0.0.1".into());
         b.wait("the connection", |a| a.session().is_some());
         let scope = b.app.session().unwrap().scope.clone();
+        b.frame(vec![]);
+        assert_eq!(b.app.title, "Scopsy - S50-Simulator");
+        // Its name is next to STOP, within the bar.
+        let name = b.frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("S50-Simulator\nSeestar S50") => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        });
+        let (name, stop) = (name.unwrap(), b.find("STOP").unwrap());
+        assert!(name.right() < stop.x - 45.0 && name.right() > stop.x - 75.0, "{name:?}");
+        assert!(name.top() >= 0.0 && (name.center().y - stop.y).abs() < 3.0, "{name:?}");
+        assert!(name.height() < 34.0, "{name:?}");
+
         scope.set_raw_images(false).unwrap();
         scope.goto_target("M 42", 5.588, -5.39, false, |_| {}).unwrap();
         scope.iscope_start_stack(true).unwrap();
@@ -1909,34 +1932,25 @@ mod tests {
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.app.connect("127.0.0.1".into());
         b.wait("the connection", |a| a.session().is_some());
-        let choose = |b: &mut Bench, mode: &str, button: &str| {
-            b.click("File");
-            b.click("Preferences...");
-            b.click(mode);
-            b.click(button);
-            assert!(b.app.preferences.is_none());
-        };
         let start = b.app.status.eq_mode.unwrap();
-        let (same, other) = if start { ("EQ", "ALT/AZ") } else { ("ALT/AZ", "EQ") };
-        choose(&mut b, same, "Save");
-        choose(&mut b, other, "Cancel");
-        assert!(b.app.operation.is_none(), "nothing to change");
+        let list = format!("{}, parked", mode_name(start));
+        b.wait("the arm", |a| a.status.parked == Some(true));
+        b.click(&list);
+        b.click(mode_name(start));
+        assert!(b.app.confirm.is_none() && b.app.operation.is_none(), "nothing to change");
 
         // STOP while the arm opens: it must not go on to fold it.
-        choose(&mut b, other, "Save");
+        b.click(&list);
+        b.click(mode_name(!start));
+        b.click("Change mode");
         assert!(b.app.operation.is_some());
         b.click("STOP");
         std::thread::sleep(Duration::from_secs(4));
         b.frame(vec![]);
-        assert_eq!(b.app.session().unwrap().scope.is_eq_mode().unwrap(), start);
+        let scope = b.app.session().unwrap().scope.clone();
+        assert_eq!(scope.is_eq_mode().unwrap(), start);
+        scope.park(|_| {}).unwrap();
 
-        for (mode, eq) in [(other, !start), (same, start)] {
-            choose(&mut b, mode, "Save");
-            b.wait("the mode", |a| a.operation.is_none() && a.status.eq_mode == Some(eq));
-            assert!(b.app.log.iter().any(|l| l.2.ends_with("mode: done")));
-        }
-
-        // The same from the panel, which asks first.
         for (eq, answer) in [(!start, "Cancel"), (!start, "Change mode"), (start, "Change mode")] {
             b.wait("the arm", |a| a.status.parked == Some(true));
             let now = b.app.status.eq_mode.unwrap();
@@ -1963,6 +1977,7 @@ mod tests {
                     && a.status.parked == Some(true)
             });
         }
+        assert!(b.app.log.iter().any(|l| l.2.ends_with("mode: done")));
     }
 
     #[test]
@@ -2009,7 +2024,7 @@ mod tests {
         b.wait("the connection", |a| a.session().is_some());
         assert!(b.app.tab == Tab::Live);
         b.wait("the dew heater", |a| a.heater == Some(false));
-        for text in ["Telescope", "Dew heater", "21.5 °C", "18.4 °C", "Off", "EQ, parked"] {
+        for text in ["Dew heater", "21.5 °C", "18.4 °C", "Off", "EQ, parked"] {
             assert!(b.find(text).is_some(), "{text}");
         }
         // The switch in the panel; the first of that name is the topmost.
