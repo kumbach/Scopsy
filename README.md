@@ -70,6 +70,10 @@ status and the log. It cannot control anything.
 - **AF** on the image in **Live View** focuses automatically. **MF** opens a small window with
   the focus position and buttons to change it; it can stay open while you use the rest.
   The telescope button below them opens such a window with the controls of the mount.
+- The binoculars below the name of the target select another one.
+- The lowest button on the image opens **Capture**: exposure, gain and **Start stacking**. It has
+  a red border while the telescope is stacking; press it then to stop.
+- Right-click the image to save it, to switch to the wide camera, or to turn the live view off.
 - A direction button moves the telescope for up to a second after release.
 - **Mount** at the top of **Live View** sets the mount mode.
   The telescope can change it only by folding its arm, so choosing a different mode moves it.

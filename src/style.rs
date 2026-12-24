@@ -14,6 +14,8 @@ pub const AMBER: Color32 = Color32::from_rgb(240, 207, 122);
 pub const TAB: Color32 = Color32::from_rgb(31, 95, 180);
 pub const BLUE: Color32 = Color32::from_rgb(45, 125, 235);
 pub const RED: Color32 = Color32::from_rgb(255, 110, 110);
+/// Around the capture button while the telescope is stacking.
+const CAPTURING: Color32 = Color32::from_rgb(235, 45, 45);
 pub const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 pub const DIM: Color32 = Color32::from_gray(150);
 
@@ -90,6 +92,8 @@ pub fn switch(ui: &mut egui::Ui, on: Option<bool>) -> egui::Response {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
+    /// Binoculars.
+    Target,
     /// A picture within the corners of a frame.
     Fit,
     /// Arrows to all corners.
@@ -99,15 +103,22 @@ pub enum Icon {
     ManualFocus,
     /// A telescope on its tripod.
     Mount,
+    /// A pile of frames, with a red border while it grows.
+    Capture {
+        running: bool,
+    },
 }
 
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     let name = match icon {
+        Icon::Target => "Select target",
         Icon::Fit => "Fit to view",
         Icon::Fill => "Fill the view",
         Icon::AutoFocus => "Autofocus",
         Icon::ManualFocus => "Manual focus",
         Icon::Mount => "Mount",
+        Icon::Capture { running: false } => "Capture",
+        Icon::Capture { running: true } => "Stop the capture",
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
     response
@@ -129,6 +140,36 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         line((0.0, -2.0), (0.0, 2.5), 2.0);
         for x in [-5.5, 0.0, 5.5] {
             line((0.0, 2.0), (x, 9.5), 1.5);
+        }
+        return response.on_hover_text(name);
+    }
+    if icon == Icon::Target {
+        let color = look.fg_stroke.color;
+        let hinge = egui::Rect::from_center_size(c + egui::vec2(0.0, -1.0), egui::vec2(6.0, 4.0));
+        p.rect_filled(hinge, 0.0, color);
+        for x in [-1.0, 1.0] {
+            // An eyepiece, the barrel widening from it, and the front lens.
+            let at = |out: f32, y: f32| c + egui::vec2(x * out, y);
+            let eyepiece = egui::Rect::from_two_pos(at(2.5, -9.0), at(6.5, -6.5));
+            p.rect_filled(eyepiece, 1.0, color);
+            let barrel = vec![at(2.0, -5.5), at(7.0, -5.5), at(9.8, 4.0), at(1.2, 4.0)];
+            p.add(egui::Shape::convex_polygon(barrel, color, egui::Stroke::NONE));
+            p.circle_filled(at(5.5, 4.5), 4.5, color);
+            p.circle_filled(at(5.5, 4.5), 2.6, look.weak_bg_fill);
+        }
+        return response.on_hover_text(name);
+    }
+    if let Icon::Capture { running } = icon {
+        // Seen at an angle: the top one whole, the others by their near edges.
+        let at = |x: f32, y: f32| c + egui::vec2(x, y);
+        let top = vec![at(0.0, -8.0), at(8.5, -3.5), at(0.0, 1.0), at(-8.5, -3.5)];
+        p.add(egui::Shape::convex_polygon(top, look.fg_stroke.color, egui::Stroke::NONE));
+        for y in [0.5, 4.0] {
+            let edge = vec![at(-8.5, y), at(0.0, y + 4.5), at(8.5, y)];
+            p.add(egui::Shape::line(edge, stroke));
+        }
+        if running {
+            p.rect_stroke(rect, look.rounding, egui::Stroke::new(2.0_f32, CAPTURING));
         }
         return response.on_hover_text(name);
     }

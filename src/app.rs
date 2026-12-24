@@ -32,6 +32,7 @@ const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
 const SUN_LIMIT_DEG: f64 = 20.0;
 const LOG_LINES: usize = 300;
 const HEATER: &str = "Dew heater";
+const STACKING: &str = "Stacking";
 /// The signing key, looked for next to the exe.
 /// Housekeeping events that would drown out the interesting ones.
 const QUIET: [&str; 10] = [
@@ -94,6 +95,7 @@ enum Confirm {
     PowerOff,
     /// Equatorial, or else alt-az.
     MountMode(bool),
+    StopCapture,
 }
 
 pub struct App {
@@ -139,6 +141,9 @@ pub struct App {
     lp_filter: bool,
     resolving: bool,
     target_dialog: bool,
+    capture_dialog: bool,
+    /// When stacking was asked for, until the telescope reports it.
+    stack_asked: Option<Instant>,
     /// The window to focus by hand is open.
     focus_window: bool,
     /// The window with the controls of the mount is open.
@@ -226,6 +231,8 @@ impl App {
             lp_filter: false,
             resolving: false,
             target_dialog: false,
+            capture_dialog: false,
+            stack_asked: None,
             focus_window: false,
             mount_window: false,
             exposure_s: None,
@@ -330,9 +337,14 @@ impl App {
         self.status.stage.as_deref() == Some("Stack")
     }
 
+    /// Stacking, or about to: the telescope reports it only every few seconds.
+    fn capturing(&self) -> bool {
+        self.stacking() || self.stack_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(8))
+    }
+
     /// Nothing is running that a slew or focus change would spoil.
     fn idle(&self) -> bool {
-        self.operation.is_none() && !self.stacking() && !self.plan_running()
+        self.operation.is_none() && !self.capturing() && !self.plan_running()
     }
 
     /// The telescope is working through a plan, moving by itself.
@@ -400,6 +412,7 @@ impl App {
         self.files = None;
         self.download = None;
         self.exposure_s = None;
+        self.stack_asked = None;
         self.heater = None;
     }
 
@@ -495,6 +508,9 @@ impl App {
                 }
                 Msg::Status(id, status) if current == Some(id) => {
                     self.status = *status;
+                    if self.stacking() {
+                        self.stack_asked = None;
+                    }
                     if self.heater_set.is_none_or(|t| t.elapsed() > Duration::from_secs(6)) {
                         self.heater = self.status.dew_heater.or(self.heater);
                     }
@@ -521,6 +537,9 @@ impl App {
                         Ok(text) if text.is_empty() => {}
                         Ok(text) => self.say(GREEN, format!("{name}: {text}")),
                         Err(text) => {
+                            if name == STACKING {
+                                self.stack_asked = None;
+                            }
                             if name == HEATER {
                                 self.heater_set = None;
                                 self.heater = self.status.dew_heater;
@@ -684,6 +703,7 @@ impl App {
 
     fn stop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.stack_asked = None;
         let was = self.operation.take().map(|o| o.name);
         let plan = self.plan_running();
         self.reset_live();
@@ -847,47 +867,35 @@ fn floating(
 // ── the window ──────────────────────────────────────────────────────────
 
 impl App {
-    fn left_panel(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let ready = self.session().is_some() && !self.reconnecting;
-            // A picture can still be saved when the connection is gone.
-            self.camera_section(ui);
-            ui.add_enabled_ui(ready, |ui| {
-                self.capture_section(ui);
-            });
-        });
-    }
-
-    /// Which camera to watch.
-    fn camera_section(&mut self, ui: &mut egui::Ui) {
-        header(ui, "Camera", |_| {});
-        let mut camera = None;
-        ui.horizontal(|ui| {
-            let online = self.session().is_some();
-            ui.add_enabled_ui(online, |ui| {
-                let now = self.live.as_ref().map(|l| l.camera);
-                if ui.selectable_label(now == Some(Camera::Tele), "Telescope").clicked() {
-                    camera = Some(Camera::Tele);
+    /// The menu of the image: saving it, and which camera to watch.
+    fn image_menu(&mut self, ui: &mut egui::Ui) {
+        // A picture can still be saved when the connection is gone.
+        let save = egui::Button::new("Save image...");
+        if ui.add_enabled(self.image.is_some(), save).clicked() {
+            ui.close_menu();
+            self.save_image();
+        }
+        ui.separator();
+        let online = self.session().is_some();
+        let now = self.live.as_ref().map(|l| l.camera);
+        ui.add_enabled_ui(online, |ui| {
+            for (camera, name) in
+                [(Camera::Tele, "Telescope camera"), (Camera::Wide, "Wide camera")]
+            {
+                if ui.radio(now == Some(camera), name).clicked() {
+                    ui.close_menu();
+                    self.live_on = true;
+                    self.texture = None;
+                    self.image = None;
+                    self.start_live(camera);
                 }
-                if ui.selectable_label(now == Some(Camera::Wide), "Wide").clicked() {
-                    camera = Some(Camera::Wide);
-                }
-                if ui.selectable_label(online && !self.live_on, "Off").clicked() {
-                    self.live_on = false;
-                    self.live = None;
-                }
-            });
-            let save = egui::Button::new("Save image...");
-            if ui.add_enabled(self.image.is_some(), save).clicked() {
-                self.save_image();
+            }
+            if ui.radio(online && !self.live_on, "Live view off").clicked() {
+                ui.close_menu();
+                self.live_on = false;
+                self.live = None;
             }
         });
-        if let Some(camera) = camera {
-            self.live_on = true;
-            self.texture = None;
-            self.image = None;
-            self.start_live(camera);
-        }
     }
 
     fn show_target_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
@@ -961,61 +969,99 @@ impl App {
         ui.checkbox(&mut self.lp_filter, "Light pollution filter");
     }
 
-    fn capture_section(&mut self, ui: &mut egui::Ui) {
-        header(ui, "Capture", |_| {});
-        let stacking = self.stacking();
-        ui.add_enabled_ui(!stacking, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Exposure");
-                let text = self.exposure_s.map_or("-".into(), |s| format!("{s} s"));
-                egui::ComboBox::from_id_salt("exposure").width(70.0).selected_text(text).show_ui(
-                    ui,
-                    |ui| {
-                        for s in EXPOSURES {
-                            let label = format!("{s} s");
-                            if ui.selectable_value(&mut self.exposure_s, Some(s), label).changed() {
-                                if let Some(session) = self.session() {
-                                    session.set_exposure(s);
-                                }
-                            }
-                        }
-                    },
-                );
-                ui.label("Gain");
-                let r = ui.add(egui::DragValue::new(&mut self.gain).range(0..=400));
-                if r.drag_stopped() || r.lost_focus() {
-                    let gain = self.gain;
-                    self.quick("Gain", "changed", move |scope| scope.set_gain(gain).map(drop));
+    fn capture_button(&mut self, ui: &mut egui::Ui) {
+        let ready = self.session().is_some() && !self.reconnecting;
+        let capturing = self.capturing();
+        ui.add_enabled_ui(ready, |ui| {
+            let icon = Icon::Capture { running: capturing };
+            if style::icon_button(ui, icon).clicked() {
+                if capturing {
+                    self.confirm = Some(Confirm::StopCapture);
+                } else {
+                    self.confirm = None;
+                    self.capture_dialog = true;
                 }
-            });
+            }
         });
-        ui.horizontal(|ui| {
+    }
+
+    fn stop_capture(&mut self) {
+        let capturing = self.capturing();
+        self.stack_asked = None;
+        if self.plan_running() {
+            // It would only go on to its next target.
+            self.stop();
+        } else if capturing {
+            self.quick(STACKING, "stopped", |s| s.iscope_stop_view(Some("Stack")).map(drop));
+        } else {
+            self.say(PANEL_TEXT, "Nothing to stop: the telescope is not stacking");
+        }
+    }
+
+    fn show_capture_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        if !self.capture_dialog {
+            return;
+        }
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut start = false;
+        style::dialog(ctx, below_menu, egui::vec2(340.0, 128.0), "Capture", |ui| {
+            let ready = self.session().is_some() && !self.reconnecting;
+            let idle = ready && self.idle();
             let viewing = self.status.stage.as_deref() == Some("ContinuousExposure");
-            let idle = self.idle();
-            if stacking {
-                if ui.button("Stop stacking").clicked() {
-                    self.quick("Stacking", "stopped", |s| {
-                        s.iscope_stop_view(Some("Stack")).map(drop)
+            ui.add_enabled_ui(ready && !self.capturing(), |ui| self.capture_fields(ui));
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                start = ui
+                    .add_enabled(viewing && idle, primary("Start stacking"))
+                    .on_disabled_hover_text("Go to a target or start the camera first")
+                    .clicked();
+                let tip = "Live view of wherever the telescope is pointing now";
+                if ui
+                    .add_enabled(!viewing && idle, egui::Button::new("Start camera"))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    let lp = self.lp_filter;
+                    self.reset_live();
+                    self.quick("Camera", "started", move |s| {
+                        s.iscope_start_view(None, "Unknown", lp, "star", None).map(drop)
                     });
                 }
-            } else if ui
-                .add_enabled(viewing && idle, primary("Start stacking"))
-                .on_disabled_hover_text("Go to a target or start the camera first")
-                .clicked()
-            {
-                self.quick("Stacking", "started", |s| s.iscope_start_stack(true).map(drop));
-            }
-            let tip = "Live view of wherever the telescope is pointing now";
-            if ui
-                .add_enabled(!viewing && !stacking && idle, egui::Button::new("Start camera"))
-                .on_hover_text(tip)
-                .clicked()
-            {
-                let lp = self.lp_filter;
-                self.reset_live();
-                self.quick("Camera", "started", move |s| {
-                    s.iscope_start_view(None, "Unknown", lp, "star", None).map(drop)
-                });
+                close |= ui.button("Close").clicked();
+            });
+        });
+        if start {
+            self.stack_asked = Some(Instant::now());
+            self.quick(STACKING, "started", |s| s.iscope_start_stack(true).map(drop));
+        }
+        if start || close {
+            self.capture_dialog = false;
+        }
+    }
+
+    fn capture_fields(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Exposure");
+            let text = self.exposure_s.map_or("-".into(), |s| format!("{s} s"));
+            egui::ComboBox::from_id_salt("exposure").width(70.0).selected_text(text).show_ui(
+                ui,
+                |ui| {
+                    for s in EXPOSURES {
+                        let label = format!("{s} s");
+                        if ui.selectable_value(&mut self.exposure_s, Some(s), label).changed() {
+                            if let Some(session) = self.session() {
+                                session.set_exposure(s);
+                            }
+                        }
+                    }
+                },
+            );
+            ui.add_space(12.0);
+            ui.label("Gain");
+            let r = ui.add(egui::DragValue::new(&mut self.gain).range(0..=400));
+            if r.drag_stopped() || r.lost_focus() {
+                let gain = self.gain;
+                self.quick("Gain", "changed", move |scope| scope.set_gain(gain).map(drop));
             }
         });
     }
@@ -1450,10 +1496,11 @@ impl App {
                 ui.add(egui::Label::new(name).truncate().selectable(false));
             });
         let ready = self.session().is_some() && !self.reconnecting;
-        let button = egui::Button::new("Select Target").min_size(egui::vec2(0.0, 26.0));
-        if ui.add_enabled(ready, button).clicked() {
-            self.target_dialog = true;
-        }
+        ui.add_enabled_ui(ready, |ui| {
+            if style::icon_button(ui, Icon::Target).clicked() {
+                self.target_dialog = true;
+            }
+        });
     }
 
     fn live_tab(&mut self, ui: &mut egui::Ui) {
@@ -1511,9 +1558,10 @@ impl App {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, DIM);
         }
 
+        resp.context_menu(|ui| self.image_menu(ui));
         let bar = egui::Rect::from_min_size(
             rect.min + egui::vec2(8.0, 8.0),
-            egui::vec2(rect.width() - 16.0, 180.0),
+            egui::vec2(rect.width() - 16.0, 214.0),
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1528,6 +1576,7 @@ impl App {
             });
             ui.horizontal(|ui| self.focus_buttons(ui));
             self.mount_button(ui);
+            self.capture_button(ui);
         });
         self.show_focus_window(ui, rect);
         self.show_mount_window(ui, rect);
@@ -1649,6 +1698,7 @@ impl App {
                 if ui.button("Connect...").clicked() {
                     ui.close_menu();
                     self.target_dialog = false;
+                    self.capture_dialog = false;
                     self.preferences = None;
                     self.open_connect_dialog();
                 }
@@ -1674,6 +1724,7 @@ impl App {
                 if ui.add_enabled(online, power_off).clicked() {
                     ui.close_menu();
                     self.target_dialog = false;
+                    self.capture_dialog = false;
                     self.preferences = None;
                     self.confirm = Some(Confirm::PowerOff);
                 }
@@ -1681,6 +1732,7 @@ impl App {
                 if ui.button("Preferences...").clicked() {
                     ui.close_menu();
                     self.target_dialog = false;
+                    self.capture_dialog = false;
                     self.confirm = None;
                     self.preferences = Some(Preferences::default());
                 }
@@ -1951,6 +2003,21 @@ impl App {
                 ),
                 "Change mode",
             ),
+            Confirm::StopCapture => (
+                "Stop the current capture?",
+                match (self.plan_running(), self.frames()) {
+                    (true, _) => "This also ends the plan that is running.".into(),
+                    (_, Some(frames)) => {
+                        format!("This ends the stack, with {frames}. It cannot be continued.")
+                    }
+                    _ => "This ends the stack. It cannot be continued.".into(),
+                },
+                "Stop capture",
+            ),
+        };
+        let cancel = match confirm {
+            Confirm::StopCapture => "Keep going",
+            _ => "Cancel",
         };
         let mut answer = None;
         egui::Window::new(title)
@@ -1962,7 +2029,7 @@ impl App {
                 ui.label(text);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(cancel).clicked() {
                         answer = Some(false);
                     }
                     let red = egui::Button::new(RichText::new(action).color(Color32::WHITE))
@@ -1979,6 +2046,7 @@ impl App {
                 (true, Some(Confirm::PowerOff)) => {
                     self.quick("Power off", "shutting down", |s| s.pi_shutdown().map(drop))
                 }
+                (true, Some(Confirm::StopCapture)) => self.stop_capture(),
                 (true, Some(Confirm::MountMode(eq))) => {
                     // Something may have started while the question was open.
                     if self.idle() {
@@ -2035,8 +2103,10 @@ impl App {
             return;
         }
         // Keeps the keyboard, too, away from what is behind the dialog.
-        let modal =
-            self.connect_dialog.is_some() || self.preferences.is_some() || self.target_dialog;
+        let modal = self.connect_dialog.is_some()
+            || self.preferences.is_some()
+            || self.target_dialog
+            || self.capture_dialog;
         let block = |ui: &mut egui::Ui| {
             if modal {
                 ui.disable();
@@ -2078,9 +2148,10 @@ impl App {
         self.show_connect_dialog(ctx);
         self.show_preferences(ctx, below_menu);
         self.show_target_dialog(ctx, below_menu);
+        self.show_capture_dialog(ctx, below_menu);
     }
 
-    /// Live view, beside the controls, or Review or Files.
+    /// Live view, Review or Files.
     fn telescope_screen(&mut self, ctx: &egui::Context, modal: bool) {
         let block = |ui: &mut egui::Ui| {
             if modal {
@@ -2094,17 +2165,7 @@ impl App {
                 block(ui);
                 self.summary(ui);
             });
-            egui::SidePanel::left("controls")
-                .resizable(true)
-                .default_width(310.0)
-                .min_width(290.0)
-                .frame(style::panel_frame(ctx))
-                .show(ctx, |ui| {
-                    block(ui);
-                    self.left_panel(ui);
-                });
-            // After the side panel, so that they are beside it, and from the
-            // bottom up.
+            // From the bottom up.
             if self.stacking() && self.star_minutes > 0 {
                 egui::TopBottomPanel::bottom("trend").frame(frame).show(ctx, |ui| {
                     block(ui);
@@ -2175,6 +2236,11 @@ mod tests {
             self.frame(vec![]);
         }
 
+        /// The button to select a target: two rows above the autofocus.
+        fn target_icon(&mut self) -> Pos2 {
+            self.find("AF").unwrap() - egui::vec2(0.0, 68.0)
+        }
+
         fn click(&mut self, text: &str) {
             let pos = self.find(text).unwrap_or_else(|| panic!("{text:?} is not shown"));
             self.drag(pos, pos);
@@ -2243,10 +2309,10 @@ mod tests {
         ];
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
-        assert!(at[0].y < b.find("Camera").unwrap().y);
+        assert!(at[0].y < b.target_icon().y);
         b.click("Files");
         assert!(b.find("Scope temp").is_none());
-        for panel in ["Select Target", "Camera", "Capture", "Mount"] {
+        for panel in ["No target", "AF", "Mount"] {
             assert!(b.find(panel).is_none(), "{panel}");
         }
     }
@@ -2296,7 +2362,7 @@ mod tests {
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.app.status.focus_position = Some(1580);
         let (af, mf) = (b.find("AF").unwrap(), b.find("MF").unwrap());
-        assert!(af.x > 310.0 && af.x < mf.x && (af.y - mf.y).abs() < 1.0);
+        assert!(af.x < 50.0 && af.x < mf.x && (af.y - mf.y).abs() < 1.0);
         assert!(b.find("Autofocus").is_none() && b.find("1580").is_none());
         b.click("AF");
         b.click("MF");
@@ -2314,7 +2380,8 @@ mod tests {
         let moved = b.find("Manual Focus").unwrap();
         assert!(moved.x > title.x + 50.0 && moved.y > 80.0, "{moved:?}");
         // What is behind it still works.
-        b.click("Select Target");
+        let icon = b.target_icon();
+        b.drag(icon, icon);
         b.click("Plan");
         assert!(b.app.tab == Tab::Tonight && b.find("Manual Focus").is_none());
         b.click("Live View");
@@ -2349,11 +2416,79 @@ mod tests {
     }
 
     #[test]
+    fn the_image_has_a_menu() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        let menu = ["Save image...", "Telescope camera", "Wide camera", "Live view off"];
+        assert!(menu.iter().all(|text| b.find(text).is_none()));
+        let pos = pos2(700.0, 450.0);
+        let button = |pressed| Input::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        b.frame(vec![Input::PointerMoved(pos)]);
+        b.frame(vec![button(true)]);
+        b.frame(vec![button(false)]);
+        b.frame(vec![]);
+        for text in menu {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        b.click("Live view off");
+        assert!(b.app.live_on, "not without a telescope");
+    }
+
+    #[test]
+    fn the_capture_icon_opens_the_dialog_or_asks_to_stop() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        let red = |b: &mut Bench| {
+            let shapes = b.frame(vec![]).shapes;
+            shapes.iter().any(|s| match &s.shape {
+                // Greyed out here, for lack of a telescope.
+                egui::Shape::Rect(r) => {
+                    r.stroke.width == 2.0 && r.stroke.color.r() > 2 * r.stroke.color.g()
+                }
+                _ => false,
+            })
+        };
+        assert!(!red(&mut b) && b.find("Start stacking").is_none());
+        b.app.stack_asked = Some(Instant::now());
+        assert!(red(&mut b) && !b.app.idle(), "at once");
+        b.app.stack_asked = None;
+        b.app.status.stage = Some("Stack".into());
+        assert!(red(&mut b));
+        b.app.status.stage = None;
+        b.app.capture_dialog = true;
+        b.frame(vec![]);
+        for text in ["Capture", "Exposure", "Gain", "Start stacking", "Start camera"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        b.click("Start stacking");
+        assert!(b.app.capture_dialog && b.app.stack_asked.is_none(), "not without a telescope");
+        b.click("Close");
+        assert!(!b.app.capture_dialog && b.find("Start stacking").is_none());
+
+        b.app.confirm = Some(Confirm::StopCapture);
+        b.app.status.stacked_frames = Some(12);
+        b.frame(vec![]);
+        let text = "This ends the stack, with 12 stacked. It cannot be continued.";
+        assert!(b.find(text).is_some());
+        b.app.status.plan_state = Some("working".into());
+        b.frame(vec![]);
+        assert!(b.find("This also ends the plan that is running.").is_some());
+        b.click("Keep going");
+        assert!(b.app.confirm.is_none());
+    }
+
+    #[test]
     fn a_target_is_selected_in_a_dialog() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         (b.app.ra, b.app.dec) = ("5.5".into(), "-95".into());
-        b.click("Select Target");
+        let icon = b.target_icon();
+        b.drag(icon, icon);
         assert!(!b.app.target_dialog, "not without a telescope");
         assert!(b.find("Look up").is_none() && b.find("Go to target").is_none());
         b.app.target_dialog = true;
@@ -2602,7 +2737,8 @@ mod tests {
         b.wait("the connection", |a| a.session().is_some());
         b.wait("the arm", |a| a.status.parked == Some(true));
         b.frame(vec![]);
-        b.click("Select Target");
+        let icon = b.target_icon();
+        b.drag(icon, icon);
         assert!(b.app.target_dialog);
         (b.app.target, b.app.ra, b.app.dec) = ("Test".into(), "2.5".into(), "70".into());
         b.frame(vec![]);
@@ -2611,6 +2747,23 @@ mod tests {
         b.wait("the target", |a| {
             a.operation.is_none() && a.status.target_name.as_deref() == Some("Test")
         });
+        b.wait("the live view", |a| a.status.stage.as_deref() == Some("ContinuousExposure"));
+        let icon = b.find("AF").unwrap() + egui::vec2(0.0, 68.0);
+        b.drag(icon, icon);
+        assert!(b.app.capture_dialog && b.app.confirm.is_none());
+        b.click("Start stacking");
+        assert!(!b.app.capture_dialog && b.app.capturing());
+        b.wait("stacking", |a| a.stacking());
+        for (answer, runs) in [("Keep going", true), ("Stop capture", false)] {
+            b.drag(icon, icon);
+            assert!(!b.app.capture_dialog && b.app.confirm.is_some());
+            b.click(answer);
+            assert!(b.app.confirm.is_none());
+            if !runs {
+                b.wait("the end", |a| !a.capturing());
+            }
+            assert_eq!(b.app.stacking(), runs);
+        }
         b.app.session().unwrap().scope.clone().park(|_| {}).unwrap();
         b.wait("the arm", |a| a.status.parked == Some(true));
     }
@@ -2688,7 +2841,7 @@ mod tests {
                 let at = b.find(text);
                 assert_eq!(at.is_some(), shown);
                 let bar = b.find("Filter").unwrap();
-                assert!(at.is_none_or(|p| p.y > bar.y + 100.0 && p.x > 310.0), "{at:?} {bar:?}");
+                assert!(at.is_none_or(|p| p.y > bar.y + 100.0), "{at:?} {bar:?}");
             }
         }
         assert_eq!(b.app.overlay(), None);
@@ -2714,8 +2867,8 @@ mod tests {
                 let at = [name, shown[0], shown[1], "12 stacked, 1 dropped", "1h 20m"]
                     .map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
                 assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0));
-                // Beside the controls, above the log.
-                assert!(at[0].x > 310.0 && at[4].x > 1110.0 && at[0].y > 600.0, "{at:?}");
+                // Across the window, above the log.
+                assert!(at[0].x < 100.0 && at[4].x > 1110.0 && at[0].y > 600.0, "{at:?}");
                 assert!(at[0].y < b.find("Log").unwrap().y);
                 assert!(hidden.iter().all(|text| b.find(text).is_none()));
             }
@@ -2733,12 +2886,10 @@ mod tests {
         // The target is on the image, top left, above its button, and larger than the rest.
         let target = texts.iter().filter(|(g, _)| g.text() == "NGC 7000").map(|t| t.1);
         let target = target.max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
-        let button = b.find("Select Target").unwrap();
-        assert!(target.left() > 310.0 && target.left() < 350.0, "{target:?}");
+        let button = b.target_icon();
+        assert!(target.left() < 50.0, "{target:?}");
         assert!(target.bottom() < button.y && button.y < b.find("AF").unwrap().y);
         assert!(target.height() > 15.0, "{target:?}");
-        let camera = ["Camera", "Telescope", "Wide", "Off", "Save image..."];
-        assert!(camera.iter().all(|text| b.find(text).unwrap().x < 310.0));
         assert!(b.find("2.0 GB").unwrap().y < 90.0);
         b.app.status.filter = Some(Filter::Dark);
         b.frame(vec![]);
