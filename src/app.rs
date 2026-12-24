@@ -838,7 +838,7 @@ fn floating(
         .open(open)
         .collapsible(false)
         .resizable(false)
-        .default_pos(view.min + egui::vec2(right, 114.0))
+        .default_pos(view.min + egui::vec2(right, 84.0))
         .constrain_to(view)
         .enabled(ui.is_enabled())
         .show(ui.ctx(), contents);
@@ -850,7 +850,6 @@ impl App {
     fn left_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let ready = self.session().is_some() && !self.reconnecting;
-            ui.add_enabled_ui(ready, |ui| self.manual_section(ui));
             // A picture can still be saved when the connection is gone.
             self.camera_section(ui);
             ui.add_enabled_ui(ready, |ui| {
@@ -888,13 +887,6 @@ impl App {
             self.texture = None;
             self.image = None;
             self.start_live(camera);
-        }
-    }
-
-    fn manual_section(&mut self, ui: &mut egui::Ui) {
-        header(ui, "Manual Control", |_| {});
-        if ui.button("Select Target").clicked() {
-            self.target_dialog = true;
         }
     }
 
@@ -1115,7 +1107,7 @@ impl App {
         let ready = self.session().is_some() && !self.reconnecting;
         let mut open = self.mount_window;
         // Beside the other window.
-        floating(ui, view, "Mount", 230.0, &mut open, |ui| {
+        floating(ui, view, "Mount", 306.0, &mut open, |ui| {
             ui.add_enabled_ui(ready, |ui| self.mount_controls(ui));
         });
         self.mount_window = open;
@@ -1128,7 +1120,7 @@ impl App {
         let position = self.status.focus_position;
         let mut open = self.focus_window;
         let mut step = None;
-        floating(ui, view, "Manual Focus", 8.0, &mut open, |ui| {
+        floating(ui, view, "Manual Focus", 84.0, &mut open, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Position").color(DIM));
                 let text = position.map_or("-".into(), |p| p.to_string());
@@ -1444,19 +1436,24 @@ impl App {
         }
     }
 
-    /// The name of the current target, at the top of the image.
-    fn target_label(&self, ui: &egui::Ui, image: egui::Rect) {
-        let Some(name) = self.status.target_name.as_ref().filter(|n| !n.is_empty()) else {
-            return;
-        };
-        let painter = ui.painter_at(image);
-        let font = egui::FontId::proportional(24.0);
-        let text = painter.layout_no_wrap(name.clone(), font, Color32::WHITE);
-        let size = text.size() + egui::vec2(24.0, 10.0);
-        let label = egui::Align2::CENTER_TOP.anchor_size(image.center_top(), size);
-        let label = label.translate(egui::vec2(0.0, 8.0));
-        painter.rect_filled(label, 4.0, Color32::from_black_alpha(150));
-        painter.galley(label.min + egui::vec2(12.0, 5.0), text, Color32::WHITE);
+    /// The name of the current target, and the button to select another.
+    fn target_title(&mut self, ui: &mut egui::Ui) {
+        let name = self.status.target_name.as_deref().filter(|n| !n.is_empty());
+        // Always there, so that the buttons below keep their places.
+        let (name, color) = name.map_or(("No target", DIM), |n| (n, Color32::WHITE));
+        egui::Frame::none()
+            .fill(Color32::from_black_alpha(150))
+            .rounding(4.0)
+            .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+            .show(ui, |ui| {
+                let name = RichText::new(name).size(24.0).color(color);
+                ui.add(egui::Label::new(name).truncate().selectable(false));
+            });
+        let ready = self.session().is_some() && !self.reconnecting;
+        let button = egui::Button::new("Select Target").min_size(egui::vec2(0.0, 26.0));
+        if ui.add_enabled(ready, button).clicked() {
+            self.target_dialog = true;
+        }
     }
 
     fn live_tab(&mut self, ui: &mut egui::Ui) {
@@ -1516,10 +1513,11 @@ impl App {
 
         let bar = egui::Rect::from_min_size(
             rect.min + egui::vec2(8.0, 8.0),
-            egui::vec2(rect.width() - 16.0, 94.0),
+            egui::vec2(rect.width() - 16.0, 180.0),
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
+            self.target_title(ui);
             ui.horizontal(|ui| {
                 for (icon, fill) in [(Icon::Fit, false), (Icon::Fill, true)] {
                     if style::icon_button(ui, icon).clicked() {
@@ -1531,7 +1529,6 @@ impl App {
             ui.horizontal(|ui| self.focus_buttons(ui));
             self.mount_button(ui);
         });
-        self.target_label(ui, rect);
         self.show_focus_window(ui, rect);
         self.show_mount_window(ui, rect);
     }
@@ -2246,10 +2243,10 @@ mod tests {
         ];
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
-        assert!(at[0].y < b.find("Manual Control").unwrap().y);
+        assert!(at[0].y < b.find("Camera").unwrap().y);
         b.click("Files");
         assert!(b.find("Scope temp").is_none());
-        for panel in ["Manual Control", "Capture", "Mount"] {
+        for panel in ["Select Target", "Camera", "Capture", "Mount"] {
             assert!(b.find(panel).is_none(), "{panel}");
         }
     }
@@ -2275,7 +2272,7 @@ mod tests {
         };
         let press = |b: &mut Bench, x: f32| {
             let (_, view) = area(b);
-            let at = view.min + egui::vec2(x, 20.0);
+            let at = pos2(view.min.x + x, b.find("AF").unwrap().y - 34.0);
             b.drag(at, at);
         };
         area(&mut b);
@@ -2733,10 +2730,12 @@ mod tests {
         for text in ["12 stacked, 1 dropped", "180.0° S"] {
             assert!(texts.iter().any(|(g, _)| g.text() == text && !g.elided), "{text}");
         }
-        // The target is on the image, top and centre, and larger than the rest.
+        // The target is on the image, top left, above its button, and larger than the rest.
         let target = texts.iter().filter(|(g, _)| g.text() == "NGC 7000").map(|t| t.1);
         let target = target.max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
-        assert!((target.center().x - 855.0).abs() < 6.0 && target.top() < 130.0, "{target:?}");
+        let button = b.find("Select Target").unwrap();
+        assert!(target.left() > 310.0 && target.left() < 350.0, "{target:?}");
+        assert!(target.bottom() < button.y && button.y < b.find("AF").unwrap().y);
         assert!(target.height() > 15.0, "{target:?}");
         let camera = ["Camera", "Telescope", "Wide", "Off", "Save image..."];
         assert!(camera.iter().all(|text| b.find(text).unwrap().x < 310.0));
