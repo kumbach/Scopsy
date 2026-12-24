@@ -42,7 +42,8 @@ The pencil renames the current one. Not yet tried with a real telescope.
 
 **Review** lists every stack that ran while Scopsy was connected, the newest first, with
 its frames, exposure, gain and filter, and the trend of star size and luminance. Each is a
-JSON file in `Scopsy/Stacks` in your home folder; delete the file to remove it from the list.
+JSON file in `Scopsy/Stacks` in your home folder. **✖** deletes a stack from the list, after
+asking; the images on the telescope are kept.
 
 ## Watching from a phone
 
@@ -73,7 +74,8 @@ status and the log. It cannot control anything.
 - The binoculars below the name of the target select another one.
 - The lowest button on the image opens **Capture**: exposure, gain and **Start stacking**. It has
   a red border while the telescope is stacking; press it then to stop.
-- Right-click the image to save it, to switch to the wide camera, or to turn the live view off.
+- Right-click the image to save it. The wide camera and turning the live view off are in that
+  menu too, but disabled for now.
 - A direction button moves the telescope for up to a second after release.
 - **Mount** at the top of **Live View** sets the mount mode.
   The telescope can change it only by folding its arm, so choosing a different mode moves it.
@@ -83,6 +85,8 @@ status and the log. It cannot control anything.
 - Slewing within 20 degrees of the Sun asks for confirmation. The direction
   buttons do not check.
 - Closing the app or losing Wi-Fi does not stop a running stack.
+- **File / Restart telescope...** restarts the telescope's computer, after asking. It ends whatever
+  is running. Give the telescope a minute afterwards before starting a plan.
 - The outside temperature and dew point in **Live View** come from
   [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), so they need the internet. It is sent
   the coordinates of your observing site, rounded to about a kilometre.

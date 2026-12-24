@@ -2,6 +2,7 @@
 //! recorded while the app is connected, each in a file of its own.
 
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
 use seestar::stars::Measurement;
@@ -10,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::night;
 use crate::store;
-use crate::style::{DIM, GREEN, PANEL_TEXT};
+use crate::style::{self, primary, DIM, GREEN, PANEL_TEXT};
 use crate::tracking::{legend, Trend};
 
 /// A restart of the app during a stack does not make it two, for this long.
@@ -20,6 +21,8 @@ const RESUME: i64 = 12 * 3600;
 const SETTLE: i64 = 15;
 
 const ROW: f32 = 100.0;
+/// For the button at the end of a row.
+const BUTTON: f32 = 40.0;
 /// Titles and widths of the columns. The trend gets what is left.
 const COLUMNS: [(&str, f32); 7] = [
     ("Started", 130.0),
@@ -60,6 +63,8 @@ pub struct Stacks {
     /// The last one is of this connection.
     current: bool,
     running: bool,
+    /// File of the stack to delete, while asking whether to.
+    removing: Option<String>,
 }
 
 impl Stacks {
@@ -142,8 +147,68 @@ impl Stacks {
         Ok(())
     }
 
-    pub fn show(&self, ui: &mut egui::Ui) {
-        let running = |i: usize| self.running && i + 1 == self.list.len();
+    fn is_running(&self, i: usize) -> bool {
+        self.running && i + 1 == self.list.len()
+    }
+
+    /// Asking whether to delete a stack.
+    pub fn asking(&self) -> bool {
+        self.removing.is_some()
+    }
+
+    pub fn stop_asking(&mut self) {
+        self.removing = None;
+    }
+
+    /// Forget a stack and delete its file.
+    fn remove(&mut self, file: &str) -> Result<(), String> {
+        let Some(i) = self.list.iter().position(|s| s.file == file) else { return Ok(()) };
+        if self.is_running(i) {
+            return Err("This stack is still running".into());
+        }
+        if let Some(folder) = &self.folder {
+            match fs::remove_file(folder.join(format!("{file}.json"))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!("Could not delete the stack {file}: {e}"));
+                }
+                _ => {}
+            }
+        }
+        // What is measured from now on does not belong to the one before it.
+        self.current &= i + 1 != self.list.len();
+        self.list.remove(i);
+        Ok(())
+    }
+
+    pub fn removing_dialog(&mut self, ctx: &egui::Context, below_menu: f32) -> Result<(), String> {
+        let Some(s) = self.list.iter().find(|s| Some(&s.file) == self.removing.as_ref()) else {
+            self.removing = None;
+            return Ok(());
+        };
+        let (mut remove, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        style::dialog(ctx, below_menu, vec2(380.0, 150.0), "Delete stack", |ui| {
+            let start = night::local(s.started).format("%d %b %Y, %H:%M");
+            let target = if s.target.is_empty() { "the stack" } else { &s.target };
+            ui.label(format!("Delete {target} of {start} from this list?"));
+            let text = "The images on the telescope are kept.";
+            ui.label(RichText::new(text).size(12.0).color(DIM));
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                remove = ui.add(primary("Delete")).clicked();
+                cancel |= ui.button("Cancel").clicked();
+            });
+        });
+        if !remove && !cancel {
+            return Ok(());
+        }
+        match self.removing.take() {
+            Some(file) if !cancel => self.remove(&file),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let running = |i: usize| self.is_running(i);
         let shown = (0..self.list.len()).rev().filter(|&i| self.list[i].frames > 0 || running(i));
         let shown: Vec<_> = shown.collect();
         if shown.is_empty() {
@@ -171,16 +236,20 @@ impl Stacks {
         });
         ui.separator();
         ui.spacing_mut().item_spacing.y = 0.0;
+        let mut remove = None;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             ROW,
             shown.len(),
             |ui, rows| {
                 for &i in &shown[rows] {
-                    self.list[i].row(ui, running(i));
+                    if self.list[i].row(ui, running(i)) {
+                        remove = Some(self.list[i].file.clone());
+                    }
                 }
             },
         );
+        self.removing = remove.or(self.removing.take());
     }
 }
 
@@ -211,7 +280,8 @@ impl Stack {
         ]
     }
 
-    fn row(&self, ui: &mut egui::Ui, running: bool) {
+    /// Returns whether to delete it.
+    fn row(&self, ui: &mut egui::Ui, running: bool) -> bool {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let mut x = rect.left() + 8.0;
         let top = rect.top() + 30.0;
@@ -230,12 +300,25 @@ impl Stack {
             }
             x += width;
         }
-        let chart = rect.with_min_x(x).shrink2(vec2(0.0, 4.0));
+        let button = Rect::from_center_size(
+            pos2(rect.right() - BUTTON / 2.0, rect.center().y),
+            egui::Vec2::splat(26.0),
+        );
+        let remove = ui
+            .allocate_new_ui(egui::UiBuilder::new().max_rect(button), |ui| {
+                ui.add_enabled(!running, egui::Button::new("✖").min_size(button.size()))
+                    .on_hover_text("Delete this stack from the list")
+                    .on_disabled_hover_text("It is still running")
+                    .clicked()
+            })
+            .inner;
+        let chart = rect.with_min_x(x).with_max_x(rect.right() - BUTTON).shrink2(vec2(0.0, 4.0));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(chart), |ui| {
             self.trend.chart(ui, chart.height(), "No trend was measured");
         });
         let line = egui::Stroke::new(1.0_f32, Color32::from_gray(62));
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, line);
+        remove
     }
 
     fn to_json(&self) -> Value {
@@ -360,6 +443,29 @@ pub mod tests {
         assert!(again.see(late, &status("M 31 / M 32", Some(30)), None), "the next night");
         again.write().unwrap();
         assert_eq!(Stacks::load(Some(&temp.0)).summary().len(), 3);
+    }
+
+    #[test]
+    fn deleting_a_stack_deletes_its_file_only() {
+        let temp = Temp::new("deleting");
+        let mut s = Stacks::load(Some(&temp.0));
+        for (i, target) in ["M 1", "M 2", "M 3"].into_iter().enumerate() {
+            s.see(T + 100 * i as i64, &status(target, Some(5)), None);
+        }
+        s.write().unwrap();
+        let files: Vec<_> = s.list.iter().map(|s| s.file.clone()).collect();
+        assert!(s.remove(&files[2]).is_err(), "still running");
+        s.remove(&files[0]).unwrap();
+        s.remove(&files[0]).unwrap();
+        assert!(s.trend().is_some());
+        assert_eq!(s.summary(), [("M 2", 5), ("M 3", 5)]);
+        assert_eq!(Stacks::load(Some(&temp.0)).summary(), s.summary());
+        s.pause();
+        s.remove(&files[2]).unwrap();
+        s.add(T + 900, measured(Some(4.0), 900.0));
+        s.write().unwrap();
+        assert!(s.trend().is_none() && s.list[0].trend.is_empty(), "not of M 2");
+        assert_eq!(Stacks::load(Some(&temp.0)).summary(), [("M 2", 5)]);
     }
 
     #[test]

@@ -358,7 +358,7 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             json!(0)
         }
         "test_connection" | "pi_set_time"
-        | "pi_shutdown" => json!(0),
+        | "pi_shutdown" | "pi_reboot" => json!(0),
         _ => return Err((103, "method not found".into())),
     })
 }

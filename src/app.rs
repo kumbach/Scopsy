@@ -93,6 +93,7 @@ enum Confirm {
     NearSun(f64),
     PlanNearSun(f64, Box<seestar::plan::Plan>),
     PowerOff,
+    Restart,
     /// Equatorial, or else alt-az.
     MountMode(bool),
     StopCapture,
@@ -882,7 +883,9 @@ impl App {
             for (camera, name) in
                 [(Camera::Tele, "Telescope camera"), (Camera::Wide, "Wide camera")]
             {
-                if ui.radio(now == Some(camera), name).clicked() {
+                // The wide camera is switched off for now, like the last item.
+                let radio = egui::RadioButton::new(now == Some(camera), name);
+                if ui.add_enabled(camera == Camera::Tele, radio).clicked() {
                     ui.close_menu();
                     self.live_on = true;
                     self.texture = None;
@@ -890,7 +893,8 @@ impl App {
                     self.start_live(camera);
                 }
             }
-            if ui.radio(online && !self.live_on, "Live view off").clicked() {
+            let off = egui::RadioButton::new(online && !self.live_on, "Live view off");
+            if ui.add_enabled(false, off).clicked() {
                 ui.close_menu();
                 self.live_on = false;
                 self.live = None;
@@ -1720,13 +1724,17 @@ impl App {
                         s.pi_set_time_now().map(drop)
                     });
                 }
-                let power_off = egui::Button::new("Power off telescope...");
-                if ui.add_enabled(online, power_off).clicked() {
-                    ui.close_menu();
-                    self.target_dialog = false;
-                    self.capture_dialog = false;
-                    self.preferences = None;
-                    self.confirm = Some(Confirm::PowerOff);
+                for (name, confirm) in [
+                    ("Restart telescope...", Confirm::Restart),
+                    ("Power off telescope...", Confirm::PowerOff),
+                ] {
+                    if ui.add_enabled(online, egui::Button::new(name)).clicked() {
+                        ui.close_menu();
+                        self.target_dialog = false;
+                        self.capture_dialog = false;
+                        self.preferences = None;
+                        self.confirm = Some(confirm);
+                    }
                 }
                 ui.separator();
                 if ui.button("Preferences...").clicked() {
@@ -1994,6 +2002,13 @@ impl App {
                 "It has to be switched on again by hand. Park it first.".into(),
                 "Power off",
             ),
+            Confirm::Restart => (
+                "Restart the telescope?",
+                "This ends whatever it is doing, also a stack or a plan. Scopsy reconnects when \
+                 the telescope is back, which can take a few minutes."
+                    .into(),
+                "Restart",
+            ),
             Confirm::MountMode(eq) => (
                 "Change the mount mode?",
                 format!(
@@ -2043,6 +2058,13 @@ impl App {
             match (yes, self.confirm.take()) {
                 (true, Some(Confirm::NearSun(_))) => self.goto(true),
                 (true, Some(Confirm::PlanNearSun(_, plan))) => self.start_plan(*plan),
+                (true, Some(Confirm::Restart)) => {
+                    self.quick("Restart", "the telescope is restarting", |s| match s.pi_reboot() {
+                        // It may be gone before it answers.
+                        Err(Error::ConnectionLost { .. }) => Ok(()),
+                        other => other.map(drop),
+                    })
+                }
                 (true, Some(Confirm::PowerOff)) => {
                     self.quick("Power off", "shutting down", |s| s.pi_shutdown().map(drop))
                 }
@@ -2102,11 +2124,20 @@ impl App {
         if ctx.screen_rect().width() < 400.0 {
             return;
         }
+        // One question at a time, and only where it was asked.
+        if self.tab != Tab::Review
+            || self.connect_dialog.is_some()
+            || self.preferences.is_some()
+            || self.confirm.is_some()
+        {
+            self.stacks.stop_asking();
+        }
         // Keeps the keyboard, too, away from what is behind the dialog.
         let modal = self.connect_dialog.is_some()
             || self.preferences.is_some()
             || self.target_dialog
-            || self.capture_dialog;
+            || self.capture_dialog
+            || self.stacks.asking();
         let block = |ui: &mut egui::Ui| {
             if modal {
                 ui.disable();
@@ -2149,6 +2180,9 @@ impl App {
         self.show_preferences(ctx, below_menu);
         self.show_target_dialog(ctx, below_menu);
         self.show_capture_dialog(ctx, below_menu);
+        if let Err(e) = self.stacks.removing_dialog(ctx, below_menu) {
+            self.say(RED, e);
+        }
     }
 
     /// Live view, Review or Files.
@@ -2416,6 +2450,20 @@ mod tests {
     }
 
     #[test]
+    fn restarting_the_telescope_asks_first() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.click("File");
+        b.click("Restart telescope...");
+        assert!(b.app.confirm.is_none(), "not without a telescope");
+        b.app.confirm = Some(Confirm::Restart);
+        b.frame(vec![]);
+        assert!(b.find("Restart the telescope?").is_some() && b.find("Restart").is_some());
+        b.click("Cancel");
+        assert!(b.app.confirm.is_none() && b.app.log.is_empty());
+    }
+
+    #[test]
     fn the_image_has_a_menu() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
@@ -2542,6 +2590,19 @@ mod tests {
         let mut saved = saved.summary();
         saved.sort(); // both started in the same second
         assert_eq!(saved, [("M 31", 12), ("M 42", 90)]);
+
+        b.click("✖"); // the lowest row
+        assert!(b.find("The images on the telescope are kept.").is_some());
+        b.click("Cancel");
+        assert_eq!(b.app.stacks.summary().len(), 2);
+        b.click("✖");
+        b.click("Live View");
+        b.click("Review");
+        assert!(!b.app.stacks.asking());
+        b.click("✖");
+        b.click("Delete");
+        assert_eq!(b.app.stacks.summary(), [("M 31", 12)]);
+        assert_eq!(Stacks::load(Some(&temp.0)).summary(), [("M 31", 12)]);
     }
 
     #[test]

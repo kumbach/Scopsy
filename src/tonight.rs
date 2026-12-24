@@ -683,6 +683,10 @@ impl Tonight {
                 if plan_options {
                     plan.refocus = Some(self.refocus);
                     plan.park_at_end = Some(self.park);
+                    // The main camera, named as the phone app does.
+                    for t in &mut plan.targets {
+                        t.extra.insert("camera_mode".into(), "tele".into());
+                    }
                 } else {
                     // Only newer firmware knows these.
                     plan.targets.iter_mut().for_each(|t| t.extra.clear());
@@ -1615,8 +1619,8 @@ mod tests {
             }
             other => panic!("{other:?}"),
         };
-        let camera = json!({"camera": {"exp_ms": {"stack_l": 30_000}}});
-        assert_eq!(extra(b.tonight.start(b.now, true)), [camera, json!({})]);
+        let camera = json!({"camera_mode": "tele", "camera": {"exp_ms": {"stack_l": 30_000}}});
+        assert_eq!(extra(b.tonight.start(b.now, true)), [camera, json!({"camera_mode": "tele"})]);
         assert_eq!(extra(b.tonight.start(b.now, false)), [json!({}), json!({})]);
 
         let cross = b.find("✖"); // the first row
