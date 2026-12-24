@@ -282,6 +282,8 @@ impl App {
         // The others are among the readings.
         let details = self.details().into_iter();
         let details = details.filter(|d| !["Activity", "Mount", "Battery"].contains(&d.0));
+        let details =
+            details.chain([("Frames", self.frames()), ("Integration", self.integration())]);
         let log = self.log.iter().rev().take(50);
         json!({
             "name": online.then(|| device.name.as_deref().unwrap_or(model)),
@@ -804,13 +806,47 @@ impl App {
     fn left_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let ready = self.session().is_some() && !self.reconnecting;
+            ui.add_enabled_ui(ready, |ui| self.target_section(ui));
+            // A picture can still be saved when the connection is gone.
+            self.camera_section(ui);
             ui.add_enabled_ui(ready, |ui| {
-                self.target_section(ui);
                 self.capture_section(ui);
                 self.mount_section(ui);
                 self.focus_section(ui);
             });
         });
+    }
+
+    /// Which camera to watch.
+    fn camera_section(&mut self, ui: &mut egui::Ui) {
+        header(ui, "Camera", |_| {});
+        let mut camera = None;
+        ui.horizontal(|ui| {
+            let online = self.session().is_some();
+            ui.add_enabled_ui(online, |ui| {
+                let now = self.live.as_ref().map(|l| l.camera);
+                if ui.selectable_label(now == Some(Camera::Tele), "Telescope").clicked() {
+                    camera = Some(Camera::Tele);
+                }
+                if ui.selectable_label(now == Some(Camera::Wide), "Wide").clicked() {
+                    camera = Some(Camera::Wide);
+                }
+                if ui.selectable_label(online && !self.live_on, "Off").clicked() {
+                    self.live_on = false;
+                    self.live = None;
+                }
+            });
+            let save = egui::Button::new("Save image...");
+            if ui.add_enabled(self.image.is_some(), save).clicked() {
+                self.save_image();
+            }
+        });
+        if let Some(camera) = camera {
+            self.live_on = true;
+            self.texture = None;
+            self.image = None;
+            self.start_live(camera);
+        }
     }
 
     fn target_section(&mut self, ui: &mut egui::Ui) {
@@ -1042,7 +1078,7 @@ impl App {
     }
 
     /// The state of the telescope at a glance.
-    fn readings(&self) -> [(&'static str, Option<String>, Color32); 9] {
+    fn readings(&self) -> [(&'static str, Option<String>, Color32); 10] {
         let s = &self.status;
         let mount = s.eq_mode.map(|eq| {
             let mode = mode_name(eq);
@@ -1074,6 +1110,7 @@ impl App {
             ),
             (HEATER, self.heater.map(|on| if on { "On" } else { "Off" }.into()), PANEL_TEXT),
             ("Battery", battery, if low { RED } else { PANEL_TEXT }),
+            ("Free space", s.free_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0)), PANEL_TEXT),
         ]
     }
 
@@ -1152,33 +1189,30 @@ impl App {
         })
     }
 
-    fn details(&self) -> [(&'static str, Option<String>); 9] {
+    /// The exposure of all stacked frames together.
+    fn integration(&self) -> Option<String> {
         let s = &self.status;
-        let total = s.stacked_frames.zip(s.exposure_ms).map(|(n, ms)| n as f64 * ms / 60_000.0);
+        let (frames, ms) = s.stacked_frames.zip(s.exposure_ms)?;
+        let minutes = (frames as f64 * ms / 60_000.0) as u64;
+        Some(format!("{}h {:02}m", minutes / 60, minutes % 60))
+    }
+
+    fn details(&self) -> [(&'static str, Option<String>); 6] {
+        let s = &self.status;
         [
             ("Activity", self.activity()),
             ("Target", s.target_name.clone()),
             ("Mount", s.eq_mode.map(|eq| mode_name(eq).into())),
-            ("Frames", self.frames()),
-            (
-                "Integration",
-                total.map(|m| match m >= 60.0 {
-                    true => format!("{}h {:02}m", m as u64 / 60, m as u64 % 60),
-                    false => format!("{m:.1} min"),
-                }),
-            ),
             ("Gain", s.gain.map(|v| format!("{v:.0}"))),
             ("Focus", s.focus_position.map(|v| v.to_string())),
             ("Battery", s.battery_percent.map(|v| format!("{v:.0}%"))),
-            ("Free space", s.free_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0))),
         ]
     }
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
         header(ui, "Status", |_| {});
         egui::Grid::new("status").num_columns(2).striped(true).min_col_width(90.0).show(ui, |ui| {
-            // The frames are on the image.
-            for (label, value) in self.details().into_iter().filter(|d| d.0 != "Frames") {
+            for (label, value) in self.details() {
                 row(ui, label, value);
             }
         });
@@ -1218,26 +1252,68 @@ impl App {
     }
 
     /// Where the telescope points, in the coordinates its mount follows.
-    fn pointing(&self) -> Option<String> {
+    fn position(&self) -> [(&'static str, Option<String>); 2] {
         let s = &self.status;
         if s.eq_mode == Some(false) {
-            let (alt, az) = s.alt.zip(s.az)?;
-            return Some(format!("Alt  {alt:.1}°\nAz   {az:.1}° {}", azimuth_to_compass(az)));
+            let az = s.az.map(|az| format!("{az:.1}° {}", azimuth_to_compass(az)));
+            return [("Alt", s.alt.map(|alt| format!("{alt:.1}°"))), ("Az", az)];
         }
-        let (ra, dec) = s.ra.zip(s.dec)?;
-        Some(format!("RA    {}\nDec  {}", sky::format_ra(ra), sky::format_dec(dec)))
+        [("RA", s.ra.map(sky::format_ra)), ("Dec", s.dec.map(sky::format_dec))]
     }
 
-    /// The text in the corner of the image: the filter, and below it where the
-    /// telescope points.
-    fn overlay(&self) -> Option<String> {
-        let filter = match self.status.filter {
-            Some(Filter::Open) => Some("IR".to_owned()),
-            Some(Filter::Narrowband) => Some("LP".to_owned()),
+    /// The filter in front of the camera, unless it is the dark one.
+    fn filter(&self) -> Option<String> {
+        match self.status.filter {
+            Some(Filter::Open) => Some("IR".into()),
+            Some(Filter::Narrowband) => Some("LP".into()),
             Some(Filter::Dark) | None => None,
-        };
-        let lines: Vec<_> = filter.into_iter().chain(self.pointing()).collect();
+        }
+    }
+
+    /// The text on the picture of the web page: the filter, and below it where
+    /// the telescope points.
+    fn overlay(&self) -> Option<String> {
+        let position = self.position().map(|(label, value)| Some(format!("{label:<5}{}", value?)));
+        let lines: Vec<_> = [self.filter()].into_iter().chain(position).flatten().collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// Below the image, in the style of the readings above it.
+    fn image_bar(&self, ui: &mut egui::Ui) {
+        let [first, second] = self.position();
+        let frames = ("Frames", self.frames());
+        let items = [("Filter", self.filter()), first, second, frames];
+        let items = items.into_iter().chain([("Integration", self.integration())]);
+        // The frames need the most room, for the dropped ones.
+        let shares = [0.12, 0.2, 0.2, 0.3, 0.18];
+        let mut rect = ui.available_rect_before_wrap();
+        let width = rect.width();
+        for ((label, value), share) in items.zip(shares) {
+            rect.set_width(width * share - 8.0);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(label).size(12.0).color(DIM));
+                let (value, color) = value.map_or(("-".into(), DIM), |v| (v, PANEL_TEXT));
+                let value = RichText::new(value).size(15.0).color(color);
+                ui.add(egui::Label::new(value).truncate());
+            });
+            rect = rect.translate(egui::vec2(width * share, 0.0));
+        }
+    }
+
+    /// The name of the current target, at the top of the image.
+    fn target_label(&self, ui: &egui::Ui, image: egui::Rect) {
+        let Some(name) = self.status.target_name.as_ref().filter(|n| !n.is_empty()) else {
+            return;
+        };
+        let painter = ui.painter_at(image);
+        let font = egui::FontId::proportional(24.0);
+        let text = painter.layout_no_wrap(name.clone(), font, Color32::WHITE);
+        let size = text.size() + egui::vec2(24.0, 10.0);
+        let label = egui::Align2::CENTER_TOP.anchor_size(image.center_top(), size);
+        let label = label.translate(egui::vec2(0.0, 8.0));
+        painter.rect_filled(label, 4.0, Color32::from_black_alpha(150));
+        painter.galley(label.min + egui::vec2(12.0, 5.0), text, Color32::WHITE);
     }
 
     fn live_tab(&mut self, ui: &mut egui::Ui) {
@@ -1262,7 +1338,6 @@ impl App {
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         ui.painter().rect_filled(rect, 0.0, IMAGE_BG);
-        let mut scale = None;
         if let Some(tex) = &self.texture {
             let size = tex.size_vec2();
             let fit = (rect.width() / size.x).min(rect.height() / size.y);
@@ -1283,7 +1358,6 @@ impl App {
                 egui::Rect::from_center_size(rect.center() + self.offset, size * fit * self.zoom);
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             ui.painter_at(rect).image(tex.id(), area, uv, Color32::WHITE);
-            scale = Some(fit * self.zoom * 100.0);
         } else {
             let text = match (&self.link, self.live_on) {
                 (Link::Online(_), true) => "No image yet. Go to a target or start the camera.",
@@ -1298,62 +1372,15 @@ impl App {
             rect.min + egui::vec2(8.0, 8.0),
             egui::vec2(rect.width() - 16.0, 26.0),
         );
-        let mut camera = None;
-        let mut buttons = egui::Rect::NOTHING;
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
-            let r = ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
                 if ui.button("Reset view").clicked() {
                     self.zoom = 1.0;
                     self.offset = Vec2::ZERO;
                 }
-                let now = self.live.as_ref().map(|l| l.camera);
-                if self.session().is_some() {
-                    if ui.selectable_label(now == Some(Camera::Tele), "Telescope").clicked() {
-                        camera = Some(Camera::Tele);
-                    }
-                    if ui.selectable_label(now == Some(Camera::Wide), "Wide").clicked() {
-                        camera = Some(Camera::Wide);
-                    }
-                    if ui.selectable_label(!self.live_on, "Off").clicked() {
-                        self.live_on = false;
-                        self.live = None;
-                    }
-                }
-                if self.image.is_some() && ui.button("Save image...").clicked() {
-                    self.save_image();
-                }
-                if let (Some(scale), Some((_, stacked))) = (scale, &self.image) {
-                    let kind = if *stacked { "Stacked" } else { "Single exposure" };
-                    ui.label(
-                        RichText::new(format!(" {kind}  {scale:.0}% "))
-                            .color(Color32::WHITE)
-                            .background_color(Color32::from_black_alpha(150)),
-                    );
-                }
             });
-            buttons = r.response.rect;
         });
-        let mut top = rect.top() + 8.0;
-        for text in self.overlay().into_iter().chain(self.frames()) {
-            let font = egui::FontId::monospace(14.0);
-            let text = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
-            let size = text.size() + egui::vec2(16.0, 12.0);
-            let corner = egui::pos2(rect.right() - 8.0 - size.x, top);
-            let mut label = egui::Rect::from_min_size(corner, size);
-            if label.left() < buttons.right() + 8.0 && label.top() < buttons.bottom() {
-                label = label.translate(egui::vec2(0.0, 34.0)); // below the buttons
-            }
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(label, 4.0, Color32::from_black_alpha(150));
-            painter.galley(label.min + egui::vec2(8.0, 6.0), text, Color32::WHITE);
-            top = label.bottom() + 20.0;
-        }
-        if let Some(camera) = camera {
-            self.live_on = true;
-            self.texture = None;
-            self.image = None;
-            self.start_live(camera);
-        }
+        self.target_label(ui, rect);
     }
 
     fn files_tab(&mut self, ui: &mut egui::Ui) {
@@ -1895,6 +1922,11 @@ impl App {
                     block(ui);
                     self.right_panel(ui);
                 });
+            // After the side panels, so that it is between them.
+            egui::TopBottomPanel::bottom("image_bar").frame(frame).show(ctx, |ui| {
+                block(ui);
+                self.image_bar(ui);
+            });
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(IMAGE_BG).inner_margin(egui::Margin::same(4.0)))
@@ -2228,50 +2260,61 @@ mod tests {
     }
 
     #[test]
-    fn the_image_shows_coordinates_of_the_mount_mode() {
+    fn the_filter_position_and_frames_are_below_the_image() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        let equatorial = "RA    05h 30m 00s\nDec  -05° 24m 00s";
-        let alt_az = "Alt  31.2°\nAz   180.0° S";
-        assert_eq!(b.app.pointing(), None);
+        b.frame(vec![]);
+        assert!(b.find("Filter").is_some(), "always there");
+        assert_eq!(b.app.overlay(), None);
         b.app.status = Status {
             ra: Some(5.5),
             dec: Some(-5.4),
             alt: Some(31.2),
             az: Some(180.0),
+            stacked_frames: Some(12),
+            dropped_frames: Some(1),
+            exposure_ms: Some(400_000.0),
+            target_name: Some("NGC 7000".into()),
+            free_mb: Some(2048),
             ..Default::default()
         };
+        let equatorial = ["05h 30m 00s", "-05° 24m 00s"];
+        let alt_az = ["31.2°", "180.0° S"];
         for (eq, shown, hidden) in [(true, equatorial, alt_az), (false, alt_az, equatorial)] {
-            b.app.status.eq_mode = Some(eq);
-            b.frame(vec![]);
-            let at = b.find(shown).unwrap();
-            assert!(at.x > 900.0 && at.x < 1110.0 && at.y < 160.0, "{at:?}");
-            assert!(b.find(hidden).is_none());
+            for (filter, name) in [(Filter::Open, "IR"), (Filter::Narrowband, "LP")] {
+                b.app.status.eq_mode = Some(eq);
+                b.app.status.filter = Some(filter);
+                b.frame(vec![]);
+                let at = [name, shown[0], shown[1], "12 stacked, 1 dropped", "1h 20m"]
+                    .map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
+                assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0));
+                // Between the side panels, above the log.
+                assert!(at[0].x > 310.0 && at[4].x < 1110.0 && at[0].y > 600.0, "{at:?}");
+                assert!(at[0].y < b.find("Log").unwrap().y);
+                assert!(hidden.iter().all(|text| b.find(text).is_none()));
+            }
         }
-        for (filter, name) in
-            [(Filter::Open, "IR\n"), (Filter::Narrowband, "LP\n"), (Filter::Dark, "")]
-        {
-            b.app.status.filter = Some(filter);
-            b.frame(vec![]);
-            assert!(b.find(&format!("{name}{alt_az}")).is_some(), "{name}");
+        assert_eq!(b.app.overlay().unwrap(), "LP\nAlt  31.2°\nAz   180.0° S");
+        let shapes = b.frame(vec![]).shapes;
+        let texts = shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.clone(), t.visual_bounding_rect())),
+            _ => None,
+        });
+        let texts: Vec<_> = texts.collect();
+        for text in ["12 stacked, 1 dropped", "180.0° S"] {
+            assert!(texts.iter().any(|(g, _)| g.text() == text && !g.elided), "{text}");
         }
-        // The frames are below that, and nowhere else.
-        (b.app.status.stacked_frames, b.app.status.dropped_frames) = (Some(12), Some(1));
+        // The target is on the image, top and centre, and larger than the rest.
+        let target = texts.iter().filter(|(g, _)| g.text() == "NGC 7000").map(|t| t.1);
+        let target = target.max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
+        assert!((target.center().x - 710.0).abs() < 6.0 && target.top() < 130.0, "{target:?}");
+        assert!(target.height() > 15.0, "{target:?}");
+        let camera = ["Camera", "Telescope", "Wide", "Off", "Save image..."];
+        assert!(camera.iter().all(|text| b.find(text).unwrap().x < 310.0));
+        assert!(b.find("2.0 GB").unwrap().y < 90.0);
+        b.app.status.filter = Some(Filter::Dark);
         b.frame(vec![]);
-        let boxes: Vec<_> = b
-            .frame(vec![])
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.fill == Color32::from_black_alpha(150) => Some(r.rect),
-                _ => None,
-            })
-            .collect();
-        let [.., pointing, frames] = boxes[..] else { panic!("{boxes:?}") };
-        assert_eq!((frames.top() - pointing.bottom(), frames.right()), (20.0, pointing.right()));
-        assert!(frames.contains(b.find("12 stacked, 1 dropped").unwrap()));
-        assert!(b.find("Frames").is_none() && b.find("Integration").is_some());
-        assert!(b.find("Altitude").is_none() && b.find("RA").is_some(), "RA is for entry only");
+        assert!(b.find("LP").is_none() && b.find("Dark").is_none());
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
@@ -2327,6 +2370,12 @@ mod tests {
             b.drag(row.unwrap() + egui::vec2(5.0, 5.0), pos2(x, 250.0));
         }
         assert_eq!(b.app.tonight.blocks.len(), 2, "{:?}", b.app.tonight.blocks);
+        // Late in the night, times that have passed would be left out.
+        let late = chrono::Utc::now().timestamp() + 600 - b.app.tonight.blocks[0].start;
+        for block in &mut b.app.tonight.blocks {
+            block.start += late.max(0);
+            block.end += late.max(0);
+        }
 
         b.app.tonight.targets[0].exposure_s = Some(5);
         b.click("Start this plan");
