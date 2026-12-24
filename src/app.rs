@@ -1297,7 +1297,7 @@ impl App {
     /// The filter in front of the camera, unless it is the dark one.
     fn filter(&self) -> Option<String> {
         match self.status.filter {
-            Some(Filter::Open) => Some("IR".into()),
+            Some(Filter::Open) => Some("IR-cut".into()),
             Some(Filter::Narrowband) => Some("LP".into()),
             Some(Filter::Dark) | None => None,
         }
@@ -2445,7 +2445,7 @@ mod tests {
         let equatorial = ["05h 30m 00s", "-05° 24m 00s"];
         let alt_az = ["31.2°", "180.0° S"];
         for (eq, shown, hidden) in [(true, equatorial, alt_az), (false, alt_az, equatorial)] {
-            for (filter, name) in [(Filter::Open, "IR"), (Filter::Narrowband, "LP")] {
+            for (filter, name) in [(Filter::Open, "IR-cut"), (Filter::Narrowband, "LP")] {
                 b.app.status.eq_mode = Some(eq);
                 b.app.status.filter = Some(filter);
                 b.frame(vec![]);

@@ -142,6 +142,8 @@ pub struct Tonight {
     scope_site: Option<Site>,
     name: String,
     selected: Option<usize>,
+    /// Scroll the list to the selected target.
+    reveal: bool,
     /// The night the blocks were made for.
     noon: i64,
     night: Option<Night>,
@@ -243,6 +245,7 @@ impl Default for Tonight {
             scope_site: None,
             name: String::new(),
             selected: None,
+            reveal: false,
             noon: 0,
             night: None,
             tracks: Vec::new(),
@@ -981,6 +984,9 @@ impl Tonight {
         let on = self.selected == Some(i);
         let size = vec2(ui.available_width(), 46.0);
         let (rect, r) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        if on && std::mem::take(&mut self.reveal) {
+            ui.scroll_to_rect(rect, None);
+        }
         let color = COLORS[t.color];
         if on || r.hovered() {
             let fill = if on { SELECTED } else { Color32::from_gray(48) };
@@ -1241,7 +1247,7 @@ impl Tonight {
             all.text(line.center(), Align2::CENTER_CENTER, text, small.clone(), DIM);
         }
         let mut drag_to = None;
-        let mut remove = None;
+        let (mut remove, mut select) = (None, None);
         for (i, b) in self.blocks.iter().enumerate() {
             // A plan from a longer night can reach past this one's edges.
             let rect =
@@ -1265,6 +1271,9 @@ impl Tonight {
                     Grip::Whole => egui::CursorIcon::Grab,
                     _ => egui::CursorIcon::ResizeHorizontal,
                 });
+            }
+            if r.clicked() {
+                select = Some(b.target);
             }
             if r.drag_started() {
                 // Where the button went down, not where the drag was noticed.
@@ -1317,6 +1326,10 @@ impl Tonight {
                 night::place(&mut self.blocks, target, t_at(p.x), n);
                 ui.ctx().request_repaint();
             }
+        }
+        if select.is_some() {
+            (self.selected, self.reveal) = (select, true);
+            ui.ctx().request_repaint();
         }
         if let Some(i) = remove {
             self.blocks.remove(i);
@@ -1938,6 +1951,42 @@ mod tests {
         assert_eq!(curves(&mut b), [color]);
         b.tonight.blocks.clear();
         assert!(curves(&mut b).is_empty());
+    }
+
+    #[test]
+    fn clicking_a_block_selects_its_target_in_the_list() {
+        let mut b = Bench::new();
+        for i in 0..30 {
+            b.tonight.add(format!("T {i}"), 1.0, 60.0);
+        }
+        b.tonight.selected = None;
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.3));
+        let night = b.tonight.night.as_ref().unwrap();
+        night::place(
+            &mut b.tonight.blocks,
+            31,
+            night.start + (night.end - night.start) * 7 / 10,
+            night,
+        );
+        for (block, target) in [(0.35, 0), (0.73, 31), (0.73, 31), (0.35, 0)] {
+            let before = b.tonight.blocks.clone();
+            b.drag(b.line(block), b.line(block));
+            assert_eq!(b.tonight.selected, Some(target), "also if it was already");
+            assert_eq!(b.tonight.blocks, before);
+            for _ in 0..60 {
+                b.frame(vec![]); // scrolling takes a moment
+            }
+            let name = b.tonight.targets[target].name.clone();
+            let shapes = b.frame(vec![]).1.shapes;
+            let seen = shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name && t.pos.x < 300.0 => {
+                    s.clip_rect.contains_rect(t.visual_bounding_rect())
+                }
+                _ => false,
+            });
+            assert!(seen, "{name} is scrolled into view");
+        }
     }
 
     #[test]
