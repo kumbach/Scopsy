@@ -1144,6 +1144,14 @@ impl App {
         }
     }
 
+    fn frames(&self) -> Option<String> {
+        let s = &self.status;
+        s.stacked_frames.map(|n| match s.dropped_frames {
+            Some(d) if d > 0 => format!("{n} stacked, {d} dropped"),
+            _ => format!("{n} stacked"),
+        })
+    }
+
     fn details(&self) -> [(&'static str, Option<String>); 9] {
         let s = &self.status;
         let total = s.stacked_frames.zip(s.exposure_ms).map(|(n, ms)| n as f64 * ms / 60_000.0);
@@ -1151,13 +1159,7 @@ impl App {
             ("Activity", self.activity()),
             ("Target", s.target_name.clone()),
             ("Mount", s.eq_mode.map(|eq| mode_name(eq).into())),
-            (
-                "Frames",
-                s.stacked_frames.map(|n| match s.dropped_frames {
-                    Some(d) if d > 0 => format!("{n} stacked, {d} dropped"),
-                    _ => format!("{n} stacked"),
-                }),
-            ),
+            ("Frames", self.frames()),
             (
                 "Integration",
                 total.map(|m| match m >= 60.0 {
@@ -1175,7 +1177,8 @@ impl App {
     fn right_panel(&mut self, ui: &mut egui::Ui) {
         header(ui, "Status", |_| {});
         egui::Grid::new("status").num_columns(2).striped(true).min_col_width(90.0).show(ui, |ui| {
-            for (label, value) in self.details() {
+            // The frames are on the image.
+            for (label, value) in self.details().into_iter().filter(|d| d.0 != "Frames") {
                 row(ui, label, value);
             }
         });
@@ -1330,18 +1333,20 @@ impl App {
             });
             buttons = r.response.rect;
         });
-        if let Some(text) = self.overlay() {
+        let mut top = rect.top() + 8.0;
+        for text in self.overlay().into_iter().chain(self.frames()) {
             let font = egui::FontId::monospace(14.0);
             let text = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
             let size = text.size() + egui::vec2(16.0, 12.0);
-            let corner = egui::pos2(rect.right() - 8.0 - size.x, rect.top() + 8.0);
+            let corner = egui::pos2(rect.right() - 8.0 - size.x, top);
             let mut label = egui::Rect::from_min_size(corner, size);
-            if label.left() < buttons.right() + 8.0 {
+            if label.left() < buttons.right() + 8.0 && label.top() < buttons.bottom() {
                 label = label.translate(egui::vec2(0.0, 34.0)); // below the buttons
             }
             let painter = ui.painter_at(rect);
             painter.rect_filled(label, 4.0, Color32::from_black_alpha(150));
             painter.galley(label.min + egui::vec2(8.0, 6.0), text, Color32::WHITE);
+            top = label.bottom() + 20.0;
         }
         if let Some(camera) = camera {
             self.live_on = true;
@@ -2250,6 +2255,22 @@ mod tests {
             b.frame(vec![]);
             assert!(b.find(&format!("{name}{alt_az}")).is_some(), "{name}");
         }
+        // The frames are below that, and nowhere else.
+        (b.app.status.stacked_frames, b.app.status.dropped_frames) = (Some(12), Some(1));
+        b.frame(vec![]);
+        let boxes: Vec<_> = b
+            .frame(vec![])
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == Color32::from_black_alpha(150) => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let [.., pointing, frames] = boxes[..] else { panic!("{boxes:?}") };
+        assert_eq!((frames.top() - pointing.bottom(), frames.right()), (20.0, pointing.right()));
+        assert!(frames.contains(b.find("12 stacked, 1 dropped").unwrap()));
+        assert!(b.find("Frames").is_none() && b.find("Integration").is_some());
         assert!(b.find("Altitude").is_none() && b.find("RA").is_some(), "RA is for entry only");
     }
 
