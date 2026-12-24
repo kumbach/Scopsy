@@ -116,7 +116,12 @@ impl Seestar {
 
     /// Fold the arm, staying in the current mount mode, and wait.
     pub fn park(&self, on_event: impl FnMut(&Event)) -> Result<Outcome> {
-        let eq = self.is_eq_mode()?;
+        self.park_in_mode(self.is_eq_mode()?, on_event)
+    }
+
+    /// Change the mount mode, and wait. The telescope takes on a mode only
+    /// while it folds the arm, so the arm has to be open first.
+    pub fn park_in_mode(&self, eq: bool, on_event: impl FnMut(&Event)) -> Result<Outcome> {
         self.run_until("ScopeHome", Duration::from_secs(180), on_event, |s| s.scope_park(eq))
     }
 
@@ -232,7 +237,8 @@ impl Seestar {
     }
 
     /// Choose between ready-stretched JPEG (small, fast) and raw 16-bit frames
-    /// (about 50 MB each on a 4K sensor) for the live stacked image.
+    /// (about 50 MB each on a 4K sensor) for the live stacked image of the
+    /// main camera. The telescope keeps this, also for the phone app.
     pub fn set_raw_images(&self, raw: bool) -> Result<()> {
         let mode = if raw { "Raw" } else { "Jpg" };
         self.set_setting(json!({"preview": {"image_transfer_mode": mode}})).map(drop)

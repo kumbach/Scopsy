@@ -29,6 +29,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 - Never resend a command that may move the telescope after a lost connection.
 - Moving and focusing stay locked while stacking. STOP is always visible.
 - Slews near the Sun need confirmation.
+- The mount mode changes only while the arm folds, and that needs it open first.
 - Never commit, print or read out `seestar.pem` (gitignored). The one exception is
   `seestar/tests/data/test_key.pem`, a throwaway key.
 - Don't move the real telescope unless the user asks for that action.

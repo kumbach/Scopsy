@@ -97,3 +97,27 @@ pub fn row(ui: &mut egui::Ui, label: &str, value: impl Into<Option<String>>) {
     };
     ui.end_row();
 }
+
+/// A dialog over everything below the menu bar: STOP has to stay within reach.
+pub fn dialog(
+    ctx: &egui::Context,
+    below_menu: f32,
+    size: egui::Vec2,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let screen = ctx.screen_rect().with_min_y(below_menu);
+    let area = egui::Area::new(egui::Id::new(title)).order(egui::Order::Foreground);
+    area.fixed_pos(screen.min).show(ctx, |ui| {
+        ui.allocate_rect(screen, egui::Sense::click_and_drag());
+        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+        let rect = egui::Rect::from_center_size(screen.center(), size);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+            egui::Frame::window(ui.style()).inner_margin(16.0).show(ui, |ui| {
+                ui.heading(title);
+                ui.add_space(8.0);
+                contents(ui);
+            });
+        });
+    });
+}

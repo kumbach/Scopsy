@@ -303,6 +303,11 @@ fn connect(addr: SocketAddr) -> Result<TcpStream> {
 
 /// Read the next frame, skipping the JSON replies that share the socket.
 fn read_frame(r: &mut impl BufRead) -> Result<Frame> {
+    read_frame_noting(r, &AtomicBool::new(false))
+}
+
+/// The same, setting `receiving` as soon as an image begins to arrive.
+fn read_frame_noting(r: &mut impl BufRead, receiving: &AtomicBool) -> Result<Frame> {
     let mut byte = [0u8; 1];
     let mut previous = 0u8;
     loop {
@@ -332,6 +337,7 @@ fn read_frame(r: &mut impl BufRead) -> Result<Frame> {
     }
     io::copy(&mut r.by_ref().take((header_size - FIXED_HEADER) as u64), &mut io::sink())?;
     let mut payload = Vec::new();
+    receiving.store(length > 0, Ordering::Release);
     r.by_ref().take(length as u64).read_to_end(&mut payload)?;
     if payload.len() != length {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -383,6 +389,7 @@ fn grab(addr: SocketAddr) -> Result<Frame> {
 pub struct ImageStream {
     socket: TcpStream,
     running: Arc<AtomicBool>,
+    receiving: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
     stop: Option<Sender<()>>,
     reader: Option<JoinHandle<()>>,
@@ -408,10 +415,11 @@ impl ImageStream {
         let error = Arc::new(Mutex::new(None));
 
         let mut frames = BufReader::with_capacity(64 * 1024, socket.try_clone()?);
-        let (r, e) = (running.clone(), error.clone());
+        let receiving = Arc::new(AtomicBool::new(false));
+        let (r, e, busy) = (running.clone(), error.clone(), receiving.clone());
         let reader = thread::Builder::new().name("seestar-images".into()).spawn(move || {
             loop {
-                match read_frame(&mut frames) {
+                match read_frame_noting(&mut frames, &busy) {
                     Ok(frame) if frame.is_image() => on_frame(frame),
                     Ok(_) => {}
                     Err(err) => {
@@ -419,6 +427,7 @@ impl ImageStream {
                         break;
                     }
                 }
+                busy.store(false, Ordering::Release);
             }
             r.store(false, Ordering::Release);
         })?;
@@ -432,7 +441,8 @@ impl ImageStream {
                 }
             }
         })?;
-        Ok(ImageStream { socket, running, error, stop: Some(stop), reader: Some(reader) })
+        let (stop, reader) = (Some(stop), Some(reader));
+        Ok(ImageStream { socket, running, receiving, error, stop, reader })
     }
 
     /// Ask for the latest stacked image. Nothing arrives if there is none.
@@ -448,6 +458,12 @@ impl ImageStream {
     /// False once the telescope closes the stream; start a new one to resume.
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+
+    /// An image is arriving or being handled. A raw stack takes about half a
+    /// minute, so asking for more meanwhile would only build a queue.
+    pub fn is_receiving(&self) -> bool {
+        self.receiving.load(Ordering::Acquire)
     }
 
     /// Why the stream ended, if it did.
@@ -556,6 +572,7 @@ mod tests {
     fn grab_falls_back_and_stream_delivers() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
+        let (go_on, halfway) = mpsc::channel();
         let server = thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
@@ -572,7 +589,10 @@ mod tests {
 
             let (s, _) = l.accept().unwrap();
             (&s).write_all(&packet(0, 0, 0, &[])).unwrap();
-            (&s).write_all(&packet(5, 1, 1, &[0; 6])).unwrap();
+            let image = packet(5, 1, 1, &[0; 6]);
+            (&s).write_all(&image[..83]).unwrap();
+            halfway.recv().unwrap();
+            (&s).write_all(&image[83..]).unwrap();
             let mut rest = String::new();
             BufReader::new(s).read_to_string(&mut rest).unwrap();
             rest
@@ -580,6 +600,16 @@ mod tests {
         assert_eq!(grab(addr).unwrap().kind, FrameKind::Preview);
         let (tx, rx) = mpsc::channel();
         let stream = ImageStream::open(addr, move |f| tx.send(f.kind).unwrap()).unwrap();
+        let wait_for = |receiving: bool| {
+            let started = std::time::Instant::now();
+            while stream.is_receiving() != receiving {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(true);
+        go_on.send(()).unwrap();
+        wait_for(false);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), FrameKind::Stacked);
         assert!(stream.is_running());
         drop(stream);

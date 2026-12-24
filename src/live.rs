@@ -57,8 +57,12 @@ impl Live {
                     let mut tick = 0;
                     while stream.is_running() && !stopped.load(Ordering::Acquire) {
                         // Every 5 seconds, ask for the stack or, until there is
-                        // one, for the latest exposure.
-                        if tick % 25 == 0 {
+                        // one, for the latest exposure. A raw stack can take
+                        // longer than that to arrive: let it finish.
+                        if tick >= 25 && !stream.is_receiving() {
+                            tick = 0;
+                        }
+                        if tick == 0 {
                             let _ = stream.request_stacked();
                             if !shared_state.stacked.load(Ordering::Acquire) {
                                 let _ = stream.request_current();

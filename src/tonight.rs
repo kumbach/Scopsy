@@ -182,30 +182,6 @@ fn saved_target(v: &Value) -> Option<(&str, f64, f64)> {
 /// The properties of a target that have a place of their own in [`Target`].
 const PROPERTIES: [&str; 7] = ["name", "ra", "dec", "notes", "color", "lp_filter", "exposure_s"];
 
-/// A dialog over everything below the menu bar: STOP has to stay within reach.
-fn dialog(
-    ctx: &egui::Context,
-    below_menu: f32,
-    size: egui::Vec2,
-    title: &str,
-    contents: impl FnOnce(&mut egui::Ui),
-) {
-    let screen = ctx.screen_rect().with_min_y(below_menu);
-    let area = egui::Area::new(egui::Id::new(title)).order(egui::Order::Foreground);
-    area.fixed_pos(screen.min).show(ctx, |ui| {
-        ui.allocate_rect(screen, Sense::click_and_drag());
-        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(120));
-        let rect = Rect::from_center_size(screen.center(), size);
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
-            egui::Frame::window(ui.style()).inner_margin(16.0).show(ui, |ui| {
-                ui.heading(title);
-                ui.add_space(8.0);
-                contents(ui);
-            });
-        });
-    });
-}
-
 /// Is this the saved target? Reading a number back can change its last digit.
 fn is_target(t: &Target, (name, ra, dec): (&str, f64, f64)) -> bool {
     t.name == name && (t.ra - ra).abs() < 1e-6 && (t.dec - dec).abs() < 1e-6
@@ -773,7 +749,7 @@ impl Tonight {
         let own = rename && same_file(&name, &self.plans[self.current].name);
         let taken = !own && self.name_taken(&name);
         let title = if rename { "Rename plan" } else { "New plan" };
-        dialog(ctx, below_menu, vec2(360.0, 170.0), title, |ui| {
+        style::dialog(ctx, below_menu, vec2(360.0, 170.0), title, |ui| {
             ui.label("Name");
             let mut edit = egui::TextEdit::singleline(&mut naming.name)
                 .desired_width(f32::INFINITY)
@@ -853,7 +829,7 @@ impl Tonight {
     fn editing_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
         let Some(mut e) = self.editing.take() else { return };
         let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        dialog(ctx, below_menu, vec2(420.0, 320.0), "Edit target", |ui| {
+        style::dialog(ctx, below_menu, vec2(420.0, 320.0), "Edit target", |ui| {
             let mut enter = false;
             let mut field = |ui: &mut egui::Ui, label: &str, text: &mut String| {
                 ui.label(label);
@@ -900,7 +876,7 @@ impl Tonight {
     fn removing_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
         let Some(i) = self.removing.filter(|&i| i < self.targets.len()) else { return };
         let (mut remove, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        dialog(ctx, below_menu, vec2(380.0, 150.0), "Remove target", |ui| {
+        style::dialog(ctx, below_menu, vec2(380.0, 150.0), "Remove target", |ui| {
             let t = &self.targets[i];
             ui.label(format!("Remove {} from My targets?", t.name));
             let planned = self.blocks.iter().any(|b| b.target == i);

@@ -68,6 +68,9 @@ pub struct Status {
     /// Of the main camera, in degrees Celsius.
     pub sensor_temperature_c: Option<f64>,
     pub dew_heater: Option<bool>,
+    /// Stacked images arrive raw and not as JPEG, see
+    /// [`Seestar::set_raw_images`]. `None` before firmware 8.46.
+    pub raw_images: Option<bool>,
     pub free_mb: Option<i64>,
     /// Tilt of the base in degrees.
     pub balance_angle: Option<f64>,
@@ -198,6 +201,11 @@ impl Seestar {
             temperature_c: dev["pi_status"]["temp"].as_f64(),
             sensor_temperature_c: sensor["value"].as_f64(),
             dew_heater: dev["setting"]["heater_enable"].as_bool(),
+            raw_images: match dev["setting"]["preview"]["image_transfer_mode"].as_str() {
+                Some("Raw") => Some(true),
+                Some("Jpg") => Some(false),
+                _ => None,
+            },
             free_mb: dev["storage"]["storage_volume"][0]["free_mb"].as_i64(),
             balance_angle: dev["balance_sensor"]["data"]["angle"].as_f64(),
         })

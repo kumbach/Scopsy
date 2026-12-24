@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use image::ImageEncoder;
+use seestar::stream::{Image, Pixels};
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -30,6 +32,7 @@ struct Scope {
     gain: i64,
     focus: i64,
     heater: bool,
+    raw_images: bool,
     /// Bumped to cancel whatever is in progress.
     job: u64,
     /// The loaded plan, and a number bumped to cancel it.
@@ -146,7 +149,8 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             "pi_status": {"battery_capacity": 81, "charge_online": false, "temp": 21.5},
             "storage": {"storage_volume": [{"free_mb": 98_304}]},
             "balance_sensor": {"data": {"angle": 0.4}},
-            "setting": {"isp_gain": -9990.0, "heater_enable": s.heater},
+            "setting": {"isp_gain": -9990.0, "heater_enable": s.heater, "preview":
+                {"image_transfer_mode": if s.raw_images { "Raw" } else { "Jpg" }}},
         }),
         "iscope_get_app_state" => {
             let mut view = json!({"mode": "none", "state": "complete"});
@@ -199,6 +203,9 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             if let Some(ms) = p["exp_ms"]["stack_l"].as_i64() {
                 s.exposure_ms = ms;
             }
+            if let Some(mode) = p["preview"]["image_transfer_mode"].as_str() {
+                s.raw_images = mode == "Raw";
+            }
             // As on a real S50 Pro.
             if p.get("heater_enable").is_some() {
                 return Err((109, "unexpected param".into()));
@@ -222,7 +229,9 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             json!(0)
         }
         "scope_park" => {
-            s.eq_mode = p["equ_mode"].as_bool().unwrap_or(false);
+            if !s.parked {
+                s.eq_mode = p["equ_mode"].as_bool().unwrap_or(false);
+            }
             s.stage = None;
             run(&mut s, vec![
                 (300, ev("ScopeHome", "working"), |s| s.tracking = false),
@@ -418,14 +427,21 @@ fn images(s: TcpStream, scope: &Shared) {
         if !wanted.iter().any(|w| line.contains(w)) {
             continue;
         }
-        let (stage, depth) = {
+        let (stage, depth, raw) = {
             let s = scope.lock().unwrap();
-            (s.stage, s.stacked)
+            (s.stage, s.stacked, s.raw_images)
         };
         let stacked = line.contains("get_stacked_img");
         let (kind, payload) = match stage {
             None => return, // the real one hangs up too when it has no view
-            Some("Stack") if stacked && depth > 0 => (5, stars(depth as f64, true)),
+            Some("Stack") if stacked && depth > 0 => {
+                let pixels = stars(depth as f64, true);
+                if raw {
+                    (5, pixels)
+                } else {
+                    (4, jpeg(&pixels))
+                }
+            }
             Some("ContinuousExposure" | "Stack") if !stacked => (1, stars(1.0, false)),
             _ => (0, Vec::new()),
         };
@@ -434,7 +450,8 @@ fn images(s: TcpStream, scope: &Shared) {
         header[4..6].copy_from_slice(&80u16.to_be_bytes());
         header[6..10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
         header[13] = kind;
-        if kind != 0 {
+        // As on the real one, a JPEG does not tell its size here.
+        if kind == 1 || kind == 5 {
             header[16..18].copy_from_slice(&(W as u16).to_be_bytes());
             header[18..20].copy_from_slice(&(H as u16).to_be_bytes());
         }
@@ -446,6 +463,17 @@ fn images(s: TcpStream, scope: &Shared) {
 
 const W: usize = 1080;
 const H: usize = 1920;
+
+/// Stretched, as the telescope does it before sending a JPEG.
+fn jpeg(rgb16: &[u8]) -> Vec<u8> {
+    let pixels = rgb16.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let image = Image { width: W, height: H, pixels: Pixels::Rgb16(pixels) };
+    let mut out = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new(&mut out);
+    let colour = image::ExtendedColorType::Rgb8;
+    encoder.write_image(&image.to_rgb8(), W as u32, H as u32, colour).unwrap();
+    out
+}
 
 /// A star field with a nebula. Noise falls as `depth` grows.
 fn stars(depth: f64, rgb: bool) -> Vec<u8> {
