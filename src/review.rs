@@ -1,0 +1,377 @@
+//! The Review tab, and the record of every stack that it shows. A stack is
+//! recorded while the app is connected, each in a file of its own.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
+use seestar::stars::Measurement;
+use seestar::Status;
+use serde_json::{json, Value};
+
+use crate::night;
+use crate::store;
+use crate::style::{DIM, GREEN, PANEL_TEXT};
+use crate::tracking::{legend, Trend};
+
+/// A restart of the app during a stack does not make it two, for this long.
+const RESUME: i64 = 12 * 3600;
+/// The frame count of the previous stack may linger at first. A stack that
+/// starts over this soon has not started before.
+const SETTLE: i64 = 15;
+
+const ROW: f32 = 100.0;
+/// Titles and widths of the columns. The trend gets what is left.
+const COLUMNS: [(&str, f32); 7] = [
+    ("Started", 130.0),
+    ("Target", 160.0),
+    ("Frames", 95.0),
+    ("Integration", 85.0),
+    ("Exposure", 75.0),
+    ("Gain", 50.0),
+    ("Filter", 60.0),
+];
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Stack {
+    /// Unix time, like all times here.
+    started: i64,
+    /// When it was last seen running.
+    ended: i64,
+    target: String,
+    ra: Option<f64>,
+    dec: Option<f64>,
+    frames: i64,
+    dropped: i64,
+    exposure_ms: Option<f64>,
+    gain: Option<f64>,
+    filter: Option<String>,
+    trend: Trend,
+    /// Name of its file, without extension.
+    file: String,
+    /// Changed since it was written.
+    dirty: bool,
+}
+
+#[derive(Default)]
+pub struct Stacks {
+    folder: Option<PathBuf>,
+    /// The oldest first.
+    list: Vec<Stack>,
+    /// The last one is of this connection.
+    current: bool,
+    running: bool,
+}
+
+impl Stacks {
+    /// `home` is the app's folder. Without one, nothing is kept.
+    pub fn load(home: Option<&Path>) -> Self {
+        let folder = home.map(|h| h.join("Stacks"));
+        let files = folder.as_deref().map(store::read_json).unwrap_or_default();
+        let mut list: Vec<_> = files.iter().filter_map(|(f, v)| Stack::from_json(f, v)).collect();
+        list.sort_by_key(|s| s.started);
+        Stacks { folder, list, ..Default::default() }
+    }
+
+    /// Take note of the stack that is running. An interruption, such as for
+    /// focusing, does not make it another one. Returns whether it is new.
+    pub fn see(&mut self, now: i64, status: &Status, filter: Option<String>) -> bool {
+        let target = status.target_name.clone().unwrap_or_default();
+        let frames = status.stacked_frames;
+        let same = self.list.last().is_some_and(|s| {
+            let goes_on = s.target == target && frames.is_none_or(|n| n >= s.frames);
+            goes_on && (self.current || now - s.ended < RESUME)
+        });
+        // After connecting, the count tells whether this is the one from before.
+        if !self.current && frames.is_none() {
+            return false;
+        }
+        if !same {
+            self.list.pop_if(|s| {
+                let settling = self.current && s.target == target && now - s.started < SETTLE;
+                s.trend.is_empty() && (s.frames == 0 || (settling && !s.saved()))
+            });
+            let file = format!("{} {target}", night::local(now).format("%Y-%m-%d %H.%M.%S"));
+            let file = store::file_stem(&file);
+            self.list.push(Stack { started: now, target, file, ..Default::default() });
+        }
+        (self.current, self.running) = (true, true);
+        let Some(s) = self.list.last_mut() else { return false };
+        s.ended = now;
+        s.frames = frames.unwrap_or(s.frames);
+        s.dropped = status.dropped_frames.unwrap_or(s.dropped);
+        s.ra = status.target_ra.or(s.ra);
+        s.dec = status.target_dec.or(s.dec);
+        s.exposure_ms = status.exposure_ms.or(s.exposure_ms);
+        s.gain = status.gain.or(s.gain);
+        s.filter = filter.or(s.filter.take());
+        s.dirty = true;
+        !same
+    }
+
+    /// No stack is running. Returns whether one was until now.
+    pub fn pause(&mut self) -> bool {
+        std::mem::take(&mut self.running)
+    }
+
+    /// The connection is gone, and maybe the next one is to another telescope.
+    pub fn disconnect(&mut self) {
+        (self.current, self.running) = (false, false);
+    }
+
+    pub fn add(&mut self, at: i64, measurement: Measurement) {
+        if let Some(s) = self.list.last_mut().filter(|_| self.current) {
+            s.trend.add(at, measurement);
+            s.dirty = true;
+        }
+    }
+
+    /// Of the stack that is running.
+    pub fn trend(&self) -> Option<&Trend> {
+        self.list.last().filter(|_| self.current).map(|s| &s.trend)
+    }
+
+    /// Write what has changed.
+    pub fn write(&mut self) -> Result<(), String> {
+        let Some(folder) = &self.folder else { return Ok(()) };
+        for s in self.list.iter_mut().filter(|s| s.dirty && s.frames > 0) {
+            let path = folder.join(format!("{}.json", s.file));
+            store::write_json(&path, &s.to_json())
+                .map_err(|e| format!("Could not save the stack {}: {e}", s.file))?;
+            s.dirty = false;
+        }
+        Ok(())
+    }
+
+    pub fn show(&self, ui: &mut egui::Ui) {
+        let running = |i: usize| self.running && i + 1 == self.list.len();
+        let shown = (0..self.list.len()).rev().filter(|&i| self.list[i].frames > 0 || running(i));
+        let shown: Vec<_> = shown.collect();
+        if shown.is_empty() {
+            ui.centered_and_justified(|ui| {
+                let text = "No stacks yet. Every stack that runs while Scopsy is connected is \
+                            added here.";
+                ui.label(RichText::new(text).color(DIM));
+            });
+            return;
+        }
+
+        let (titles, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        let mut x = titles.left() + 8.0;
+        for (title, width) in COLUMNS {
+            let at = pos2(x, titles.center().y);
+            let font = FontId::proportional(12.0);
+            ui.painter().text(at, Align2::LEFT_CENTER, title, font, DIM);
+            x += width;
+        }
+        let rest = titles.with_min_x(x);
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rest).layout(layout), |ui| {
+            legend(ui);
+            ui.add(egui::Label::new(RichText::new("Change since the start").size(12.0).color(DIM)));
+        });
+        ui.separator();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+            ui,
+            ROW,
+            shown.len(),
+            |ui, rows| {
+                for &i in &shown[rows] {
+                    self.list[i].row(ui, running(i));
+                }
+            },
+        );
+    }
+}
+
+impl Stack {
+    fn saved(&self) -> bool {
+        !self.dirty
+    }
+
+    /// The second line of a cell is less important.
+    fn cells(&self, running: bool) -> [(String, String); COLUMNS.len()] {
+        let or_dash = |v: Option<String>| (v.unwrap_or("-".into()), String::new());
+        let start = night::local(self.started);
+        let until = if running { "now".into() } else { night::clock(self.ended) };
+        let position = self.ra.zip(self.dec).map(|(ra, dec)| {
+            let minutes = (ra * 60.0).round() as i64;
+            format!("{:02}h {:02}m, {dec:+.1}°", minutes / 60 % 24, minutes % 60)
+        });
+        let target = if self.target.is_empty() { "-" } else { &self.target };
+        let dropped = (self.dropped > 0).then(|| format!("{} dropped", self.dropped));
+        [
+            (start.format("%d %b %Y").to_string(), format!("{} - {until}", start.format("%H:%M"))),
+            (target.into(), position.unwrap_or_default()),
+            (self.frames.to_string(), dropped.unwrap_or_default()),
+            or_dash(self.exposure_ms.map(|ms| integration(self.frames, ms))),
+            or_dash(self.exposure_ms.map(|ms| format!("{} s", ms / 1000.0))),
+            or_dash(self.gain.map(|g| format!("{g:.0}"))),
+            or_dash(self.filter.clone()),
+        ]
+    }
+
+    fn row(&self, ui: &mut egui::Ui, running: bool) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let mut x = rect.left() + 8.0;
+        let top = rect.top() + 30.0;
+        for ((text, more), (_, width)) in self.cells(running).into_iter().zip(COLUMNS) {
+            let second = if running && x < rect.left() + 9.0 { GREEN } else { DIM };
+            for (text, y, size, color) in
+                [(text, top, 14.0, PANEL_TEXT), (more, top + 19.0, 12.0, second)]
+            {
+                let cell = Rect::from_min_size(pos2(x, y), vec2(width - 8.0, 18.0));
+                let text = RichText::new(text).size(size).color(color);
+                let label = egui::Label::new(text).truncate();
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cell).layout(layout), |ui| {
+                    ui.add(label)
+                });
+            }
+            x += width;
+        }
+        let chart = rect.with_min_x(x).shrink2(vec2(0.0, 4.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(chart), |ui| {
+            self.trend.chart(ui, chart.height(), "No trend was measured");
+        });
+        let line = egui::Stroke::new(1.0_f32, Color32::from_gray(62));
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, line);
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "ra": self.ra,
+            "dec": self.dec,
+            "started": night::local(self.started).to_rfc3339(),
+            "ended": night::local(self.ended).to_rfc3339(),
+            "frames": self.frames,
+            "dropped": self.dropped,
+            "exposure_ms": self.exposure_ms,
+            "gain": self.gain,
+            "filter": self.filter,
+            "trend": self.trend.to_json(),
+        })
+    }
+
+    fn from_json(file: &str, v: &Value) -> Option<Self> {
+        let time =
+            |v: &Value| Some(chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()?.timestamp());
+        let started = time(&v["started"])?;
+        Some(Stack {
+            started,
+            ended: time(&v["ended"]).unwrap_or(started),
+            target: v["target"].as_str()?.into(),
+            ra: v["ra"].as_f64(),
+            dec: v["dec"].as_f64(),
+            frames: v["frames"].as_i64()?,
+            dropped: v["dropped"].as_i64().unwrap_or(0),
+            exposure_ms: v["exposure_ms"].as_f64(),
+            gain: v["gain"].as_f64(),
+            filter: v["filter"].as_str().map(str::to_owned),
+            trend: Trend::from_json(&v["trend"]),
+            file: file.into(),
+            dirty: false,
+        })
+    }
+}
+
+/// The exposure of all frames together.
+pub fn integration(frames: i64, exposure_ms: f64) -> String {
+    let minutes = (frames as f64 * exposure_ms / 60_000.0) as u64;
+    format!("{}h {:02}m", minutes / 60, minutes % 60)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::store::tests::Temp;
+    use crate::tracking::tests::measured;
+
+    impl Stacks {
+        /// Target and frames of each.
+        pub fn summary(&self) -> Vec<(&str, i64)> {
+            self.list.iter().map(|s| (s.target.as_str(), s.frames)).collect()
+        }
+    }
+
+    pub fn status(target: &str, frames: Option<i64>) -> Status {
+        Status {
+            target_name: Some(target.into()),
+            stacked_frames: frames,
+            exposure_ms: Some(20_000.0),
+            gain: Some(80.0),
+            ..Default::default()
+        }
+    }
+
+    const T: i64 = 1_798_075_800;
+
+    #[test]
+    fn every_stack_is_recorded_once() {
+        let mut s = Stacks::default();
+        assert!(!s.see(T, &status("M 42", None), None), "not known yet");
+        assert!(s.see(T, &status("M 42", Some(0)), Some("LP".into())));
+        s.add(T + 5, measured(Some(4.0), 900.0));
+        assert!(!s.see(T + 60, &status("M 42", Some(3)), None));
+        assert!(s.pause() && !s.pause());
+        assert!(!s.see(T + 200, &status("M 42", Some(3)), None), "after focusing");
+        assert_eq!(s.trend().unwrap().count(), 1);
+        assert_eq!(s.list[0].filter.as_deref(), Some("LP"));
+        assert!(s.see(T + 300, &status("M 42", Some(0)), None), "started again");
+        assert!(s.trend().unwrap().is_empty());
+        s.see(T + 400, &status("M 42", Some(5)), None);
+        // The count of the previous stack lingers for a moment.
+        assert!(s.see(T + 500, &status("M 31", Some(5)), None));
+        assert!(s.see(T + 502, &status("M 31", Some(0)), None));
+        s.see(T + 600, &status("M 31", Some(4)), None);
+        assert_eq!(s.summary(), [("M 42", 3), ("M 42", 5), ("M 31", 4)]);
+        // One without any frames is not worth keeping.
+        s.see(T + 700, &status("M 1", Some(0)), None);
+        s.see(T + 800, &status("M 2", Some(0)), None);
+        assert_eq!(s.summary().len(), 4);
+        assert_eq!(s.summary()[3], ("M 2", 0));
+    }
+
+    #[test]
+    fn stacks_are_kept_and_go_on_after_a_restart() {
+        let temp = Temp::new("stacks");
+        let mut s = Stacks::load(Some(&temp.0));
+        s.see(T, &status("M 31 / M 32", Some(0)), None);
+        s.write().unwrap();
+        assert!(!temp.0.join("Stacks").exists(), "nothing to keep yet");
+        s.add(T + 5, measured(Some(4.25), 900.5));
+        s.add(T + 65, measured(None, 950.0));
+        s.see(T + 90, &status("M 31 / M 32", Some(4)), Some("IR-cut".into()));
+        s.write().unwrap();
+        std::fs::write(temp.0.join("Stacks/other.json"), "[1]").unwrap();
+
+        let mut again = Stacks::load(Some(&temp.0));
+        assert_eq!(again.list, s.list);
+        assert!(again.trend().is_none(), "not of this connection");
+        assert!(!again.see(T + 600, &status("M 31 / M 32", Some(20)), None));
+        assert_eq!(again.trend().unwrap().count(), 2);
+        again.write().unwrap();
+        assert_eq!(Stacks::load(Some(&temp.0)).summary(), [("M 31 / M 32", 20)]);
+        again.disconnect();
+        assert!(again.see(T + 700, &status("M 31 / M 32", Some(2)), None), "another");
+        again.disconnect();
+        let late = T + 700 + RESUME;
+        assert!(again.see(late, &status("M 31 / M 32", Some(30)), None), "the next night");
+        again.write().unwrap();
+        assert_eq!(Stacks::load(Some(&temp.0)).summary().len(), 3);
+    }
+
+    #[test]
+    fn cells_are_readable() {
+        let mut s = Stacks::default();
+        let mut now = status("M 42", Some(180));
+        (now.target_ra, now.target_dec, now.dropped_frames) = (Some(5.588), Some(-5.39), Some(2));
+        s.see(T, &now, None);
+        let cells = s.list[0].cells(true);
+        assert!(cells[0].1.ends_with(" - now"), "{cells:?}");
+        assert_eq!(cells[1], ("M 42".into(), "05h 35m, -5.4°".into()));
+        assert_eq!(cells[2], ("180".into(), "2 dropped".into()));
+        assert_eq!([3, 4, 5, 6].map(|i| cells[i].0.as_str()), ["1h 00m", "20 s", "80", "-"]);
+    }
+}

@@ -38,6 +38,12 @@ Right-click a target to edit its name, position and notes, or to remove it.
 **New Plan** starts another one; earlier plans stay in the **Select Plan** list.
 The pencil renames the current one. Not yet tried with a real telescope.
 
+## Review your stacks
+
+**Review** lists every stack that ran while Scopsy was connected, the newest first, with
+its frames, exposure, gain and filter, and the trend of star size and luminance. Each is a
+JSON file in `Scopsy/Stacks` in your home folder; delete the file to remove it from the list.
+
 ## Watching from a phone
 
 Switch on **File / Preferences... / Let phones on this network watch**, open the address

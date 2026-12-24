@@ -4,6 +4,7 @@ mod app;
 mod connect;
 mod live;
 mod night;
+mod review;
 mod session;
 mod sky;
 mod store;

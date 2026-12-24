@@ -7,7 +7,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 - `src/app.rs` window and state, `session.rs` connection threads and messages,
   `live.rs` image stream, `sky.rs` coordinates, Sun and Moon, `style.rs` look,
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
-  `tracking.rs` the trend of star size and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
+  `review.rs` the Review tab and the record of stacks, `tracking.rs` the trend of star size and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
   `web.rs` and `web.html` the page for phones (view only, behind a PIN, off by default)
 - `seestar/` control library, a port of seestarpy (GPL-3.0-only, so the app is too;
   don't copy this code into MIT-licensed Fitsy)
@@ -22,7 +22,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 
 ## Rules
 - Everything the app saves by itself goes into `Scopsy` in the user's home folder
-  (`src/store.rs`), never next to the exe. Plans are JSON files named after the plan;
+  (`src/store.rs`), never next to the exe. Plans are JSON files named after the plan, stacks are in `Stacks`;
   the target list is `My Targets.json`, whose unknown properties are kept.
   Tests must use a temporary folder instead.
 - `seestar.pem` is looked for in that folder first, then next to the exe.

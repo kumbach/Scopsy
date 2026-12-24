@@ -60,7 +60,20 @@ pub fn plan_path(folder: &Path, name: &str) -> PathBuf {
 /// Every plan in the folder as (name, content). A file renamed by hand renames
 /// its plan. Files that are not plans are left alone.
 pub fn read_plans(folder: &Path) -> Vec<(String, Value)> {
-    let mut plans = Vec::new();
+    let plans = read_json(folder).into_iter().filter(|(_, plan)| plan["blocks"].is_array());
+    let named = plans.map(|(stem, plan)| match plan["name"].as_str() {
+        Some(name) if file_stem(name).to_lowercase() == stem.to_lowercase() => {
+            (name.to_owned(), plan)
+        }
+        _ => (stem, plan),
+    });
+    named.collect()
+}
+
+/// Every JSON file in the folder as (name without extension, content).
+/// Unreadable ones are left out.
+pub fn read_json(folder: &Path) -> Vec<(String, Value)> {
+    let mut found = Vec::new();
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
         let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
@@ -69,17 +82,11 @@ pub fn read_plans(folder: &Path) -> Vec<(String, Value)> {
         };
         let Ok(text) = fs::read_to_string(&path) else { continue };
         let text = text.trim_start_matches('\u{feff}'); // as some editors add
-        let Ok(plan) = serde_json::from_str::<Value>(text) else { continue };
-        if !plan["blocks"].is_array() {
-            continue;
+        if let Ok(content) = serde_json::from_str(text) {
+            found.push((stem.to_owned(), content));
         }
-        let name = match plan["name"].as_str() {
-            Some(name) if file_stem(name).to_lowercase() == stem.to_lowercase() => name,
-            _ => stem,
-        };
-        plans.push((name.to_owned(), plan));
     }
-    plans
+    found
 }
 
 pub fn write_plan(folder: &Path, name: &str, plan: &Value) -> io::Result<()> {
@@ -87,7 +94,7 @@ pub fn write_plan(folder: &Path, name: &str, plan: &Value) -> io::Result<()> {
 }
 
 /// Write a file so that a crash leaves either the old one or the new one.
-fn write_json(path: &Path, content: &Value) -> io::Result<()> {
+pub fn write_json(path: &Path, content: &Value) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }

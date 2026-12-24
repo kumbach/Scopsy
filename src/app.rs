@@ -16,12 +16,13 @@ use serde_json::json;
 use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
 use crate::live::{lock, Live, Picture};
+use crate::review::{self, Stacks};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::store;
 use crate::style::{self, header, primary, Icon, BLUE, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED};
 use crate::tonight::{self, Tonight};
-use crate::tracking::{self, Tracking};
+use crate::tracking::{self, Trend};
 use crate::weather::Reports;
 use crate::web::{self, Access};
 
@@ -68,6 +69,7 @@ struct Phone {
 enum Tab {
     Live,
     Tonight,
+    Review,
     Files,
 }
 
@@ -157,7 +159,7 @@ pub struct App {
     /// Looking up a target for the Tonight list.
     finding: bool,
     live: Option<Live>,
-    tracking: Tracking,
+    stacks: Stacks,
     /// Minutes between two measurements of the stars.
     star_minutes: u64,
     live_on: bool,
@@ -226,12 +228,12 @@ impl App {
             speed: 1,
             last_nudge: None,
             tab: Tab::Live,
+            stacks: Stacks::load(folder.as_deref()),
             tonight: Tonight::load(&saved("tonight").unwrap_or_default(), folder.clone()),
             home: folder,
             save_problem: None,
             finding: false,
             live: None,
-            tracking: Tracking::default(),
             star_minutes: saved("star_minutes")
                 .and_then(|v| v.parse().ok())
                 .filter(|m| tracking::MINUTES.contains(m))
@@ -379,7 +381,8 @@ impl App {
         self.next_id += 1; // whatever is still in flight is now out of date
         self.link = Link::Offline;
         self.live = None;
-        self.tracking = Tracking::default();
+        self.stacks.disconnect();
+        self.write_files();
         self.status = Status::default();
         self.reconnecting = false;
         self.operation = None;
@@ -1235,8 +1238,7 @@ impl App {
     fn integration(&self) -> Option<String> {
         let s = &self.status;
         let (frames, ms) = s.stacked_frames.zip(s.exposure_ms)?;
-        let minutes = (frames as f64 * ms / 60_000.0) as u64;
-        Some(format!("{}h {:02}m", minutes / 60, minutes % 60))
+        Some(review::integration(frames, ms))
     }
 
     /// For the phone page, besides the readings.
@@ -1251,12 +1253,24 @@ impl App {
         ]
     }
 
+    /// Save plans, targets and stacks, and say so if that fails.
+    fn write_files(&mut self) {
+        let (plans, stacks) = (self.tonight.write_files(), self.stacks.write());
+        let problem = plans.and(stacks).err();
+        if let Some(text) = problem.clone().filter(|_| problem != self.save_problem) {
+            self.say(RED, text);
+        }
+        self.save_problem = problem;
+    }
+
     /// Collect the measurements, whichever screen is shown.
     fn track(&mut self) {
         let stacking = self.stacking();
-        let s = &self.status;
-        let new = stacking
-            && self.tracking.stack(s.target_name.as_deref(), s.stacked_frames.unwrap_or(0));
+        let now = chrono::Utc::now().timestamp();
+        let new = stacking && self.stacks.see(now, &self.status, self.filter());
+        if !stacking && self.stacks.pause() {
+            self.write_files();
+        }
         if let Some(live) = &self.live {
             let measure = stacking && live.camera == Camera::Tele && self.star_minutes > 0;
             // Tests cannot wait for minutes.
@@ -1267,7 +1281,7 @@ impl App {
             }
             let new = lock(&live.shared.measurement).take();
             if let (true, Some((at, measurement))) = (measure, new) {
-                self.tracking.add(at, measurement);
+                self.stacks.add(now - at.elapsed().as_secs() as i64, measurement);
             }
         }
     }
@@ -1276,7 +1290,10 @@ impl App {
         let every = Duration::from_secs(self.star_minutes * 60);
         let paused = self.live.as_ref().is_none_or(|l| l.camera != Camera::Tele);
         let note = paused.then_some("Paused: choose Telescope under Camera to measure");
-        self.tracking.show(ui, every, note);
+        match self.stacks.trend() {
+            Some(trend) => trend.show(ui, every, note),
+            None => Trend::default().show(ui, every, note),
+        }
         ui.ctx().request_repaint_after(Duration::from_secs(30));
     }
 
@@ -1612,9 +1629,12 @@ impl App {
             });
             ui.separator();
             ui.spacing_mut().button_padding.x = 14.0;
-            for (tab, name) in
-                [(Tab::Live, "Live View"), (Tab::Tonight, "Plan"), (Tab::Files, "Files")]
-            {
+            for (tab, name) in [
+                (Tab::Live, "Live View"),
+                (Tab::Tonight, "Plan"),
+                (Tab::Review, "Review"),
+                (Tab::Files, "Files"),
+            ] {
                 let on = self.tab == tab;
                 let b = egui::Button::new(name).min_size(egui::vec2(0.0, 32.0));
                 let b = b.fill(if on { style::TAB } else { Color32::TRANSPARENT });
@@ -1931,11 +1951,7 @@ impl eframe::App for App {
         storage.set_string("star_minutes", self.star_minutes.to_string());
         storage.set_string("web", self.web_on.to_string());
         storage.set_string("web_access", self.access.settings());
-        let problem = self.tonight.write_files().err();
-        if let Some(text) = problem.clone().filter(|_| problem != self.save_problem) {
-            self.say(RED, text);
-        }
-        self.save_problem = problem;
+        self.write_files();
         storage.set_string("tonight", self.tonight.settings());
     }
 }
@@ -1994,7 +2010,7 @@ impl App {
         self.show_target_dialog(ctx, below_menu);
     }
 
-    /// Live view, between the controls and the status, or Files.
+    /// Live view, beside the controls, or Review or Files.
     fn telescope_screen(&mut self, ctx: &egui::Context, modal: bool) {
         let block = |ui: &mut egui::Ui| {
             if modal {
@@ -2030,12 +2046,14 @@ impl App {
                 self.image_bar(ui);
             });
         }
+        let back = if self.tab == Tab::Review { style::PANEL_BG } else { IMAGE_BG };
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(IMAGE_BG).inner_margin(egui::Margin::same(4.0)))
+            .frame(egui::Frame::none().fill(back).inner_margin(egui::Margin::same(4.0)))
             .show(ctx, |ui| {
                 block(ui);
                 match self.tab {
                     Tab::Files => self.files_tab(ui),
+                    Tab::Review => self.stacks.show(ui),
                     _ => self.live_tab(ui),
                 }
             });
@@ -2233,6 +2251,39 @@ mod tests {
     }
 
     #[test]
+    fn stacks_are_reviewed_in_a_table() {
+        use crate::review::tests::status;
+        let temp = store::tests::Temp::new("review");
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, Some(temp.0.clone())), ctx };
+        b.click("Review");
+        assert!(b.app.tab == Tab::Review && b.find("Integration").is_none());
+        let (plan, files) = (b.find("Plan").unwrap(), b.find("Files").unwrap());
+        assert!((plan.x..files.x).contains(&b.find("Review").unwrap().x));
+        for (target, frames) in [("M 42", 90), ("M 31", 12)] {
+            for n in [0, frames] {
+                b.app.status = status(target, Some(n));
+                b.app.status.stage = Some("Stack".into());
+                b.frame(vec![]);
+                let size = tracking::tests::measured(Some(4.0 + n as f64 / 100.0), 900.0);
+                b.app.stacks.add(chrono::Utc::now().timestamp(), size);
+            }
+        }
+        b.frame(vec![]);
+        for text in ["Integration", "Star size", "Luminance", "0h 30m", "20 s", "80", "0%"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        assert!(b.find("M 31").unwrap().y < b.find("M 42").unwrap().y, "the newest first");
+        // Written as soon as the stack is over.
+        b.app.status.stage = None;
+        b.frame(vec![]);
+        let saved = Stacks::load(Some(&temp.0));
+        let mut saved = saved.summary();
+        saved.sort(); // both started in the same second
+        assert_eq!(saved, [("M 31", 12), ("M 42", 90)]);
+    }
+
+    #[test]
     fn preferences_need_a_telescope() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
@@ -2392,13 +2443,13 @@ mod tests {
         };
         b.wait("a JPEG stack", |a| shows(a, false) && a.status.raw_images == Some(false));
         // The stars are measured all the same, and swell in the simulator.
-        b.wait("star sizes", |a| a.tracking.count() > 2);
+        b.wait("star sizes", |a| a.stacks.trend().is_some_and(|t| t.count() > 2));
         assert!(shows(&b.app, false), "the stack stays on screen");
         b.frame(vec![]);
         for text in ["Star size", "Luminance", "Start", "0%"] {
             assert!(b.find(text).is_some(), "{text}");
         }
-        let [stars, luminance] = b.app.tracking.latest().map(Option::unwrap);
+        let [stars, luminance] = b.app.stacks.trend().unwrap().latest().map(Option::unwrap);
         assert!(stars > 0.0 && stars < 40.0 && luminance > 0.0, "{stars} {luminance}");
         assert_eq!(b.app.status.filter, Some(Filter::Narrowband));
         // Works while stacking, and leaves the mount alone.
