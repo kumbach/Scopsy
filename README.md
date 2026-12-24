@@ -67,6 +67,9 @@ status and the log. It cannot control anything.
 - **STOP** ends a plan, slewing, focusing, alignment and stacking. Whether the firmware
   lets it interrupt opening or parking the arm is not known.
 - Moving and focusing are locked while stacking. Stop stacking first.
+- **AF** on the image in **Live View** focuses automatically. **MF** opens a small window with
+  the focus position and buttons to change it; it can stay open while you use the rest.
+  The telescope button below them opens such a window with the controls of the mount.
 - A direction button moves the telescope for up to a second after release.
 - **Mount** at the top of **Live View** sets the mount mode.
   The telescope can change it only by folding its arm, so choosing a different mode moves it.

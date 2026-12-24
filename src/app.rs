@@ -139,6 +139,10 @@ pub struct App {
     lp_filter: bool,
     resolving: bool,
     target_dialog: bool,
+    /// The window to focus by hand is open.
+    focus_window: bool,
+    /// The window with the controls of the mount is open.
+    mount_window: bool,
 
     exposure_s: Option<u32>,
     gain: i64,
@@ -148,6 +152,8 @@ pub struct App {
     heater_set: Option<Instant>,
     weather: Reports,
     speed: usize,
+    /// The direction button held in this frame.
+    held: Option<i64>,
     last_nudge: Option<Instant>,
 
     tab: Tab,
@@ -220,12 +226,15 @@ impl App {
             lp_filter: false,
             resolving: false,
             target_dialog: false,
+            focus_window: false,
+            mount_window: false,
             exposure_s: None,
             gain: 80,
             heater: None,
             heater_set: None,
             weather: Reports::default(),
             speed: 1,
+            held: None,
             last_nudge: None,
             tab: Tab::Live,
             stacks: Stacks::load(folder.as_deref()),
@@ -815,6 +824,26 @@ fn summarise(outcome: Outcome) -> seestar::Result<String> {
     }
 }
 
+/// A window that leaves everything else usable. It stays within the `view`, so
+/// that it cannot cover STOP.
+fn floating(
+    ui: &egui::Ui,
+    view: egui::Rect,
+    title: &str,
+    right: f32,
+    open: &mut bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Window::new(title)
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(view.min + egui::vec2(right, 114.0))
+        .constrain_to(view)
+        .enabled(ui.is_enabled())
+        .show(ui.ctx(), contents);
+}
+
 // ── the window ──────────────────────────────────────────────────────────
 
 impl App {
@@ -826,8 +855,6 @@ impl App {
             self.camera_section(ui);
             ui.add_enabled_ui(ready, |ui| {
                 self.capture_section(ui);
-                self.mount_section(ui);
-                self.focus_section(ui);
             });
         });
     }
@@ -1001,8 +1028,7 @@ impl App {
         });
     }
 
-    fn mount_section(&mut self, ui: &mut egui::Ui) {
-        header(ui, "Mount", |_| {});
+    fn mount_controls(&mut self, ui: &mut egui::Ui) {
         let idle = self.idle();
         ui.add_enabled_ui(idle, |ui| {
             ui.horizontal(|ui| {
@@ -1045,10 +1071,7 @@ impl App {
                     });
                 });
             });
-            match held {
-                Some(angle) => self.nudge(angle),
-                None => self.last_nudge = None,
-            }
+            self.held = held.or(self.held);
             if self.status.eq_mode == Some(true) {
                 ui.horizontal(|ui| {
                     if ui.button("Polar align").clicked() {
@@ -1063,31 +1086,72 @@ impl App {
         });
     }
 
-    fn focus_section(&mut self, ui: &mut egui::Ui) {
-        header(ui, "Focus and dew", |_| {});
-        let position = self.status.focus_position;
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(self.idle(), |ui| {
-                if ui.button("Autofocus").clicked() {
-                    self.operate("Autofocus", |s, e| s.autofocus(e));
-                }
-                for step in [-10, -1, 1, 10] {
-                    let b = egui::Button::new(format!("{step:+}"));
-                    if let (true, Some(p)) =
-                        (ui.add_enabled(position.is_some(), b).clicked(), position)
-                    {
-                        self.status.focus_position = Some(p + step);
-                        self.quick("Focus", "moved", move |s| s.move_focuser(p + step).map(drop));
-                    }
-                }
-            });
-            // Not greyed out with the buttons: it is for reading.
-            let text = position.map_or("-".into(), |p| p.to_string());
-            ui.label(text).on_hover_text("Focus position");
+    /// Autofocus, and the button for the window to focus by hand.
+    fn focus_buttons(&mut self, ui: &mut egui::Ui) {
+        let ready = self.session().is_some() && !self.reconnecting;
+        let idle = self.idle();
+        ui.add_enabled_ui(ready && idle, |ui| {
+            if style::icon_button(ui, Icon::AutoFocus).clicked() {
+                self.operate("Autofocus", |s, e| s.autofocus(e));
+            }
         });
-        let mut heater = self.heater.unwrap_or(false);
-        if ui.checkbox(&mut heater, "Dew heater").changed() {
-            self.switch_heater(heater);
+        ui.add_enabled_ui(ready, |ui| {
+            if style::icon_button(ui, Icon::ManualFocus).clicked() {
+                self.focus_window = !self.focus_window;
+            }
+        });
+    }
+
+    fn mount_button(&mut self, ui: &mut egui::Ui) {
+        let ready = self.session().is_some() && !self.reconnecting;
+        ui.add_enabled_ui(ready, |ui| {
+            if style::icon_button(ui, Icon::Mount).clicked() {
+                self.mount_window = !self.mount_window;
+            }
+        });
+    }
+
+    fn show_mount_window(&mut self, ui: &egui::Ui, view: egui::Rect) {
+        let ready = self.session().is_some() && !self.reconnecting;
+        let mut open = self.mount_window;
+        // Beside the other window.
+        floating(ui, view, "Mount", 230.0, &mut open, |ui| {
+            ui.add_enabled_ui(ready, |ui| self.mount_controls(ui));
+        });
+        self.mount_window = open;
+    }
+
+    /// Focus by hand, while watching the image.
+    fn show_focus_window(&mut self, ui: &egui::Ui, view: egui::Rect) {
+        let ready = self.session().is_some() && !self.reconnecting;
+        let usable = ready && self.idle();
+        let position = self.status.focus_position;
+        let mut open = self.focus_window;
+        let mut step = None;
+        floating(ui, view, "Manual Focus", 8.0, &mut open, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Position").color(DIM));
+                let text = position.map_or("-".into(), |p| p.to_string());
+                ui.label(RichText::new(text).size(22.0));
+            });
+            ui.add_space(4.0);
+            ui.add_enabled_ui(usable && position.is_some(), |ui| {
+                ui.horizontal(|ui| {
+                    for by in [-10, -1, 1, 10] {
+                        let b = egui::Button::new(format!("{by:+}"));
+                        let r = ui.add(b.min_size(egui::vec2(44.0, 28.0)));
+                        let tip = "Cannot be moved while the telescope is busy";
+                        if r.on_disabled_hover_text(tip).clicked() {
+                            step = Some(by);
+                        }
+                    }
+                });
+            });
+        });
+        self.focus_window = open;
+        if let (Some(by), Some(p)) = (step, position) {
+            self.status.focus_position = Some(p + by);
+            self.quick("Focus", "moved", move |s| s.move_focuser(p + by).map(drop));
         }
     }
 
@@ -1452,9 +1516,10 @@ impl App {
 
         let bar = egui::Rect::from_min_size(
             rect.min + egui::vec2(8.0, 8.0),
-            egui::vec2(rect.width() - 16.0, 26.0),
+            egui::vec2(rect.width() - 16.0, 94.0),
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
                 for (icon, fill) in [(Icon::Fit, false), (Icon::Fill, true)] {
                     if style::icon_button(ui, icon).clicked() {
@@ -1463,8 +1528,12 @@ impl App {
                     }
                 }
             });
+            ui.horizontal(|ui| self.focus_buttons(ui));
+            self.mount_button(ui);
         });
         self.target_label(ui, rect);
+        self.show_focus_window(ui, rect);
+        self.show_mount_window(ui, rect);
     }
 
     /// Centre the image, as large as fits or, to `fill` the view, larger.
@@ -2004,6 +2073,10 @@ impl App {
         } else {
             self.telescope_screen(ctx, modal);
         }
+        match self.held.take() {
+            Some(angle) => self.nudge(angle),
+            None => self.last_nudge = None,
+        }
         self.confirm_dialog(ctx);
         self.show_connect_dialog(ctx);
         self.show_preferences(ctx, below_menu);
@@ -2176,7 +2249,7 @@ mod tests {
         assert!(at[0].y < b.find("Manual Control").unwrap().y);
         b.click("Files");
         assert!(b.find("Scope temp").is_none());
-        for panel in ["Manual Control", "Capture", "Mount", "Focus and dew"] {
+        for panel in ["Manual Control", "Capture", "Mount"] {
             assert!(b.find(panel).is_none(), "{panel}");
         }
     }
@@ -2185,7 +2258,6 @@ mod tests {
     fn the_image_fits_or_fills_the_view() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        b.app.status.focus_position = Some(1580);
         let image = egui::ColorImage::new([108, 192], Color32::WHITE);
         b.app.texture = Some(b.ctx.load_texture("test", image, Default::default()));
         let texture = b.app.texture.as_ref().unwrap().id();
@@ -2207,7 +2279,6 @@ mod tests {
             b.drag(at, at);
         };
         area(&mut b);
-        assert!(b.find("1580").unwrap().x < 310.0);
         press(&mut b, 52.0);
         let (image, view) = area(&mut b);
         assert!((image.width() - view.width()).abs() < 1.0, "{image:?} {view:?}");
@@ -2220,6 +2291,64 @@ mod tests {
         press(&mut b, 20.0);
         let (image, view) = area(&mut b);
         assert!((image.height() - view.height()).abs() < 1.0 && image.width() < view.width());
+    }
+
+    #[test]
+    fn focus_is_on_the_image() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.status.focus_position = Some(1580);
+        let (af, mf) = (b.find("AF").unwrap(), b.find("MF").unwrap());
+        assert!(af.x > 310.0 && af.x < mf.x && (af.y - mf.y).abs() < 1.0);
+        assert!(b.find("Autofocus").is_none() && b.find("1580").is_none());
+        b.click("AF");
+        b.click("MF");
+        assert!(b.app.operation.is_none() && !b.app.focus_window, "not without a telescope");
+        b.app.focus_window = true;
+        b.frame(vec![]);
+        for text in ["Manual Focus", "1580", "-10", "-1", "+1", "+10"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        b.click("+10");
+        assert_eq!(b.app.status.focus_position, Some(1580), "not without a telescope");
+        // It can be moved, but not over the menu bar with STOP.
+        let title = b.find("Manual Focus").unwrap();
+        b.drag(title, pos2(700.0, 5.0));
+        let moved = b.find("Manual Focus").unwrap();
+        assert!(moved.x > title.x + 50.0 && moved.y > 80.0, "{moved:?}");
+        // What is behind it still works.
+        b.click("Select Target");
+        b.click("Plan");
+        assert!(b.app.tab == Tab::Tonight && b.find("Manual Focus").is_none());
+        b.click("Live View");
+        assert!(b.find("Manual Focus").is_some());
+    }
+
+    #[test]
+    fn the_mount_has_a_window() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.status.eq_mode = Some(true);
+        let controls = ["Open arm", "Park", "Tracking", "⏶", "⏴", "⏷", "⏵", "Slow", "Fast"];
+        let controls = controls.into_iter().chain(["Polar align", "Re-measure"]);
+        // Below the focus buttons, and like them useless without a telescope.
+        let button = b.find("AF").unwrap() + egui::vec2(0.0, 34.0);
+        b.drag(button, button);
+        assert!(!b.app.mount_window);
+        assert!(controls.clone().all(|text| b.find(text).is_none()));
+        b.app.mount_window = true;
+        b.app.focus_window = true;
+        b.frame(vec![]);
+        for text in controls {
+            assert!(b.find(text).unwrap().x > 310.0, "{text}");
+        }
+        assert!(b.find("+10").unwrap().x < b.find("Open arm").unwrap().x);
+        // A held button counts for one frame.
+        b.app.held = Some(90);
+        b.frame(vec![]);
+        assert!(b.app.held.is_none() && b.app.last_nudge.is_some());
+        b.frame(vec![]);
+        assert!(b.app.last_nudge.is_none());
     }
 
     #[test]
@@ -2655,6 +2784,36 @@ mod tests {
             b.wait("the report", |a| a.status.dew_heater == Some(on));
             assert_eq!(b.app.heater, Some(on));
         }
+        let start = b.app.status.focus_position.unwrap();
+        b.click("MF");
+        b.click("+10");
+        b.wait("the focuser", |a| a.log.iter().any(|l| l.2.contains("Focus: moved")));
+        assert_eq!(b.app.status.focus_position, Some(start + 10));
+        b.click("MF");
+        assert!(!b.app.focus_window);
+        let button = b.find("AF").unwrap() + egui::vec2(0.0, 34.0);
+        b.drag(button, button);
+        assert!(b.app.mount_window);
+        b.click("Fast");
+        assert_eq!(b.app.speed, 2);
+        let up = b.find("⏶").unwrap();
+        let press = |pressed| Input::PointerButton {
+            pos: up,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        b.frame(vec![Input::PointerMoved(up)]);
+        b.frame(vec![press(true)]);
+        b.frame(vec![]);
+        let first = b.app.last_nudge.expect("a move");
+        b.frame(vec![]);
+        assert_eq!(b.app.last_nudge, Some(first), "not again in every frame");
+        b.frame(vec![press(false)]);
+        b.frame(vec![]);
+        assert!(b.app.last_nudge.is_none());
+        b.drag(button, button);
+        assert!(!b.app.mount_window);
         b.click("Plan");
         b.wait("the site", |a| a.tonight.settings().contains("\"lat\":\"53.500\""));
 

@@ -94,12 +94,20 @@ pub enum Icon {
     Fit,
     /// Arrows to all corners.
     Fill,
+    /// Letters in a viewfinder.
+    AutoFocus,
+    ManualFocus,
+    /// A telescope on its tripod.
+    Mount,
 }
 
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     let name = match icon {
         Icon::Fit => "Fit to view",
         Icon::Fill => "Fill the view",
+        Icon::AutoFocus => "Autofocus",
+        Icon::ManualFocus => "Manual focus",
+        Icon::Mount => "Mount",
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
     response
@@ -109,9 +117,31 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
     let stroke = egui::Stroke::new(1.5_f32, look.fg_stroke.color);
     let c = rect.center();
+    if icon == Icon::Mount {
+        let line = |a: (f32, f32), b: (f32, f32), width: f32| {
+            let stroke = egui::Stroke::new(width, look.fg_stroke.color);
+            p.line_segment([c + a.into(), c + b.into()], stroke);
+        };
+        // The tube with its wider front, the eyepiece, and the legs.
+        line((-5.5, -0.5), (3.5, -5.0), 4.5);
+        line((3.5, -5.0), (7.5, -7.0), 7.0);
+        line((-8.5, 1.0), (-5.5, -0.5), 2.0);
+        line((0.0, -2.0), (0.0, 2.5), 2.0);
+        for x in [-5.5, 0.0, 5.5] {
+            line((0.0, 2.0), (x, 9.5), 1.5);
+        }
+        return response.on_hover_text(name);
+    }
+    let letters = match icon {
+        Icon::AutoFocus => Some("AF"),
+        Icon::ManualFocus => Some("MF"),
+        _ => None,
+    };
+    // Half the size of the frame, wider around letters, and its arms.
+    let (w, h, arm) = if letters.is_some() { (10.5, 9.0, 3.5) } else { (8.0, 8.0, 3.5) };
     for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
         let at = |right: f32, down: f32| c + egui::vec2(x * right, y * down);
-        p.add(egui::Shape::line(vec![at(4.5, 8.0), at(8.0, 8.0), at(8.0, 4.5)], stroke));
+        p.add(egui::Shape::line(vec![at(w - arm, h), at(w, h), at(w, h - arm)], stroke));
         if icon == Icon::Fill {
             p.line_segment([at(2.5, 2.5), at(8.0, 8.0)], stroke);
         }
@@ -119,6 +149,10 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     if icon == Icon::Fit {
         let picture = egui::Rect::from_center_size(c, egui::vec2(6.0, 9.0));
         p.rect_filled(picture, 1.0, look.fg_stroke.color);
+    }
+    if let Some(letters) = letters {
+        let font = egui::FontId::proportional(11.0);
+        p.text(c, egui::Align2::CENTER_CENTER, letters, font, look.fg_stroke.color);
     }
     response.on_hover_text(name)
 }
