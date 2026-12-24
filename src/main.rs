@@ -9,6 +9,7 @@ mod sky;
 mod store;
 mod style;
 mod tonight;
+mod weather;
 
 use std::path::PathBuf;
 

@@ -56,6 +56,38 @@ pub fn primary(text: &str) -> egui::Button<'_> {
         .fill(Color32::from_rgb(30, 95, 185))
 }
 
+/// An on/off switch with its state next to it. `None` if that is not known.
+pub fn switch(ui: &mut egui::Ui, on: Option<bool>) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(62.0, 19.0), egui::Sense::click());
+    let lit = on == Some(true);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), lit, "")
+    });
+    let slide = ui.ctx().animate_bool(response.id, lit);
+    let track = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 2.0), egui::vec2(28.0, 15.0));
+    let fill = match lit {
+        true => Color32::from_rgb(45, 140, 65),
+        false => Color32::from_gray(if response.hovered() { 95 } else { 78 }),
+    };
+    let (text, color) = match on {
+        Some(true) => ("On", GREEN),
+        Some(false) => ("Off", PANEL_TEXT),
+        None => ("-", DIM),
+    };
+    let p = ui.painter();
+    p.rect_filled(track, 7.5, fill);
+    let x = egui::lerp(track.left() + 7.5..=track.right() - 7.5, slide);
+    p.circle_filled(egui::pos2(x, track.center().y), 5.5, Color32::from_gray(235));
+    p.text(
+        egui::pos2(track.right() + 7.0, track.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(15.0),
+        color,
+    );
+    response
+}
+
 /// Label and value on one line of a two-column grid.
 pub fn row(ui: &mut egui::Ui, label: &str, value: impl Into<Option<String>>) {
     ui.label(RichText::new(label).color(DIM));

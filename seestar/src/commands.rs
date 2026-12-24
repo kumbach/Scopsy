@@ -156,6 +156,11 @@ impl Seestar {
         self.call("play_sound", json!({"num": id}))
     }
 
+    /// A camera control such as `"Temperature"`: `{"name", "type", "value"}`.
+    pub fn get_control_value(&self, name: &str) -> Result<Value> {
+        self.call("get_control_value", json!([name]))
+    }
+
     pub fn set_gain(&self, gain: i64) -> Result<Value> {
         self.call("set_control_value", json!(["gain", gain]))
     }

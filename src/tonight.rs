@@ -629,6 +629,11 @@ impl Tonight {
         (0..COLORS.len()).min_by_key(used).unwrap_or(0)
     }
 
+    /// Where the user is observing from, if known.
+    pub fn site(&self) -> Option<Site> {
+        parse_site(&self.lat, &self.lon)
+    }
+
     pub fn telescope_at(&mut self, lat: f64, lon: f64) {
         // Some report 0 to 360 east.
         let lon = if lon > 180.0 { lon - 360.0 } else { lon };

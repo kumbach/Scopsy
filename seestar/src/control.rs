@@ -202,8 +202,8 @@ impl Seestar {
         if power > 100 {
             return Err(invalid(format!("dew heater power must be 0 to 100, got {power}")));
         }
-        // One call saves the setting the app shows; the other drives the heater.
-        self.set_setting(json!({"heater_enable": power > 0}))?;
+        // Seestarpy also sends the setting `heater_enable`. An S50 Pro with
+        // firmware 10.03 refuses that, but it follows this command by itself.
         self.pi_output_set2(power > 0, power).map(drop)
     }
 

@@ -13,6 +13,9 @@ use std::time::Duration;
 use eframe::egui;
 use seestar::{Discovered, Notice, Options, RemoteFile, Seestar, SigningKey, Status};
 
+use crate::sky::Site;
+use crate::weather::{self, Weather};
+
 /// Answers from background threads. `u64` is the session they belong to, so
 /// that late answers from a previous connection can be ignored.
 pub enum Msg {
@@ -25,6 +28,7 @@ pub enum Msg {
     /// Latitude and longitude, if the telescope knows them.
     Location(u64, Option<(f64, f64)>),
     Status(u64, Box<Status>),
+    Weather(Site, Result<Weather, String>),
     Notice(u64, Notice),
     /// A command finished. `op` is set for the long, exclusive ones.
     Done {
@@ -82,6 +86,11 @@ pub fn find(out: &Outbox) {
         let found = seestar::discover(Duration::from_secs(2)).map_err(|e| e.to_string());
         out.send(Msg::Found(found));
     });
+}
+
+pub fn load_weather(site: Site, out: &Outbox) {
+    let out = out.clone();
+    thread::spawn(move || out.send(Msg::Weather(site, weather::fetch(site))));
 }
 
 /// What [`Msg::Resolved`] and [`Msg::FoundTarget`] have in common.

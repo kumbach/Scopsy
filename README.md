@@ -47,6 +47,9 @@ The pencil renames the current one. Not yet tried with a real telescope.
 - Slewing within 20 degrees of the Sun asks for confirmation. The direction
   buttons do not check.
 - Closing the app or losing Wi-Fi does not stop a running stack.
+- The outside temperature and dew point in **Live View** come from
+  [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), so they need the internet. It is sent
+  the coordinates of your observing site, rounded to about a kilometre.
 - Downloads skip files you already have, so an interrupted one can be resumed.
 - Settings, targets and plans are kept in the folder `Scopsy` in your home folder:
   `settings.cfg`, `My Targets.json`, and one `.json` file for each plan, named after it.

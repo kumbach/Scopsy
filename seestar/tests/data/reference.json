@@ -238,12 +238,7 @@
    }
   ],
   "dew_on": [
-   {
-    "method": "set_setting",
-    "params": {
-     "heater_enable": true
-    }
-   },
+
    {
     "method": "pi_output_set2",
     "params": {
@@ -255,12 +250,7 @@
    }
   ],
   "dew_off": [
-   {
-    "method": "set_setting",
-    "params": {
-     "heater_enable": false
-    }
-   },
+
    {
     "method": "pi_output_set2",
     "params": {

@@ -143,10 +143,10 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
                        "firmware_ver_string": "9.31", "firmware_ver_int": 2931, "focal_len": 260.0},
             "camera": {"debayer_pattern": "GR"},
             "mount": {"close": s.parked, "tracking": s.tracking, "equ_mode": s.eq_mode},
-            "pi_status": {"battery_capacity": 81},
+            "pi_status": {"battery_capacity": 81, "charge_online": false, "temp": 21.5},
             "storage": {"storage_volume": [{"free_mb": 98_304}]},
             "balance_sensor": {"data": {"angle": 0.4}},
-            "setting": {"isp_gain": -9990.0},
+            "setting": {"isp_gain": -9990.0, "heater_enable": s.heater},
         }),
         "iscope_get_app_state" => {
             let mut view = json!({"mode": "none", "state": "complete"});
@@ -199,10 +199,14 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             if let Some(ms) = p["exp_ms"]["stack_l"].as_i64() {
                 s.exposure_ms = ms;
             }
-            if let Some(on) = p["heater_enable"].as_bool() {
-                s.heater = on;
+            // As on a real S50 Pro.
+            if p.get("heater_enable").is_some() {
+                return Err((109, "unexpected param".into()));
             }
             json!(0)
+        }
+        "get_control_value" if p[0] == "Temperature" => {
+            json!({"name": "Temperature", "type": "number", "value": 18.4, "value_wide": 0.0})
         }
         "set_control_value" => {
             s.gain = p[1].as_i64().unwrap_or(80);
@@ -330,7 +334,11 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             .map(|i| json!({"name": format!("Light_M 42_20.0s_LP_20261220-0{:05}.fit", 10_000 + i * 21),
                             "size_k": 2048, "is_dir": false}))
             .collect::<Vec<_>>()),
-        "test_connection" | "set_wheel_position" | "pi_output_set2" | "pi_set_time"
+        "pi_output_set2" => {
+            s.heater = p["heater"]["state"] == true;
+            json!(0)
+        }
+        "test_connection" | "set_wheel_position" | "pi_set_time"
         | "pi_shutdown" => json!(0),
         _ => return Err((103, "method not found".into())),
     })
@@ -362,7 +370,8 @@ fn run_plan(job: u64, list: Vec<Value>, park: bool, scope: &Shared, clients: &Cl
     };
     state("working");
     for t in &list {
-        let (start, minutes) = (t["start_min"].as_i64().unwrap(), t["duration_min"].as_i64().unwrap());
+        let (start, minutes) =
+            (t["start_min"].as_i64().unwrap(), t["duration_min"].as_i64().unwrap());
         // A start in the past begins at once, but keeps its end.
         let end = if fast { now() + minutes.max(8) } else { (start + minutes) * 60 };
         if !fast && !wait(start * 60 - now()) {

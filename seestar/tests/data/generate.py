@@ -56,8 +56,9 @@ CASES = {
     "park": lambda: ui.close(),
     "exposure": lambda: raw.set_setting(exp_ms={"stack_l": 20000}),
     "filter": lambda: ui.filter_wheel("lp"),
-    "dew_on": lambda: ui.dew_heater(True),
-    "dew_off": lambda: ui.dew_heater(False),
+    # Not ui.dew_heater: a real S50 Pro refuses the setting it sends first.
+    "dew_on": lambda: raw.pi_output_set2(True, 90),
+    "dew_off": lambda: raw.pi_output_set2(False, 0),
     "dither": lambda: raw.set_setting(stack_dither={"pix": 60, "interval": 4, "enable": True}),
     "jpeg_mode": lambda: raw.set_image_transfer_mode("Jpg"),
     "batch": lambda: stack.set_batch_stack_setting("MyWorks/M 31_sub", ["a.fit", "x/b.fit"]),

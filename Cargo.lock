@@ -3258,6 +3258,7 @@ dependencies = [
  "rfd",
  "seestar",
  "serde_json",
+ "ureq",
  "winresource",
 ]
 

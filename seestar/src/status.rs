@@ -62,6 +62,12 @@ pub struct Status {
     pub plate_solve_state: Option<String>,
     pub plate_solve_error: Option<String>,
     pub battery_percent: Option<f64>,
+    pub charging: Option<bool>,
+    /// Inside the telescope, in degrees Celsius.
+    pub temperature_c: Option<f64>,
+    /// Of the main camera, in degrees Celsius.
+    pub sensor_temperature_c: Option<f64>,
+    pub dew_heater: Option<bool>,
     pub free_mb: Option<i64>,
     /// Tilt of the base in degrees.
     pub balance_angle: Option<f64>,
@@ -132,7 +138,7 @@ impl Seestar {
         }
     }
 
-    /// Everything a status display needs. Makes four requests; use
+    /// Everything a status display needs. Makes five requests; use
     /// [`Seestar::subscribe`] for live updates in between.
     pub fn status(&self) -> Result<Status> {
         let dev = self.get_device_state(&[
@@ -147,6 +153,8 @@ impl Seestar {
         // Coordinates can be refused while parked; that is not an error here.
         let equ = optional(self.scope_get_equ_coord())?;
         let horiz = optional(self.scope_get_horiz_coord())?;
+        // Not every firmware may know this one.
+        let sensor = optional(self.get_control_value("Temperature"))?;
         let (ra, dec) = pair(&equ, "ra", "dec");
         let (alt, az) = pair(&horiz, "alt", "az");
 
@@ -186,6 +194,10 @@ impl Seestar {
             plate_solve_state: text(&solve["state"]),
             plate_solve_error: text(&solve["error"]),
             battery_percent: dev["pi_status"]["battery_capacity"].as_f64(),
+            charging: dev["pi_status"]["charge_online"].as_bool(),
+            temperature_c: dev["pi_status"]["temp"].as_f64(),
+            sensor_temperature_c: sensor["value"].as_f64(),
+            dew_heater: dev["setting"]["heater_enable"].as_bool(),
             free_mb: dev["storage"]["storage_volume"][0]["free_mb"].as_i64(),
             balance_angle: dev["balance_sensor"]["data"]["angle"].as_f64(),
         })

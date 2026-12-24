@@ -14,14 +14,16 @@ use crate::live::{lock, Live, Picture};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::store;
-use crate::style::{self, header, primary, row, BLUE, DIM, GREEN, IMAGE_BG, RED};
+use crate::style::{self, header, primary, row, BLUE, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED};
 use crate::tonight::{self, Tonight};
+use crate::weather::Reports;
 
 pub const EXPOSURES: [u32; 6] = [2, 5, 10, 20, 30, 60];
 const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
 /// Refuse to slew this close to the Sun without a confirmation.
 const SUN_LIMIT_DEG: f64 = 20.0;
 const LOG_LINES: usize = 300;
+const HEATER: &str = "Dew heater";
 /// The signing key, looked for next to the exe.
 /// Housekeeping events that would drown out the interesting ones.
 const QUIET: [&str; 10] = [
@@ -99,6 +101,10 @@ pub struct App {
     exposure_s: Option<u32>,
     gain: i64,
     heater: Option<bool>,
+    /// When the user last switched it. A status from just before that must not
+    /// switch it back.
+    heater_set: Option<Instant>,
+    weather: Reports,
     speed: usize,
     last_nudge: Option<Instant>,
 
@@ -161,6 +167,8 @@ impl App {
             exposure_s: None,
             gain: 80,
             heater: None,
+            heater_set: None,
+            weather: Reports::default(),
             speed: 1,
             last_nudge: None,
             tab: Tab::Live,
@@ -273,6 +281,7 @@ impl App {
         }
         self.exposure_s = ready.exposure_s;
         self.heater = ready.heater;
+        self.heater_set = None;
         self.pattern = ready.debayer_pattern;
         self.status = ready.status;
         self.link = Link::Online(Session::new(id, ready.scope, self.out.clone()));
@@ -355,7 +364,17 @@ impl App {
                 Msg::Location(id, Some((lat, lon))) if current == Some(id) => {
                     self.tonight.telescope_at(lat, lon);
                 }
-                Msg::Status(id, status) if current == Some(id) => self.status = *status,
+                Msg::Status(id, status) if current == Some(id) => {
+                    self.status = *status;
+                    if self.heater_set.is_none_or(|t| t.elapsed() > Duration::from_secs(6)) {
+                        self.heater = self.status.dew_heater.or(self.heater);
+                    }
+                }
+                Msg::Weather(site, result) => {
+                    if let Some(e) = self.weather.answer(site, Instant::now(), result) {
+                        self.note(DIM, format!("No weather from Open-Meteo: {e}"));
+                    }
+                }
                 Msg::Notice(id, notice) if current == Some(id) => self.notice(notice),
                 Msg::Progress(id, op, text) if current == Some(id) => {
                     if let Some(o) = self.operation.as_mut().filter(|o| o.id == op) {
@@ -372,7 +391,13 @@ impl App {
                     match result {
                         Ok(text) if text.is_empty() => {}
                         Ok(text) => self.say(GREEN, format!("{name}: {text}")),
-                        Err(text) => self.say(RED, format!("{name}: {text}")),
+                        Err(text) => {
+                            if name == HEATER {
+                                self.heater_set = None;
+                                self.heater = self.status.dew_heater;
+                            }
+                            self.say(RED, format!("{name}: {text}"));
+                        }
                     }
                 }
                 Msg::ExposureRejected { session, wanted, actual } if current == Some(session) => {
@@ -838,26 +863,120 @@ impl App {
         });
         let mut heater = self.heater.unwrap_or(false);
         if ui.checkbox(&mut heater, "Dew heater").changed() {
-            self.heater = Some(heater);
-            self.quick("Dew heater", "changed", move |s| {
-                s.set_dew_heater(if heater { 90 } else { 0 })
-            });
+            self.switch_heater(heater);
+        }
+    }
+
+    fn switch_heater(&mut self, on: bool) {
+        self.heater = Some(on);
+        self.heater_set = Some(Instant::now());
+        let done = if on { "switched on" } else { "switched off" };
+        self.quick(HEATER, done, move |s| s.set_dew_heater(if on { 90 } else { 0 }));
+    }
+
+    /// Ask for the weather if it is time. Not in tests, which must not depend
+    /// on the internet.
+    fn update_weather(&mut self, ctx: &egui::Context) {
+        let Some(site) = self.tonight.site() else { return };
+        if !cfg!(test) && self.weather.due(site, Instant::now()) {
+            session::load_weather(site, &self.out);
+        }
+        ctx.request_repaint_after(Duration::from_secs(60));
+    }
+
+    /// What the telescope is doing. `None` without a connection.
+    fn activity(&self) -> Option<String> {
+        let Link::Online(_) = self.link else { return None };
+        Some(match (self.status.stage.as_deref(), self.status.parked) {
+            (Some("ContinuousExposure"), _) => "Live view".into(),
+            (Some("Stack"), _) => "Stacking".into(),
+            (Some("AutoGoto"), _) => "Going to target".into(),
+            (Some(other), _) if !other.is_empty() => other.into(),
+            _ if self.plan_running() => "Running a plan".into(),
+            (_, Some(true)) => "Parked".into(),
+            _ => "Idle".into(),
+        })
+    }
+
+    /// The state of the telescope at a glance, across the window.
+    fn summary(&mut self, ui: &mut egui::Ui) {
+        let s = &self.status;
+        let online = matches!(self.link, Link::Online(_));
+        let name = online.then(|| s.device.model.clone().unwrap_or("Seestar".into()));
+        let mount = s.eq_mode.map(|eq| {
+            let mode = if eq { "Equatorial" } else { "Alt-az" };
+            match (s.parked, s.tracking) {
+                (Some(true), _) => format!("{mode}, parked"),
+                (_, Some(true)) => format!("{mode}, tracking"),
+                _ => mode.into(),
+            }
+        });
+        let battery = s.battery_percent.map(|b| match s.charging {
+            Some(true) => format!("{b:.0}%, charging"),
+            _ => format!("{b:.0}%"),
+        });
+        let low = s.battery_percent.is_some_and(|b| b < 20.0) && s.charging != Some(true);
+        let weather = self.tonight.site().and_then(|s| self.weather.current(s, Instant::now()));
+        let dew = weather.is_some_and(|w| w.dew_is_near());
+        let degrees = |t: f64| format!("{t:.1} °C");
+        let source = "Weather data by Open-Meteo.com, for your observing site";
+        let items = [
+            ("Telescope", name, PANEL_TEXT),
+            ("Activity", self.activity(), PANEL_TEXT),
+            ("Mount", mount, PANEL_TEXT),
+            ("Scope temp", s.temperature_c.map(degrees), PANEL_TEXT),
+            ("Sensor temp", s.sensor_temperature_c.map(degrees), PANEL_TEXT),
+            ("Outside temp", weather.map(|w| degrees(w.temperature)), PANEL_TEXT),
+            (
+                "Dew point",
+                weather.map(|w| degrees(w.dew_point)),
+                if dew { style::AMBER } else { PANEL_TEXT },
+            ),
+            (HEATER, None, PANEL_TEXT), // drawn as a switch
+            ("Battery", battery, if low { RED } else { PANEL_TEXT }),
+        ];
+        let heater = self.heater;
+        let mut switched = false;
+        ui.columns(items.len(), |columns| {
+            for (ui, (label, value, color)) in columns.iter_mut().zip(items) {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let title = RichText::new(label).size(12.0).color(DIM);
+                if label == HEATER {
+                    ui.add_enabled_ui(online && heater.is_some(), |ui| {
+                        let title = egui::Label::new(title).selectable(false);
+                        switched |= ui.add(title.sense(egui::Sense::click())).clicked();
+                        let tip =
+                            if heater == Some(true) { "Switch it off" } else { "Switch it on" };
+                        switched |= style::switch(ui, heater).on_hover_text(tip).clicked();
+                    });
+                    continue;
+                }
+                ui.label(title);
+                let (value, color) = value.map_or(("-".into(), DIM), |v| (v, color));
+                let value = RichText::new(value).size(15.0).color(color);
+                let r = ui.add(egui::Label::new(value).truncate());
+                match label {
+                    "Dew point" if dew => {
+                        let tip = "Close to the outside temperature: dew is likely";
+                        r.on_hover_text(format!("{tip}\n{source}"));
+                    }
+                    "Dew point" | "Outside temp" => drop(r.on_hover_text(source)),
+                    "Scope temp" => drop(r.on_hover_text("Inside the telescope")),
+                    "Sensor temp" => drop(r.on_hover_text("The main camera's sensor")),
+                    _ => {}
+                }
+            }
+        });
+        if switched {
+            self.switch_heater(heater != Some(true));
         }
     }
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
+        let activity = self.activity();
         let s = &self.status;
         header(ui, "Status", |_| {});
         egui::Grid::new("status").num_columns(2).striped(true).min_col_width(90.0).show(ui, |ui| {
-            let online = matches!(self.link, Link::Online(_));
-            let activity = match (s.stage.as_deref(), s.parked) {
-                (Some("ContinuousExposure"), _) => Some("Live view".to_owned()),
-                (Some("Stack"), _) => Some("Stacking".into()),
-                (Some("AutoGoto"), _) => Some("Going to target".into()),
-                (Some(other), _) if !other.is_empty() => Some(other.into()),
-                (_, Some(true)) => Some("Parked".into()),
-                _ => online.then(|| "Idle".into()),
-            };
             row(ui, "Activity", activity);
             row(ui, "Target", s.target_name.clone());
             row(ui, "RA", s.ra.map(sky::format_ra));
@@ -1373,6 +1492,14 @@ impl App {
                 ui.disable();
             }
         };
+        if self.tab == Tab::Live {
+            self.update_weather(ctx);
+            let frame = style::panel_frame(ctx).inner_margin(egui::Margin::symmetric(12.0, 8.0));
+            egui::TopBottomPanel::top("summary").frame(frame).show(ctx, |ui| {
+                block(ui);
+                self.summary(ui);
+            });
+        }
         egui::SidePanel::left("controls")
             .resizable(true)
             .default_width(310.0)
@@ -1405,6 +1532,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::weather::Weather;
     use eframe::egui::{pos2, Event as Input, PointerButton, Pos2, RawInput, Rect};
 
     struct Bench {
@@ -1481,6 +1609,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_summary_is_above_the_live_view() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.status = Status {
+            eq_mode: Some(true),
+            tracking: Some(true),
+            temperature_c: Some(41.46),
+            sensor_temperature_c: Some(21.19),
+            battery_percent: Some(81.0),
+            charging: Some(true),
+            ..Default::default()
+        };
+        b.app.heater = Some(true);
+        b.app.tonight = Tonight::load(r#"{"lat": "51.5", "lon": "0"}"#, None);
+        let site = b.app.tonight.site().unwrap();
+        assert!(b.app.weather.due(site, Instant::now()));
+        let weather = Weather { temperature: -3.2, dew_point: -4.0 };
+        b.app.out.send(Msg::Weather(site, Ok(weather)));
+        b.frame(vec![]);
+        let shown = [
+            "Equatorial, tracking",
+            "41.5 °C",
+            "21.2 °C",
+            "-3.2 °C",
+            "-4.0 °C",
+            "On",
+            "81%, charging",
+        ];
+        let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
+        assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
+        assert!(at[0].y < b.find("Status").unwrap().y);
+        b.click("Files");
+        assert!(b.find("Scope temp").is_none());
+    }
+
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
     #[test]
     #[ignore = "needs the simulator, started with --fast"]
@@ -1500,6 +1664,26 @@ mod tests {
         b.click("Connect");
         b.wait("the connection", |a| a.session().is_some());
         assert!(b.app.tab == Tab::Live);
+        b.wait("the dew heater", |a| a.heater == Some(false));
+        for text in ["Telescope", "Dew heater", "21.5 °C", "18.4 °C", "Off", "Equatorial, parked"]
+        {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        // The switch in the panel; the first of that name is the topmost.
+        for on in [true, false] {
+            let shapes = b.frame(vec![]).shapes;
+            let label = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == HEATER => Some(t.pos),
+                _ => None,
+            });
+            let switch = label.unwrap() + egui::vec2(10.0, 24.0);
+            b.drag(switch, switch);
+            assert_eq!(b.app.heater, Some(on));
+            let done = if on { "switched on" } else { "switched off" };
+            b.wait("the heater", |a| a.log.iter().any(|l| l.2.contains(done)));
+            b.wait("the report", |a| a.status.dew_heater == Some(on));
+            assert_eq!(b.app.heater, Some(on));
+        }
         b.click("Plan");
         b.wait("the site", |a| a.tonight.settings().contains("\"lat\":\"53.500\""));
 
