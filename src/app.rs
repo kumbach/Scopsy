@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText, Vec2};
 use seestar::stream::Image;
 use seestar::{azimuth_to_compass, Camera, Discovered, Error, Event, Notice, Outcome};
-use seestar::{OutcomeState, RemoteFile, Status};
+use seestar::{Filter, OutcomeState, RemoteFile, Status};
 
 use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
@@ -1126,6 +1126,18 @@ impl App {
         Some(format!("RA    {}\nDec  {}", sky::format_ra(ra), sky::format_dec(dec)))
     }
 
+    /// The text in the corner of the image: the filter, and below it where the
+    /// telescope points.
+    fn overlay(&self) -> Option<String> {
+        let filter = match self.status.filter {
+            Some(Filter::Open) => Some("IR".to_owned()),
+            Some(Filter::Narrowband) => Some("LP".to_owned()),
+            Some(Filter::Dark) | None => None,
+        };
+        let lines: Vec<_> = filter.into_iter().chain(self.pointing()).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
     fn live_tab(&mut self, ui: &mut egui::Ui) {
         if let Some(live) = &self.live {
             let new: Option<Picture> = lock(&live.shared.picture).take();
@@ -1216,7 +1228,7 @@ impl App {
             });
             buttons = r.response.rect;
         });
-        if let Some(text) = self.pointing() {
+        if let Some(text) = self.overlay() {
             let font = egui::FontId::monospace(14.0);
             let text = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
             let size = text.size() + egui::vec2(16.0, 12.0);
@@ -1902,7 +1914,7 @@ mod tests {
         assert!(name.height() < 34.0, "{name:?}");
 
         scope.set_raw_images(false).unwrap();
-        scope.goto_target("M 42", 5.588, -5.39, false, |_| {}).unwrap();
+        scope.goto_target("M 42", 5.588, -5.39, true, |_| {}).unwrap();
         scope.iscope_start_stack(true).unwrap();
         let shows = |a: &App, raw: bool| {
             a.image.as_ref().is_some_and(|(image, stacked)| {
@@ -1910,6 +1922,7 @@ mod tests {
             })
         };
         b.wait("a JPEG stack", |a| shows(a, false) && a.status.raw_images == Some(false));
+        assert_eq!(b.app.status.filter, Some(Filter::Narrowband));
         // Works while stacking, and leaves the mount alone.
         for (name, raw) in [("FIT (raw)", true), ("JPG", false)] {
             b.click("File");
@@ -2000,6 +2013,13 @@ mod tests {
             let at = b.find(shown).unwrap();
             assert!(at.x > 900.0 && at.x < 1110.0 && at.y < 160.0, "{at:?}");
             assert!(b.find(hidden).is_none());
+        }
+        for (filter, name) in
+            [(Filter::Open, "IR\n"), (Filter::Narrowband, "LP\n"), (Filter::Dark, "")]
+        {
+            b.app.status.filter = Some(filter);
+            b.frame(vec![]);
+            assert!(b.find(&format!("{name}{alt_az}")).is_some(), "{name}");
         }
         assert!(b.find("Altitude").is_none() && b.find("RA").is_some(), "RA is for entry only");
     }

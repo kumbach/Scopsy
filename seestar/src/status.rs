@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::{Error, Result, Seestar};
+use crate::{Error, Filter, Result, Seestar};
 
 /// Main-camera pixel pitch, the same on the S50, S30 Pro and S50 Pro.
 const PIXEL_SIZE_UM: f64 = 2.9;
@@ -54,6 +54,8 @@ pub struct Status {
     /// The arm is folded.
     pub parked: Option<bool>,
     pub lp_filter: Option<bool>,
+    /// Where the filter wheel is, whether or not a view is running.
+    pub filter: Option<Filter>,
     pub exposure_ms: Option<f64>,
     pub gain: Option<f64>,
     pub stacked_frames: Option<i64>,
@@ -147,7 +149,7 @@ impl Seestar {
         }
     }
 
-    /// Everything a status display needs. Makes five requests; use
+    /// Everything a status display needs. Makes six requests; use
     /// [`Seestar::subscribe`] for live updates in between.
     pub fn status(&self) -> Result<Status> {
         let dev = self.get_device_state(&[
@@ -165,6 +167,7 @@ impl Seestar {
         let horiz = optional(self.scope_get_horiz_coord())?;
         // Not every firmware may know this one.
         let sensor = optional(self.get_control_value("Temperature"))?;
+        let wheel = optional(self.get_wheel_position())?;
         let (ra, dec) = pair(&equ, "ra", "dec");
         let (alt, az) = pair(&horiz, "alt", "az");
 
@@ -192,6 +195,12 @@ impl Seestar {
             eq_mode: mount["equ_mode"].as_bool(),
             parked: mount["close"].as_bool(),
             lp_filter: view["lp_filter"].as_bool(),
+            filter: match wheel.as_i64() {
+                Some(0) => Some(Filter::Dark),
+                Some(1) => Some(Filter::Open),
+                Some(2) => Some(Filter::Narrowband),
+                _ => None,
+            },
             exposure_ms: stack["Exposure"]["exp_ms"].as_f64(),
             // A negative isp_gain means "automatic", not a value.
             gain: view["gain"]

@@ -33,6 +33,8 @@ struct Scope {
     focus: i64,
     heater: bool,
     raw_images: bool,
+    /// 0 dark, 1 IR cut, 2 light pollution.
+    wheel: i64,
     /// Bumped to cancel whatever is in progress.
     job: u64,
     /// The loaded plan, and a number bumped to cancel it.
@@ -54,6 +56,7 @@ fn main() {
         exposure_ms: 20_000,
         gain: 80,
         focus: 1580,
+        wheel: 1,
         ..Default::default()
     }));
     let clients: Clients = Default::default();
@@ -254,6 +257,7 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         "iscope_start_view" => {
             let at = (p["target_ra_dec"][0].as_f64(), p["target_ra_dec"][1].as_f64());
             s.lp = p["lp_filter"].as_bool().unwrap_or(false);
+            s.wheel = if s.lp { 2 } else { 1 };
             (s.stacked, s.dropped, s.parked) = (0, 0, false);
             let (Some(ra), Some(dec)) = at else {
                 s.stage = Some("ContinuousExposure");
@@ -348,7 +352,12 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             s.heater = p["heater"]["state"] == true;
             json!(0)
         }
-        "test_connection" | "set_wheel_position" | "pi_set_time"
+        "get_wheel_position" => json!(s.wheel),
+        "set_wheel_position" => {
+            s.wheel = p[0].as_i64().unwrap_or(1);
+            json!(0)
+        }
+        "test_connection" | "pi_set_time"
         | "pi_shutdown" => json!(0),
         _ => return Err((103, "method not found".into())),
     })
