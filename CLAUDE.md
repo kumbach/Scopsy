@@ -23,6 +23,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   (`src/store.rs`), never next to the exe. Plans are JSON files named after the plan;
   the target list is `My Targets.json`, whose unknown properties are kept.
   Tests must use a temporary folder instead.
+- `seestar.pem` is looked for in that folder first, then next to the exe.
 - Never block the UI thread. Requests go through `Session::run` and come back as `Msg`.
 - Never resend a command that may move the telescope after a lost connection.
 - Moving and focusing stay locked while stacking. STOP is always visible.

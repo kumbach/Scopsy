@@ -11,6 +11,15 @@ pub fn folder() -> Option<PathBuf> {
     std::env::home_dir().filter(|h| !h.as_os_str().is_empty()).map(|h| h.join("Scopsy"))
 }
 
+/// The signing key: in `folder`, or else next to the exe, where it was kept
+/// before. If there is none, the place where it should be.
+pub fn key_file(folder: Option<&Path>, beside_exe: PathBuf) -> PathBuf {
+    match folder.map(|f| f.join("seestar.pem")) {
+        Some(path) if path.is_file() || !beside_exe.is_file() => path,
+        _ => beside_exe,
+    }
+}
+
 /// The settings used to live next to the exe. Copy them the first time.
 pub fn adopt_settings(old: &Path, new: &Path) -> io::Result<()> {
     if new.exists() || !old.is_file() {
@@ -171,6 +180,19 @@ pub mod tests {
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 3, "no partial file is left");
         fs::rename(plan_path(&folder, "A: b"), folder.join("Mine.json")).unwrap();
         assert_eq!(read_plans(&folder)[0].0, "Mine");
+    }
+
+    #[test]
+    fn the_key_in_the_folder_comes_first() {
+        let t = Temp::new("key");
+        let (home, exe) = (t.0.join("seestar.pem"), t.0.join("exe.pem"));
+        let find = || key_file(Some(&t.0), exe.clone());
+        assert_eq!(find(), home, "where it should be");
+        fs::write(&exe, "").unwrap();
+        assert_eq!(find(), exe);
+        fs::write(&home, "").unwrap();
+        assert_eq!(find(), home);
+        assert_eq!(key_file(None, exe.clone()), exe);
     }
 
     #[test]

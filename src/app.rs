@@ -13,6 +13,7 @@ use crate::exe_dir_file;
 use crate::live::{lock, Live, Picture};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
+use crate::store;
 use crate::style::{self, header, primary, row, BLUE, DIM, GREEN, IMAGE_BG, RED};
 use crate::tonight::{self, Tonight};
 
@@ -22,7 +23,6 @@ const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
 const SUN_LIMIT_DEG: f64 = 20.0;
 const LOG_LINES: usize = 300;
 /// The signing key, looked for next to the exe.
-const KEY_FILE: &str = "seestar.pem";
 /// Housekeeping events that would drown out the interesting ones.
 const QUIET: [&str; 10] = [
     "PiStatus",
@@ -104,6 +104,8 @@ pub struct App {
 
     tab: Tab,
     tonight: Tonight,
+    /// The app's folder in the user's home folder.
+    home: Option<PathBuf>,
     /// Why plans cannot be saved, once the user has been told.
     save_problem: Option<String>,
     /// Looking up a target for the Tonight list.
@@ -125,7 +127,7 @@ pub struct App {
 }
 
 impl App {
-    /// Plans are kept in `folder`.
+    /// Plans, targets and the signing key are in `folder`.
     pub fn new(
         ctx: &egui::Context,
         storage: Option<&dyn eframe::Storage>,
@@ -162,7 +164,8 @@ impl App {
             speed: 1,
             last_nudge: None,
             tab: Tab::Live,
-            tonight: Tonight::load(&saved("tonight").unwrap_or_default(), folder),
+            tonight: Tonight::load(&saved("tonight").unwrap_or_default(), folder.clone()),
+            home: folder,
             save_problem: None,
             finding: false,
             live: None,
@@ -235,13 +238,17 @@ impl App {
         }
     }
 
+    fn key_file(&self) -> PathBuf {
+        store::key_file(self.home.as_deref(), exe_dir_file("seestar.pem"))
+    }
+
     fn connect(&mut self, host: String) {
         self.disconnect();
         self.host = host.clone();
         self.next_id += 1;
         self.link = Link::Connecting;
         self.message = None;
-        session::connect(self.next_id, host, exe_dir_file(KEY_FILE), &self.out);
+        session::connect(self.next_id, host, self.key_file(), &self.out);
     }
 
     fn disconnect(&mut self) {
@@ -319,7 +326,7 @@ impl App {
                         let reason = match e {
                             Error::KeyRequired => format!(
                                 "this firmware needs a signing key, expected at {}",
-                                exe_dir_file(KEY_FILE).display()
+                                self.key_file().display()
                             ),
                             e => e.to_string(),
                         };

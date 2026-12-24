@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::app::EXPOSURES;
 use crate::night::{self, clock, duration, Block, Grip, Night, Target, Track};
-use crate::sky::Site;
+use crate::sky::{self, Site};
 use crate::store;
 use crate::style::{self, primary, AMBER, DIM};
 
@@ -102,6 +102,17 @@ struct Naming {
     fresh: bool,
 }
 
+/// The dialog for the properties of a target, as text.
+struct Editing {
+    target: usize,
+    name: String,
+    ra: String,
+    dec: String,
+    notes: String,
+    /// Not drawn yet: the first field still has to be focused.
+    fresh: bool,
+}
+
 pub struct Tonight {
     pub targets: Vec<Target>,
     pub blocks: Vec<Block>,
@@ -114,6 +125,9 @@ pub struct Tonight {
     plans: Vec<SavedPlan>,
     current: usize,
     naming: Option<Naming>,
+    editing: Option<Editing>,
+    /// The target the user is asked about before it leaves the list.
+    removing: Option<usize>,
     /// Where the files of the plans and the targets are.
     folder: Option<PathBuf>,
     /// What the file of the targets contains, if there is one.
@@ -163,6 +177,33 @@ fn pencil_button(ui: &mut egui::Ui) -> egui::Response {
 /// Name, RA and Dec of a saved target.
 fn saved_target(v: &Value) -> Option<(&str, f64, f64)> {
     Some((v["name"].as_str()?, v["ra"].as_f64()?, v["dec"].as_f64()?))
+}
+
+/// The properties of a target that have a place of their own in [`Target`].
+const PROPERTIES: [&str; 7] = ["name", "ra", "dec", "notes", "color", "lp_filter", "exposure_s"];
+
+/// A dialog over everything below the menu bar: STOP has to stay within reach.
+fn dialog(
+    ctx: &egui::Context,
+    below_menu: f32,
+    size: egui::Vec2,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let screen = ctx.screen_rect().with_min_y(below_menu);
+    let area = egui::Area::new(egui::Id::new(title)).order(egui::Order::Foreground);
+    area.fixed_pos(screen.min).show(ctx, |ui| {
+        ui.allocate_rect(screen, Sense::click_and_drag());
+        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+        let rect = Rect::from_center_size(screen.center(), size);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+            egui::Frame::window(ui.style()).inner_margin(16.0).show(ui, |ui| {
+                ui.heading(title);
+                ui.add_space(8.0);
+                contents(ui);
+            });
+        });
+    });
 }
 
 /// Is this the saved target? Reading a number back can change its last digit.
@@ -215,6 +256,8 @@ impl Default for Tonight {
             plans: vec![SavedPlan::new(UNTITLED, 0)],
             current: 0,
             naming: None,
+            editing: None,
+            removing: None,
             folder: None,
             written_targets: None,
             unreadable_targets: None,
@@ -261,8 +304,10 @@ impl Tonight {
             s.load_target(t);
         }
         for t in s.written_targets.clone().unwrap_or_default() {
-            if saved_target(&t).is_some_and(|t| !s.targets.iter().any(|have| is_target(have, t))) {
-                s.load_target(&t);
+            let Some(id) = saved_target(&t) else { continue };
+            match s.targets.iter().position(|have| is_target(have, id)) {
+                Some(i) => s.complete_target(i, &t),
+                None => s.load_target(&t),
             }
         }
         let files = s.folder.as_deref().map(store::read_plans).unwrap_or_default();
@@ -319,7 +364,42 @@ impl Tonight {
             lp_filter: v["lp_filter"].as_bool().unwrap_or(false),
             exposure_s: exposure(&v["exposure_s"]),
             color: color.unwrap_or_else(|| self.free_color()),
+            ..Default::default()
         });
+        self.complete_target(self.targets.len() - 1, v);
+    }
+
+    /// Fill in what a target does not have yet.
+    fn complete_target(&mut self, i: usize, v: &Value) {
+        let t = &mut self.targets[i];
+        if t.notes.is_empty() {
+            t.notes = v["notes"].as_str().unwrap_or_default().to_owned();
+        }
+        for (key, value) in v.as_object().into_iter().flatten() {
+            // An earlier version gave every target a designation, mostly empty.
+            let unused = key == "designation" && value == "";
+            if !unused && !PROPERTIES.contains(&key.as_str()) {
+                t.other.entry(key.as_str()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+
+    /// Change the name, position and notes of a target, also in the plans that
+    /// use it.
+    fn change_target(&mut self, i: usize, new: Target) {
+        let old = std::mem::replace(&mut self.targets[i], new);
+        let new = &self.targets[i];
+        for p in &mut self.plans {
+            for b in p.body["blocks"].as_array_mut().into_iter().flatten() {
+                if saved_target(b).is_some_and(|b| is_target(&old, b)) {
+                    b["name"] = json!(new.name);
+                    b["ra"] = json!(new.ra);
+                    b["dec"] = json!(new.dec);
+                }
+            }
+        }
+        self.tracks.clear();
+        let _ = self.write_files(); // a problem is reported by the next save
     }
 
     /// What the file of the targets should contain. Exposure and filter are
@@ -328,9 +408,9 @@ impl Tonight {
     fn targets_content(&self) -> Vec<Value> {
         let written = self.written_targets.as_deref().unwrap_or_default();
         let targets = self.targets.iter().map(|t| {
-            let same = |v: &&Value| saved_target(v).is_some_and(|v| is_target(t, v));
-            let mut v = written.iter().find(same).cloned().unwrap_or_else(|| json!({}));
+            let mut v = Value::Object(t.other.clone());
             v["name"] = json!(t.name);
+            v["notes"] = json!(t.notes);
             v["ra"] = json!(t.ra);
             v["dec"] = json!(t.dec);
             v["color"] = json!(t.color);
@@ -458,9 +538,8 @@ impl Tonight {
                     name: name.into(),
                     ra,
                     dec,
-                    lp_filter: false,
-                    exposure_s: None,
                     color: self.free_color(),
+                    ..Default::default()
                 });
                 self.targets.len() - 1
             });
@@ -571,7 +650,7 @@ impl Tonight {
         if self.name.trim() == name {
             self.name.clear();
         }
-        self.targets.push(Target { name, ra, dec, lp_filter: false, exposure_s: None, color });
+        self.targets.push(Target { name, ra, dec, color, ..Default::default() });
         self.selected = Some(self.targets.len() - 1);
         let _ = self.write_targets(); // a problem is reported by the next save
     }
@@ -642,7 +721,8 @@ impl Tonight {
     pub fn show(&mut self, ctx: &egui::Context, app: &Context, enabled: bool) -> Option<Action> {
         self.refresh(app.now);
         let below_menu = ctx.available_rect().top();
-        let enabled = enabled && self.naming.is_none();
+        let asking = self.naming.is_some() || self.editing.is_some() || self.removing.is_some();
+        let enabled = enabled && !asking;
         let mut action = None;
         egui::SidePanel::left("targets")
             .resizable(false)
@@ -673,6 +753,8 @@ impl Tonight {
                 });
             });
         self.naming_dialog(ctx, below_menu);
+        self.editing_dialog(ctx, below_menu);
+        self.removing_dialog(ctx, below_menu);
         action
     }
 
@@ -685,49 +767,37 @@ impl Tonight {
         let rename = naming.rename;
         let own = rename && same_file(&name, &self.plans[self.current].name);
         let taken = !own && self.name_taken(&name);
-        let screen = ctx.screen_rect().with_min_y(below_menu);
-        let area = egui::Area::new(egui::Id::new("new_plan")).order(egui::Order::Foreground);
-        area.fixed_pos(screen.min).show(ctx, |ui| {
-            ui.allocate_rect(screen, Sense::click_and_drag());
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(120));
-            let rect = Rect::from_center_size(screen.center(), vec2(360.0, 170.0));
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
-                egui::Frame::window(ui.style()).inner_margin(16.0).show(ui, |ui| {
-                    ui.heading(if rename { "Rename plan" } else { "New plan" });
-                    ui.add_space(8.0);
-                    ui.label("Name");
-                    let mut edit = egui::TextEdit::singleline(&mut naming.name)
-                        .desired_width(f32::INFINITY)
-                        .margin(vec2(8.0, 7.0))
-                        .show(ui);
-                    if naming.fresh {
-                        // Typing replaces the text; Enter accepts it.
-                        naming.fresh = false;
-                        edit.response.request_focus();
-                        let end = egui::text::CCursor::new(naming.name.chars().count());
-                        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
-                        edit.state.cursor.set_char_range(Some(all));
-                        edit.state.store(ui.ctx(), edit.response.id);
-                    }
-                    create =
-                        edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let (text, color) = match &naming.problem {
-                        _ if taken => ("This name is already in use", AMBER),
-                        Some(problem) => (problem.as_str(), AMBER),
-                        None if rename => ("Its file is renamed too", DIM),
-                        None => ("Your current plan stays in the list", DIM),
-                    };
-                    ui.label(RichText::new(text).size(12.0).color(color));
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ok = !name.is_empty() && !taken;
-                        create |= ui
-                            .add_enabled(ok, primary(if rename { "Rename" } else { "Create" }))
-                            .clicked();
-                        create &= ok;
-                        cancel |= ui.button("Cancel").clicked();
-                    });
-                });
+        let title = if rename { "Rename plan" } else { "New plan" };
+        dialog(ctx, below_menu, vec2(360.0, 170.0), title, |ui| {
+            ui.label("Name");
+            let mut edit = egui::TextEdit::singleline(&mut naming.name)
+                .desired_width(f32::INFINITY)
+                .margin(vec2(8.0, 7.0))
+                .show(ui);
+            if naming.fresh {
+                // Typing replaces the text; Enter accepts it.
+                naming.fresh = false;
+                edit.response.request_focus();
+                let end = egui::text::CCursor::new(naming.name.chars().count());
+                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+                edit.state.cursor.set_char_range(Some(all));
+                edit.state.store(ui.ctx(), edit.response.id);
+            }
+            create = edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let (text, color) = match &naming.problem {
+                _ if taken => ("This name is already in use", AMBER),
+                Some(problem) => (problem.as_str(), AMBER),
+                None if rename => ("Its file is renamed too", DIM),
+                None => ("Your current plan stays in the list", DIM),
+            };
+            ui.label(RichText::new(text).size(12.0).color(color));
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = !name.is_empty() && !taken;
+                create |=
+                    ui.add_enabled(ok, primary(if rename { "Rename" } else { "Create" })).clicked();
+                create &= ok;
+                cancel |= ui.button("Cancel").clicked();
             });
         });
         if create && rename {
@@ -738,6 +808,117 @@ impl Tonight {
             self.new_plan(name);
         } else if !cancel {
             self.naming = Some(naming);
+        }
+    }
+
+    fn edit_target(&mut self, i: usize) {
+        let t = &self.targets[i];
+        self.editing = Some(Editing {
+            target: i,
+            name: t.name.clone(),
+            ra: sky::format_ra(t.ra),
+            dec: sky::format_dec(t.dec),
+            notes: t.notes.clone(),
+            fresh: true,
+        });
+    }
+
+    /// The target as edited, or what is wrong with it.
+    fn edited(&self, e: &Editing) -> Result<Target, &'static str> {
+        let old = &self.targets[e.target];
+        let name = e.name.trim();
+        if name.is_empty() {
+            return Err("A target needs a name");
+        }
+        let taken = |(i, t): (usize, &Target)| i != e.target && t.name.eq_ignore_ascii_case(name);
+        if self.targets.iter().enumerate().any(taken) {
+            return Err("Another target has this name");
+        }
+        let (mut ra, mut dec) = sky::parse_target(&e.ra, &e.dec)?;
+        // The text is rounded, so keep the number unless the text was changed.
+        if e.ra == sky::format_ra(old.ra) {
+            ra = old.ra;
+        }
+        if e.dec == sky::format_dec(old.dec) {
+            dec = old.dec;
+        }
+        Ok(Target { name: name.into(), ra, dec, notes: e.notes.trim_end().into(), ..old.clone() })
+    }
+
+    fn editing_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        let Some(mut e) = self.editing.take() else { return };
+        let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        dialog(ctx, below_menu, vec2(420.0, 320.0), "Edit target", |ui| {
+            let mut enter = false;
+            let mut field = |ui: &mut egui::Ui, label: &str, text: &mut String| {
+                ui.label(label);
+                let edit = egui::TextEdit::singleline(text)
+                    .desired_width(f32::INFINITY)
+                    .margin(vec2(8.0, 7.0));
+                let r = ui.add(edit);
+                enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                r
+            };
+            let first = field(ui, "Name", &mut e.name);
+            if std::mem::take(&mut e.fresh) {
+                first.request_focus();
+            }
+            ui.columns(2, |ui| {
+                field(&mut ui[0], "RA", &mut e.ra);
+                field(&mut ui[1], "Dec", &mut e.dec);
+            });
+            ui.label("Notes");
+            egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut e.notes)
+                        .id_salt("target_notes")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(4)
+                        .margin(vec2(8.0, 7.0)),
+                );
+            });
+            let problem = self.edited(&e).err();
+            // Always there, so that the dialog keeps its size.
+            ui.label(RichText::new(problem.unwrap_or(" ")).size(12.0).color(AMBER));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                save = ui.add_enabled(problem.is_none(), primary("Save")).clicked() || enter;
+                cancel |= ui.button("Cancel").clicked();
+            });
+        });
+        match self.edited(&e) {
+            _ if cancel => {}
+            Ok(new) if save => self.change_target(e.target, new),
+            _ => self.editing = Some(e),
+        }
+    }
+
+    fn removing_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        let Some(i) = self.removing.filter(|&i| i < self.targets.len()) else { return };
+        let (mut remove, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        dialog(ctx, below_menu, vec2(380.0, 150.0), "Remove target", |ui| {
+            let t = &self.targets[i];
+            ui.label(format!("Remove {} from My targets?", t.name));
+            let planned = self.blocks.iter().any(|b| b.target == i);
+            let text = match (planned, t.notes.is_empty()) {
+                (true, true) => "It is also taken out of the plan you have open.",
+                (true, false) => {
+                    "It is also taken out of the plan you have open, and its notes are deleted."
+                }
+                (false, false) => "Its notes are deleted too.",
+                (false, true) => " ",
+            };
+            ui.label(RichText::new(text).size(12.0).color(AMBER));
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                remove = ui.add(primary("Remove")).clicked();
+                cancel |= ui.button("Cancel").clicked();
+            });
+        });
+        if remove || cancel {
+            self.removing = None;
+        }
+        if remove && !cancel {
+            self.remove(i);
         }
     }
 
@@ -803,14 +984,8 @@ impl Tonight {
             .show_separator_line(false)
             .show_inside(ui, |ui| self.site_section(ui));
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let mut remove = None;
             for i in 0..self.targets.len() {
-                if self.target_row(ui, i) {
-                    remove = Some(i);
-                }
-            }
-            if let Some(i) = remove {
-                self.remove(i);
+                self.target_row(ui, i);
             }
             if self.targets.is_empty() {
                 ui.label(RichText::new("Nothing here yet. Add a target above.").color(DIM));
@@ -819,8 +994,8 @@ impl Tonight {
         action
     }
 
-    /// One entry of the list. Returns true if it should be removed.
-    fn target_row(&mut self, ui: &mut egui::Ui, i: usize) -> bool {
+    /// One entry of the list.
+    fn target_row(&mut self, ui: &mut egui::Ui, i: usize) {
         let t = &self.targets[i];
         let on = self.selected == Some(i);
         let size = vec2(ui.available_width(), 46.0);
@@ -877,19 +1052,31 @@ impl Tonight {
         if r.drag_stopped() {
             self.dropped = r.interact_pointer_pos().map(|p| (i, p));
         }
-        let mut remove = false;
+        let (mut edit, mut remove) = (false, false);
         r.context_menu(|ui| {
-            if ui.button("Remove from the list").clicked() {
+            if ui.button("Edit...").clicked() {
+                ui.close_menu();
+                edit = true;
+            }
+            if ui.button("Remove from the list...").clicked() {
                 ui.close_menu();
                 remove = true;
             }
         });
-        remove
+        if !t.notes.is_empty() && !r.context_menu_opened() {
+            r.on_hover_text(&t.notes);
+        }
+        if edit {
+            self.edit_target(i);
+        }
+        if remove {
+            self.removing = Some(i);
+        }
     }
 
     fn site_section(&mut self, ui: &mut egui::Ui) {
         let tip = "Click a target to trace it on the chart. Drag it onto the chart to schedule \
-                   it. Right-click to remove it.";
+                   it. Right-click to edit or remove it.";
         ui.label(RichText::new(tip).size(12.0).color(DIM));
         ui.add_space(10.0);
         ui.label(RichText::new("Observing site").strong());
@@ -1351,6 +1538,26 @@ mod tests {
             pos.unwrap_or_else(|| panic!("{text:?} is not shown"))
         }
 
+        fn click(&mut self, text: &str) {
+            let at = self.find(text);
+            self.drag(at, at);
+        }
+
+        /// Right-click a text and choose from the menu.
+        fn menu(&mut self, text: &str, item: &str) {
+            let pos = self.find(text);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.click(item);
+        }
+
         /// A point on the timeline, at a fraction of its width.
         fn line(&self, fraction: f32) -> Pos2 {
             let r = self.tonight.drop_area;
@@ -1561,7 +1768,11 @@ mod tests {
         let old = r#"{"targets": [{"name": "M 31", "ra": 0.7, "dec": 41.0, "color": 2}]}"#;
         let mut t = Tonight::load(old, folder.clone());
         t.write_files().unwrap();
-        assert_eq!(read(), json!([{"name": "M 31", "ra": 0.7, "dec": 41.0, "color": 2}]));
+        assert_eq!(
+            read(),
+            json!([{"name": "M 31", "ra": 0.7, "dec": 41.0, "notes": "",
+                    "color": 2}])
+        );
         assert!(t.settings().contains("\"targets\":[]"));
         t.add("M 81".into(), 9.926, 69.07);
         assert_eq!(read().as_array().unwrap().len(), 2, "saved at once");
@@ -1576,6 +1787,7 @@ mod tests {
         // Edited by hand: a new property, a bare target and an unfinished one.
         let mut edited = read();
         edited[0]["magnitude"] = json!(3.4);
+        edited[0]["designation"] = json!(""); // from an earlier version
         edited.as_array_mut().unwrap().push(json!({"name": "M 42", "ra": 5.588, "dec": -5.39}));
         edited.as_array_mut().unwrap().push(json!({"name": "later"}));
         std::fs::write(&path, edited.to_string()).unwrap();
@@ -1585,6 +1797,7 @@ mod tests {
         let now = read();
         assert_eq!((&now[0]["magnitude"], &now[1]["name"]), (&json!(3.4), &json!("M 42")));
         assert_eq!(now[2], json!({"name": "later"}));
+        assert!(now[0].get("designation").is_none());
 
         // A typing mistake must not cost the user the file or new targets.
         std::fs::write(&path, "[{\"name\": ").unwrap();
@@ -1596,6 +1809,66 @@ mod tests {
         let mut t = Tonight::load(&t.settings(), folder);
         t.write_files().unwrap();
         assert_eq!((t.targets.len(), read().as_array().unwrap().len()), (3, 4));
+    }
+
+    #[test]
+    fn a_target_can_be_edited() {
+        let temp = store::tests::Temp::new("edit");
+        let mut b = Bench::new();
+        b.tonight.folder = Some(temp.0.clone());
+        b.tonight.targets[0].other.insert("magnitude".into(), json!(3.4));
+        let (ra, dec) = (b.tonight.targets[0].ra, b.tonight.targets[0].dec);
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.4));
+        b.tonight.new_plan("Second".into()); // the first one uses M 31 too
+
+        b.menu("M 31", "Edit...");
+        let e = b.tonight.editing.as_mut().unwrap();
+        e.notes = "Needs a mosaic\nsecond line".into();
+        e.name = "Andromeda".into();
+        b.click("Save");
+        let t = b.tonight.targets[0].clone();
+        assert!(b.tonight.editing.is_none());
+        assert_eq!((t.name.as_str(), t.notes.lines().count()), ("Andromeda", 2));
+        assert_eq!((t.ra, t.dec), (ra, dec), "not rounded to what is shown");
+
+        // The other plan follows, and nothing is lost in the file.
+        b.tonight.select_plan(0);
+        assert_eq!((b.tonight.targets.len(), b.tonight.blocks[0].target), (2, 0));
+        let again = Tonight::load(&b.tonight.settings(), Some(temp.0.clone()));
+        assert_eq!(again.targets, b.tonight.targets);
+        assert_eq!(again.targets[0].other["magnitude"], json!(3.4));
+
+        // What cannot be used is not saved, and Cancel changes nothing.
+        b.menu("M 81", "Edit...");
+        for (name, ra) in [("andromeda", "1"), ("", "1"), ("M 81", "25")] {
+            let e = b.tonight.editing.as_mut().unwrap();
+            (e.name, e.ra) = (name.into(), ra.into());
+            b.click("Save");
+            assert!(b.tonight.editing.is_some(), "{name:?} {ra}");
+        }
+        let before = b.tonight.targets.clone();
+        b.click("Cancel");
+        assert!(b.tonight.editing.is_none() && b.tonight.targets == before);
+    }
+
+    #[test]
+    fn removing_a_target_asks_first() {
+        let mut b = Bench::new();
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.4));
+        b.menu("M 31", "Remove from the list...");
+        b.find("Remove M 31 from My targets?");
+        b.find("It is also taken out of the plan you have open.");
+        assert_eq!(b.tonight.targets.len(), 2, "not yet");
+        b.click("Cancel");
+        assert!(b.tonight.removing.is_none());
+        assert_eq!((b.tonight.targets.len(), b.tonight.blocks.len()), (2, 1));
+
+        b.menu("M 31", "Remove from the list...");
+        b.click("Remove");
+        assert!(b.tonight.removing.is_none() && b.tonight.blocks.is_empty());
+        assert_eq!(b.tonight.targets.iter().map(|t| &t.name).collect::<Vec<_>>(), ["M 81"]);
     }
 
     #[test]

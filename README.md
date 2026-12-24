@@ -17,8 +17,8 @@ cargo run --release
 
 1. Firmware 7.18 and later needs a signing key file, which is not included. See
    [seestarpy's guide](https://seestarpy.readthedocs.io/en/latest/info/authentication.html),
-   then save it as `seestar.pem` next to the exe (`target/release/` when using
-   `cargo run --release`).
+   then save it as `seestar.pem` in the folder `Scopsy` in your home folder. A key next
+   to the exe also works.
 2. Check the connection without moving anything:
    `cargo run --release -p seestar --example seestar -- probe`
    (this one looks for `seestar.pem` in the current directory)
@@ -34,7 +34,9 @@ another terminal and connect to `127.0.0.1`.
 drag them onto the chart, adjust the blocks underneath, and press **Start this
 plan**. The telescope then works through the plan by itself, even if the app closes.
 Set the gain in **Live View** first; the exposure can be chosen for each target.
-**New Plan** starts another one; earlier plans stay in the **Select Plan** list. The pencil renames the current one. Not yet tried with a real telescope.
+Right-click a target to edit its name, position and notes, or to remove it.
+**New Plan** starts another one; earlier plans stay in the **Select Plan** list.
+The pencil renames the current one. Not yet tried with a real telescope.
 
 ## Good to know
 

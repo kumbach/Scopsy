@@ -181,9 +181,10 @@ impl Track {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Target {
     pub name: String,
+    pub notes: String,
     pub ra: f64,
     pub dec: f64,
     pub lp_filter: bool,
@@ -191,6 +192,8 @@ pub struct Target {
     pub exposure_s: Option<u32>,
     /// Index into the palette, fixed so that colours survive a removal.
     pub color: usize,
+    /// Properties in the file that this version does not know.
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Time given to one target. `target` is an index into the target list.
@@ -337,14 +340,7 @@ pub mod tests {
     }
 
     fn target(name: &str) -> Target {
-        Target {
-            name: name.into(),
-            ra: 0.712,
-            dec: 41.27,
-            lp_filter: false,
-            exposure_s: None,
-            color: 0,
-        }
+        Target { name: name.into(), ra: 0.712, dec: 41.27, ..Default::default() }
     }
 
     #[test]
