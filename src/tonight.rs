@@ -1056,8 +1056,8 @@ impl Tonight {
     }
 
     fn site_section(&mut self, ui: &mut egui::Ui) {
-        let tip = "Click a target to trace it on the chart. Drag it onto the chart to schedule \
-                   it. Right-click to edit or remove it.";
+        let tip = "Click a target to see its path on the chart, and again to hide it. Drag it \
+                   onto the chart to schedule it. Right-click to edit or remove it.";
         ui.label(RichText::new(tip).size(12.0).color(DIM));
         ui.add_space(4.0);
         ui.separator();
@@ -1191,7 +1191,7 @@ impl Tonight {
             }
         }
 
-        // Curves, the traced one last so that it is on top.
+        // Curves of the planned targets and the selected one, which is last so that it is on top.
         let points = |alts: &[f64]| -> Vec<egui::Pos2> {
             let at = |(i, &a): (usize, &f64)| pos2(x_at(start + i as i64 * night::STEP), y_at(a));
             alts.iter().enumerate().map(at).collect()
@@ -1199,24 +1199,22 @@ impl Tonight {
         let moon = points(&n.moon);
         paint.extend(egui::Shape::dashed_line(&moon, Stroke::new(1.5_f32, AMBER), 3.0, 5.0));
         let planned = |i: usize| self.blocks.iter().any(|b| b.target == i);
-        let mut order: Vec<usize> = (0..self.tracks.len()).collect();
-        order.sort_by_key(|&i| (self.selected == Some(i), planned(i)));
+        let shown = |i: usize| planned(i) || self.selected == Some(i);
+        let mut order: Vec<usize> = (0..self.tracks.len()).filter(|&i| shown(i)).collect();
+        order.sort_by_key(|&i| self.selected == Some(i));
         let mut labels: Vec<(egui::Pos2, &str, Color32)> = Vec::new();
         let top = |line: &[egui::Pos2]| {
             line.iter().copied().fold(plot.left_bottom(), |a, b| if b.y < a.y { b } else { a })
         };
         for i in order {
             let line = points(&self.tracks[i].altitudes);
-            let (width, strength) = match (self.selected, planned(i)) {
-                (Some(s), _) if s == i => (4.0, 1.0),
-                (Some(_), p) => (if p { 2.5 } else { 1.5_f32 }, 0.3),
-                (None, true) => (2.5, 1.0),
-                (None, false) => (1.5, 0.6),
+            let (width, strength) = match self.selected {
+                Some(s) if s == i => (4.0_f32, 1.0),
+                Some(_) => (2.5, 0.3),
+                None => (2.5, 1.0),
             };
             let color = COLORS[self.targets[i].color];
-            if planned(i) || self.selected == Some(i) {
-                labels.push((top(&line), &self.targets[i].name, color));
-            }
+            labels.push((top(&line), &self.targets[i].name, color));
             paint.add(egui::Shape::line(line, Stroke::new(width, color.gamma_multiply(strength))));
         }
         labels.push((top(&moon), "Moon", AMBER));
@@ -1912,7 +1910,38 @@ mod tests {
     }
 
     #[test]
-    fn dropping_elsewhere_does_nothing_and_clicking_traces() {
+    fn only_planned_and_selected_targets_are_on_the_chart() {
+        let mut b = Bench::new();
+        let curves = |b: &mut Bench| {
+            let shapes = b.frame(vec![]).1.shapes;
+            let color = |s: &egui::epaint::PathStroke| match s.color {
+                egui::epaint::ColorMode::Solid(c) => Some(c),
+                _ => None,
+            };
+            let drawn = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Path(p) if p.points.len() > 50 => color(&p.stroke),
+                _ => None,
+            });
+            drawn.collect::<Vec<_>>()
+        };
+        assert!(curves(&mut b).is_empty());
+        let (planned, other) = (b.find("M 31"), b.find("M 81"));
+        b.drag(planned, b.line(0.3));
+        let color = COLORS[b.tonight.targets[0].color];
+        assert_eq!(curves(&mut b), [color]);
+        b.drag(other, other);
+        assert_eq!(b.tonight.selected, Some(1));
+        let selected = COLORS[b.tonight.targets[1].color];
+        assert_eq!(curves(&mut b), [color.gamma_multiply(0.3), selected]);
+        b.drag(other, other);
+        assert_eq!(b.tonight.selected, None);
+        assert_eq!(curves(&mut b), [color]);
+        b.tonight.blocks.clear();
+        assert!(curves(&mut b).is_empty());
+    }
+
+    #[test]
+    fn dropping_elsewhere_does_nothing_and_clicking_selects() {
         let mut b = Bench::new();
         let row = b.find("M 81");
         b.drag(row, pos2(700.0, 700.0));
