@@ -136,6 +136,7 @@ pub struct App {
     dec: String,
     lp_filter: bool,
     resolving: bool,
+    target_dialog: bool,
 
     exposure_s: Option<u32>,
     gain: i64,
@@ -216,6 +217,7 @@ impl App {
             dec: saved("dec").unwrap_or_default(),
             lp_filter: false,
             resolving: false,
+            target_dialog: false,
             exposure_s: None,
             gain: 80,
             heater: None,
@@ -816,7 +818,7 @@ impl App {
     fn left_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let ready = self.session().is_some() && !self.reconnecting;
-            ui.add_enabled_ui(ready, |ui| self.target_section(ui));
+            ui.add_enabled_ui(ready, |ui| self.manual_section(ui));
             // A picture can still be saved when the connection is gone.
             self.camera_section(ui);
             ui.add_enabled_ui(ready, |ui| {
@@ -859,8 +861,44 @@ impl App {
         }
     }
 
-    fn target_section(&mut self, ui: &mut egui::Ui) {
-        header(ui, "Target", |_| {});
+    fn manual_section(&mut self, ui: &mut egui::Ui) {
+        header(ui, "Manual Control", |_| {});
+        if ui.button("Select Target").clicked() {
+            self.target_dialog = true;
+        }
+    }
+
+    fn show_target_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        if !self.target_dialog {
+            return;
+        }
+        let (mut go, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        style::dialog(ctx, below_menu, egui::vec2(340.0, 214.0), "Select Target", |ui| {
+            self.target_fields(ui);
+            ui.add_space(6.0);
+            let filled = !self.ra.trim().is_empty() && !self.dec.trim().is_empty();
+            let problem = sky::parse_target(&self.ra, &self.dec).err().filter(|_| filled);
+            // Keeps its place, so that the buttons do not jump.
+            ui.label(RichText::new(problem.unwrap_or(" ")).size(12.0).color(RED));
+            ui.add_space(6.0);
+            let ready = filled && problem.is_none() && self.idle() && !self.reconnecting;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                go = ui
+                    .add_enabled(ready, primary("Go to target"))
+                    .on_disabled_hover_text("Needs coordinates, and nothing else running")
+                    .clicked();
+                close |= ui.button("Close").clicked();
+            });
+        });
+        if go || close {
+            self.target_dialog = false;
+        }
+        if go {
+            self.goto(false);
+        }
+    }
+
+    fn target_fields(&mut self, ui: &mut egui::Ui) {
         let mut look_up = false;
         egui::Grid::new("target").num_columns(2).show(ui, |ui| {
             ui.label("Name");
@@ -899,15 +937,6 @@ impl App {
             session::resolve(self.target.trim().to_owned(), &self.out, Msg::Resolved);
         }
         ui.checkbox(&mut self.lp_filter, "Light pollution filter");
-        let filled = !self.ra.trim().is_empty() && !self.dec.trim().is_empty();
-        let idle = self.idle();
-        if ui
-            .add_enabled(filled && idle, primary("Go to target"))
-            .on_disabled_hover_text("Needs coordinates, and nothing else running")
-            .clicked()
-        {
-            self.goto(false);
-        }
     }
 
     fn capture_section(&mut self, ui: &mut egui::Ui) {
@@ -1536,6 +1565,7 @@ impl App {
             ui.menu_button("File", |ui| {
                 if ui.button("Connect...").clicked() {
                     ui.close_menu();
+                    self.target_dialog = false;
                     self.preferences = None;
                     self.open_connect_dialog();
                 }
@@ -1560,12 +1590,14 @@ impl App {
                 let power_off = egui::Button::new("Power off telescope...");
                 if ui.add_enabled(online, power_off).clicked() {
                     ui.close_menu();
+                    self.target_dialog = false;
                     self.preferences = None;
                     self.confirm = Some(Confirm::PowerOff);
                 }
                 ui.separator();
                 if ui.button("Preferences...").clicked() {
                     ui.close_menu();
+                    self.target_dialog = false;
                     self.confirm = None;
                     self.preferences = Some(Preferences::default());
                 }
@@ -1921,14 +1953,15 @@ impl App {
             return;
         }
         // Keeps the keyboard, too, away from what is behind the dialog.
-        let modal = self.connect_dialog.is_some() || self.preferences.is_some();
+        let modal =
+            self.connect_dialog.is_some() || self.preferences.is_some() || self.target_dialog;
         let block = |ui: &mut egui::Ui| {
             if modal {
                 ui.disable();
             }
         };
         egui::TopBottomPanel::top("menu").frame(style::panel_frame(ctx)).show(ctx, |ui| {
-            // The preferences leave STOP within reach.
+            // The other dialogs leave STOP within reach.
             if self.connect_dialog.is_some() {
                 ui.disable();
             }
@@ -1958,6 +1991,7 @@ impl App {
         self.confirm_dialog(ctx);
         self.show_connect_dialog(ctx);
         self.show_preferences(ctx, below_menu);
+        self.show_target_dialog(ctx, below_menu);
     }
 
     /// Live view, between the controls and the status, or Files.
@@ -2121,10 +2155,10 @@ mod tests {
         ];
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
-        assert!(at[0].y < b.find("Target").unwrap().y);
+        assert!(at[0].y < b.find("Manual Control").unwrap().y);
         b.click("Files");
         assert!(b.find("Scope temp").is_none());
-        for panel in ["Target", "Capture", "Mount", "Focus and dew"] {
+        for panel in ["Manual Control", "Capture", "Mount", "Focus and dew"] {
             assert!(b.find(panel).is_none(), "{panel}");
         }
     }
@@ -2168,6 +2202,34 @@ mod tests {
         press(&mut b, 20.0);
         let (image, view) = area(&mut b);
         assert!((image.height() - view.height()).abs() < 1.0 && image.width() < view.width());
+    }
+
+    #[test]
+    fn a_target_is_selected_in_a_dialog() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        (b.app.ra, b.app.dec) = ("5.5".into(), "-95".into());
+        b.click("Select Target");
+        assert!(!b.app.target_dialog, "not without a telescope");
+        assert!(b.find("Look up").is_none() && b.find("Go to target").is_none());
+        b.app.target_dialog = true;
+        b.frame(vec![]);
+        let problem = sky::parse_target("5.5", "-95").unwrap_err();
+        for text in ["Name", "RA", "Dec", "Look up", "Light pollution filter", problem] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        b.click("Go to target");
+        assert!(b.app.target_dialog && b.app.operation.is_none(), "not there");
+        b.app.dec = "-5".into();
+        b.frame(vec![]);
+        assert!(b.find(problem).is_none());
+        b.click("Close");
+        assert!(!b.app.target_dialog && b.find("Look up").is_none());
+        assert_eq!(b.app.ra, "5.5", "kept for the next time");
+        b.app.target_dialog = true;
+        b.click("File");
+        b.click("Preferences...");
+        assert!(!b.app.target_dialog && b.app.preferences.is_some(), "one at a time");
     }
 
     #[test]
@@ -2351,6 +2413,29 @@ mod tests {
         }
         scope.iscope_stop_view(None).unwrap();
         scope.park(|_| {}).unwrap(); // as the other tests expect it
+    }
+
+    /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn goes_to_the_target_selected_in_the_dialog() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.connect("127.0.0.1".into());
+        b.wait("the connection", |a| a.session().is_some());
+        b.wait("the arm", |a| a.status.parked == Some(true));
+        b.frame(vec![]);
+        b.click("Select Target");
+        assert!(b.app.target_dialog);
+        (b.app.target, b.app.ra, b.app.dec) = ("Test".into(), "2.5".into(), "70".into());
+        b.frame(vec![]);
+        b.click("Go to target");
+        assert!(!b.app.target_dialog && b.app.operation.is_some());
+        b.wait("the target", |a| {
+            a.operation.is_none() && a.status.target_name.as_deref() == Some("Test")
+        });
+        b.app.session().unwrap().scope.clone().park(|_| {}).unwrap();
+        b.wait("the arm", |a| a.status.parked == Some(true));
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
