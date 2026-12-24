@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -10,6 +11,8 @@ use seestar::stream::Image;
 use seestar::{azimuth_to_compass, Camera, Discovered, Error, Event, Notice, Outcome};
 use seestar::{Filter, OutcomeState, RemoteFile, Status};
 
+use serde_json::json;
+
 use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
 use crate::live::{lock, Live, Picture};
@@ -19,6 +22,7 @@ use crate::store;
 use crate::style::{self, header, primary, row, BLUE, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED};
 use crate::tonight::{self, Tonight};
 use crate::weather::Reports;
+use crate::web::{self, Access};
 
 pub const EXPOSURES: [u32; 6] = [2, 5, 10, 20, 30, 60];
 const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
@@ -47,6 +51,15 @@ struct Preferences {
     /// The live preview's stacked images: raw, or else JPEG. `None` until the
     /// telescope has told.
     raw_images: Option<bool>,
+    phone: Option<Phone>,
+}
+
+/// The web page, as in the dialog.
+struct Phone {
+    on: bool,
+    access: Access,
+    /// Where to find it.
+    address: String,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -100,6 +113,12 @@ pub struct App {
     stopped: Arc<AtomicBool>,
     /// The window title as last set.
     title: String,
+    /// Where the window was, in the words of eframe, while not minimized.
+    window: Option<String>,
+    /// The web page is wanted. `web` is missing if it could not be started.
+    web_on: bool,
+    web: Option<web::Server>,
+    access: Access,
 
     status: Status,
     /// The connection is down and being re-established.
@@ -160,7 +179,7 @@ impl App {
         style::apply(ctx);
         let (tx, inbox) = channel();
         let saved = |key: &str| storage.and_then(|s| s.get_string(key));
-        App {
+        let mut app = App {
             out: Outbox { tx, ctx: ctx.clone() },
             inbox,
             link: Link::Offline,
@@ -173,6 +192,10 @@ impl App {
             preferences: None,
             stopped: Default::default(),
             title: String::new(),
+            window: saved(WINDOW).filter(|w| !is_minimized(w)),
+            web_on: saved("web").is_some_and(|v| v == "true"),
+            web: None,
+            access: saved("web_access").and_then(|v| Access::load(&v)).unwrap_or_else(Access::new),
             status: Status::default(),
             reconnecting: false,
             operation: None,
@@ -210,7 +233,66 @@ impl App {
             fits_only: true,
             save_dir: saved("save_dir").map(PathBuf::from).filter(|p| p.is_dir()),
             download: None,
+        };
+        if app.web_on {
+            app.start_web();
         }
+        app
+    }
+
+    /// Let phones on the network watch.
+    fn start_web(&mut self) {
+        // Tests stay on this computer, or Windows would ask about its firewall.
+        let at = match cfg!(test) {
+            true => (Ipv4Addr::LOCALHOST, 0),
+            false => (Ipv4Addr::UNSPECIFIED, web::PORT),
+        };
+        match web::Server::start(at.into(), self.access.clone(), self.out.ctx.clone()) {
+            Ok(server) => {
+                self.say(GREEN, format!("Phone page is on at {}", self.web_address(server.port)));
+                self.web = Some(server);
+            }
+            Err(e) => self.say(RED, format!("Could not start the phone page: {e}")),
+        }
+    }
+
+    fn web_address(&self, port: u16) -> String {
+        let own = web::own_address(self.session().map(|s| s.scope.ip()));
+        let own = own.map_or("<this computer's address>".into(), |ip| ip.to_string());
+        format!("http://{own}:{port}")
+    }
+
+    /// What the web page shows.
+    fn web_state(&self) -> serde_json::Value {
+        let color = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+        let online = self.session().is_some();
+        let device = &self.status.device;
+        let model = device.model.as_deref().unwrap_or("Seestar");
+        let progress = match (&self.operation, &self.link) {
+            (Some(o), _) => Some(format!("{}: {}", o.name, o.progress)),
+            (_, Link::Connecting) => Some("Connecting...".into()),
+            _ => self.message.as_ref().map(|m| m.1.clone()),
+        };
+        let problem = match () {
+            _ if self.reconnecting => Some("The connection to the telescope is down"),
+            _ if !online => Some("Not connected to a telescope"),
+            _ => None,
+        };
+        let readings = self.readings().map(|(label, value, c)| json!([label, value, color(c)]));
+        // The others are among the readings.
+        let details = self.details().into_iter();
+        let details = details.filter(|d| !["Activity", "Mount", "Battery"].contains(&d.0));
+        let log = self.log.iter().rev().take(50);
+        json!({
+            "name": online.then(|| device.name.as_deref().unwrap_or(model)),
+            "model": model,
+            "overlay": online.then(|| self.overlay()).flatten(),
+            "progress": progress,
+            "problem": problem,
+            "readings": readings,
+            "details": details.collect::<Vec<_>>(),
+            "log": log.map(|(time, c, text)| json!([time, text, color(*c)])).collect::<Vec<_>>(),
+        })
     }
 
     fn session(&self) -> Option<&Session> {
@@ -681,6 +763,13 @@ fn describe(e: &Event) -> String {
     text
 }
 
+const WINDOW: &str = "window";
+
+/// Is this how eframe saves a minimized window?
+fn is_minimized(window: &str) -> bool {
+    window.contains("inner_size_points:Some((x:0.0,")
+}
+
 /// A finished operation as text, or the reason it did not finish.
 fn mode_name(eq: bool) -> &'static str {
     if eq {
@@ -952,10 +1041,9 @@ impl App {
         })
     }
 
-    /// The state of the telescope at a glance, across the window.
-    fn summary(&mut self, ui: &mut egui::Ui) {
+    /// The state of the telescope at a glance.
+    fn readings(&self) -> [(&'static str, Option<String>, Color32); 9] {
         let s = &self.status;
-        let online = matches!(self.link, Link::Online(_));
         let mount = s.eq_mode.map(|eq| {
             let mode = mode_name(eq);
             match (s.parked, s.tracking) {
@@ -972,8 +1060,7 @@ impl App {
         let weather = self.tonight.site().and_then(|s| self.weather.current(s, Instant::now()));
         let dew = weather.is_some_and(|w| w.dew_is_near());
         let degrees = |t: f64| format!("{t:.1} °C");
-        let source = "Weather data by Open-Meteo.com, for your observing site";
-        let items = [
+        [
             ("Activity", self.activity(), PANEL_TEXT),
             ("Mount", mount, PANEL_TEXT),
             ("Tilt", s.balance_angle.map(|v| format!("{v:.2}°")), PANEL_TEXT),
@@ -985,12 +1072,19 @@ impl App {
                 weather.map(|w| degrees(w.dew_point)),
                 if dew { style::AMBER } else { PANEL_TEXT },
             ),
-            (HEATER, None, PANEL_TEXT), // drawn as a switch
+            (HEATER, self.heater.map(|on| if on { "On" } else { "Off" }.into()), PANEL_TEXT),
             ("Battery", battery, if low { RED } else { PANEL_TEXT }),
-        ];
+        ]
+    }
+
+    /// The readings across the window. Some can be changed there.
+    fn summary(&mut self, ui: &mut egui::Ui) {
+        let items = self.readings();
+        let source = "Weather data by Open-Meteo.com, for your observing site";
+        let online = matches!(self.link, Link::Online(_));
         let heater = self.heater;
         let mut switched = false;
-        let (eq, idle) = (s.eq_mode, self.idle());
+        let (eq, idle) = (self.status.eq_mode, self.idle());
         let mut chosen = eq;
         ui.columns(items.len(), |columns| {
             for (ui, (label, value, color)) in columns.iter_mut().zip(items) {
@@ -1031,7 +1125,7 @@ impl App {
                 }
                 let r = ui.add(egui::Label::new(value).truncate());
                 match label {
-                    "Dew point" if dew => {
+                    "Dew point" if color == style::AMBER => {
                         let tip = "Close to the outside temperature: dew is likely";
                         r.on_hover_text(format!("{tip}\n{source}"));
                     }
@@ -1050,35 +1144,40 @@ impl App {
         }
     }
 
-    fn right_panel(&mut self, ui: &mut egui::Ui) {
-        let activity = self.activity();
+    fn details(&self) -> [(&'static str, Option<String>); 9] {
         let s = &self.status;
-        header(ui, "Status", |_| {});
-        egui::Grid::new("status").num_columns(2).striped(true).min_col_width(90.0).show(ui, |ui| {
-            row(ui, "Activity", activity);
-            row(ui, "Target", s.target_name.clone());
-            row(ui, "Mount", s.eq_mode.map(|eq| mode_name(eq).into()));
-            row(
-                ui,
+        let total = s.stacked_frames.zip(s.exposure_ms).map(|(n, ms)| n as f64 * ms / 60_000.0);
+        [
+            ("Activity", self.activity()),
+            ("Target", s.target_name.clone()),
+            ("Mount", s.eq_mode.map(|eq| mode_name(eq).into())),
+            (
                 "Frames",
                 s.stacked_frames.map(|n| match s.dropped_frames {
                     Some(d) if d > 0 => format!("{n} stacked, {d} dropped"),
                     _ => format!("{n} stacked"),
                 }),
-            );
-            let total = s.stacked_frames.zip(s.exposure_ms).map(|(n, ms)| n as f64 * ms / 60_000.0);
-            row(
-                ui,
+            ),
+            (
                 "Integration",
                 total.map(|m| match m >= 60.0 {
                     true => format!("{}h {:02}m", m as u64 / 60, m as u64 % 60),
                     false => format!("{m:.1} min"),
                 }),
-            );
-            row(ui, "Gain", s.gain.map(|v| format!("{v:.0}")));
-            row(ui, "Focus", s.focus_position.map(|v| v.to_string()));
-            row(ui, "Battery", s.battery_percent.map(|v| format!("{v:.0}%")));
-            row(ui, "Free space", s.free_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0)));
+            ),
+            ("Gain", s.gain.map(|v| format!("{v:.0}"))),
+            ("Focus", s.focus_position.map(|v| v.to_string())),
+            ("Battery", s.battery_percent.map(|v| format!("{v:.0}%"))),
+            ("Free space", s.free_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0))),
+        ]
+    }
+
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        header(ui, "Status", |_| {});
+        egui::Grid::new("status").num_columns(2).striped(true).min_col_width(90.0).show(ui, |ui| {
+            for (label, value) in self.details() {
+                row(ui, label, value);
+            }
         });
     }
 
@@ -1144,10 +1243,13 @@ impl App {
             if let Some(p) = new {
                 let resized = self.texture.as_ref().is_some_and(|t| t.size() != p.view.size);
                 match &mut self.texture {
-                    Some(t) if !resized => t.set(p.view, egui::TextureOptions::LINEAR),
+                    Some(t) if !resized => {
+                        t.set(egui::ImageData::Color(p.view), egui::TextureOptions::LINEAR)
+                    }
                     _ => {
                         let options = egui::TextureOptions::LINEAR;
-                        self.texture = Some(ui.ctx().load_texture("live", p.view, options));
+                        let view = egui::ImageData::Color(p.view);
+                        self.texture = Some(ui.ctx().load_texture("live", view, options));
                     }
                 }
                 self.image = Some((p.image, p.stacked));
@@ -1520,8 +1622,13 @@ impl App {
         let Some(mut prefs) = self.preferences.take() else { return };
         let current = self.session().and(self.status.raw_images);
         prefs.raw_images = prefs.raw_images.or(current);
+        let phone = prefs.phone.get_or_insert_with(|| Phone {
+            on: self.web_on,
+            access: self.access.clone(),
+            address: self.web_address(self.web.as_ref().map_or(web::PORT, |w| w.port)),
+        });
         let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, egui::vec2(420.0, 180.0), "Preferences", |ui| {
+        style::dialog(ctx, below_menu, egui::vec2(420.0, 300.0), "Preferences", |ui| {
             ui.add_enabled_ui(current.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Live Preview");
@@ -1544,6 +1651,23 @@ impl App {
                 }
             };
             ui.label(RichText::new(text).size(12.0).color(DIM));
+            ui.add_space(14.0);
+            ui.checkbox(&mut phone.on, "Let phones on this network watch");
+            ui.add_space(6.0);
+            if phone.on {
+                ui.label(format!("Open {}", phone.address));
+                ui.horizontal(|ui| {
+                    ui.label(format!("PIN {}", phone.access.pin));
+                    ui.add_space(8.0);
+                    let tip = "Also signs out every phone that is using the old one";
+                    if ui.button("New PIN").on_hover_text(tip).clicked() {
+                        phone.access = Access::new();
+                    }
+                });
+            }
+            let text = "They see the live view and the status, but cannot control anything. The \
+                        page is not encrypted: use it on your own network only.";
+            ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 save = ui.add(primary("Save")).clicked();
@@ -1562,6 +1686,18 @@ impl App {
             self.status.raw_images = Some(raw);
             let done = if raw { "FIT (raw)" } else { "JPG" };
             self.quick("Live preview format", done, move |s| s.set_raw_images(raw));
+        }
+        let Some(phone) = prefs.phone else { return };
+        self.access = phone.access;
+        self.web_on = phone.on;
+        match &self.web {
+            Some(_) if !phone.on => {
+                self.web = None;
+                self.say(PANEL_TEXT, "Phone page is off");
+            }
+            Some(server) => server.set_access(self.access.clone()),
+            None if phone.on => self.start_web(),
+            None => {}
         }
     }
 
@@ -1647,12 +1783,22 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let save_dir = self.save_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
+        // eframe has just saved a minimized window as having no size, and would
+        // open it like that the next time.
+        match storage.get_string(WINDOW) {
+            Some(w) if is_minimized(&w) => {
+                storage.set_string(WINDOW, self.window.clone().unwrap_or_default())
+            }
+            w => self.window = w,
+        }
         storage.set_string("host", self.host.clone());
         storage.set_string("save_dir", save_dir.unwrap_or_default());
         storage.set_string("target", self.target.clone());
         storage.set_string("ra", self.ra.clone());
         storage.set_string("dec", self.dec.clone());
         storage.set_string("show_log", self.show_log.to_string());
+        storage.set_string("web", self.web_on.to_string());
+        storage.set_string("web_access", self.access.settings());
         let problem = self.tonight.write_files().err();
         if let Some(text) = problem.clone().filter(|_| problem != self.save_problem) {
             self.say(RED, text);
@@ -1666,6 +1812,13 @@ impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         self.receive();
         self.update_title(ctx);
+        if let Some(web) = &self.web {
+            web.publish(&self.web_state(), self.live.as_ref().map(|l| l.shared.clone()));
+        }
+        // Far below the smallest size of the window: not a real one.
+        if ctx.screen_rect().width() < 400.0 {
+            return;
+        }
         // Keeps the keyboard, too, away from what is behind the dialog.
         let modal = self.connect_dialog.is_some() || self.preferences.is_some();
         let block = |ui: &mut egui::Ui| {
@@ -1887,6 +2040,82 @@ mod tests {
         assert!(b.app.tab == Tab::Tonight && b.app.preferences.is_some());
         b.click("Save");
         assert!(b.app.preferences.is_none() && b.app.operation.is_none());
+    }
+
+    #[derive(Default)]
+    struct Settings(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for Settings {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn a_minimized_window_keeps_its_size_for_the_next_start() {
+        use eframe::{App as _, Storage as _};
+        let shown = "(fullscreen:false,inner_size_points:Some((x:1490.0,y:1073.0)))";
+        let minimized = "(fullscreen:false,inner_size_points:Some((x:0.0,y:0.0)))";
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let mut app = App::new(&ctx, None, None);
+        for (saved, kept) in [(minimized, ""), (shown, shown), (minimized, shown)] {
+            settings.set_string(WINDOW, saved.into());
+            app.save(&mut settings);
+            assert_eq!(settings.get_string(WINDOW).unwrap(), kept);
+        }
+        // Also from settings that an earlier version has left behind.
+        settings.set_string(WINDOW, minimized.into());
+        let mut app = App::new(&ctx, Some(&settings), None);
+        assert_eq!(
+            (app.window.as_ref(), &app.access.settings()),
+            (None, &settings.0["web_access"])
+        );
+        let tiny = Rect::from_min_size(Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let input = RawInput { screen_rect: Some(tiny), ..Default::default() };
+        drop(ctx.run(input, |ctx| app.draw(ctx)));
+    }
+
+    #[test]
+    fn phones_can_watch_once_allowed() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        let allow = "Let phones on this network watch";
+        let set = |b: &mut Bench, button: &str| {
+            b.click("File");
+            b.click("Preferences...");
+            b.click(allow);
+            b.click(button);
+        };
+        set(&mut b, "Cancel");
+        assert!(b.app.web.is_none(), "off unless saved");
+        set(&mut b, "Save");
+        b.app.status.battery_percent = Some(12.0);
+        b.frame(vec![]);
+        let port = b.app.web.as_ref().unwrap().port;
+        let old = b.app.access.clone();
+        let (status, state) = web::tests::get(port, "/state", Some(&old));
+        let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+        let state = &state["state"];
+        assert_eq!(status, 200);
+        assert_eq!(state["problem"], "Not connected to a telescope");
+        assert_eq!(state["readings"][8], json!(["Battery", "12%", "#ff6e6e"]));
+        assert_eq!(state["details"][0], json!(["Target", null]));
+        assert!(!state.to_string().contains(&old.pin), "the PIN stays in the app");
+
+        b.click("File");
+        b.click("Preferences...");
+        assert!(b.find(&format!("PIN {}", old.pin)).is_some());
+        b.click("New PIN");
+        b.click("Save");
+        assert_eq!(web::tests::get(port, "/state", Some(&old)).0, 401);
+        assert_eq!(web::tests::get(port, "/state", Some(&b.app.access)).0, 200);
+        set(&mut b, "Save");
+        assert!(b.app.web.is_none() && !b.app.web_on);
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.

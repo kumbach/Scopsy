@@ -1,0 +1,353 @@
+//! A web page for watching from a phone on the same network. It only shows
+//! things: nothing that arrives here can reach the telescope.
+
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, ColorImage};
+use image::{codecs::jpeg::JpegEncoder, imageops, RgbImage};
+use rand::Rng;
+use serde_json::{json, Value};
+use tiny_http::{Header, Method, Request, Response, StatusCode};
+
+use crate::live::{lock, Shared};
+
+pub const PORT: u16 = 8480;
+const PAGE: &str = include_str!("web.html");
+/// Phones get at most this many pixels along the longer side.
+const LONGEST_SIDE: u32 = 2160;
+/// So many wrong PINs are followed by a pause.
+const TRIES: u32 = 5;
+const PAUSE: Duration = Duration::from_secs(60);
+const COOKIE: &str = "scopsy";
+
+/// What a phone needs to get in: the PIN once, and from then on the token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Access {
+    pub pin: String,
+    token: String,
+}
+
+impl Access {
+    pub fn new() -> Self {
+        let mut rng = rand::rngs::OsRng;
+        Access {
+            pin: format!("{:06}", rng.gen_range(0..1_000_000)),
+            token: format!("{:032x}", rng.gen::<u128>()),
+        }
+    }
+
+    pub fn load(saved: &str) -> Option<Self> {
+        let (pin, token) = saved.split_once(' ')?;
+        let digits = pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit());
+        let hex = token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit());
+        (digits && hex).then(|| Access { pin: pin.into(), token: token.into() })
+    }
+
+    pub fn settings(&self) -> String {
+        format!("{} {}", self.pin, self.token)
+    }
+}
+
+/// What the window puts up for the page to show.
+struct Board {
+    ctx: egui::Context,
+    state: Mutex<(String, Instant)>,
+    live: Mutex<Option<Arc<Shared>>>,
+    /// The picture last sent, by its number.
+    jpeg: Mutex<Option<(u64, Vec<u8>)>>,
+    access: Mutex<Access>,
+    /// Wrong PINs in a row, and when the last one came.
+    wrong: Mutex<(u32, Instant)>,
+}
+
+/// Runs until dropped.
+pub struct Server {
+    pub port: u16,
+    board: Arc<Board>,
+    http: Arc<tiny_http::Server>,
+    stop: Arc<AtomicBool>,
+}
+
+const WORKERS: usize = 4;
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        for _ in 0..WORKERS {
+            self.http.unblock();
+        }
+    }
+}
+
+impl Server {
+    pub fn start(at: SocketAddr, access: Access, ctx: egui::Context) -> Result<Self, String> {
+        let http = Arc::new(tiny_http::Server::http(at).map_err(|e| e.to_string())?);
+        let port = http.server_addr().to_ip().map_or(at.port(), |a| a.port());
+        let board = Arc::new(Board {
+            ctx,
+            state: Mutex::new(("null".into(), Instant::now())),
+            live: Mutex::default(),
+            jpeg: Mutex::default(),
+            access: Mutex::new(access),
+            wrong: Mutex::new((0, Instant::now())),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        for _ in 0..WORKERS {
+            let (http, board, stop) = (http.clone(), board.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(Some(request)) = http.recv_timeout(Duration::from_secs(1)) {
+                        board.answer(request);
+                    }
+                }
+            });
+        }
+        Ok(Server { port, board, http, stop })
+    }
+
+    pub fn publish(&self, state: &Value, live: Option<Arc<Shared>>) {
+        *lock(&self.board.state) = (state.to_string(), Instant::now());
+        *lock(&self.board.live) = live;
+    }
+
+    /// Phones that are in with the old PIN are out.
+    pub fn set_access(&self, access: Access) {
+        *lock(&self.board.access) = access;
+    }
+}
+
+type Reply = Response<std::io::Cursor<Vec<u8>>>;
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name, value).expect("a valid header")
+}
+
+fn reply(status: u16, kind: &str, body: impl Into<Vec<u8>>) -> Reply {
+    Response::from_data(body)
+        .with_status_code(StatusCode(status))
+        .with_header(header("Content-Type", kind))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("Referrer-Policy", "no-referrer"))
+        .with_header(header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+             img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; \
+             frame-ancestors 'none'",
+        ))
+}
+
+fn text(status: u16, body: &str) -> Reply {
+    reply(status, "text/plain; charset=utf-8", body)
+}
+
+impl Board {
+    fn answer(&self, mut request: Request) {
+        let url = request.url().to_owned();
+        let path = url.split('?').next().unwrap_or_default();
+        let answer = match (request.method(), path) {
+            (Method::Get, "/") => reply(200, "text/html; charset=utf-8", PAGE),
+            (Method::Post, "/login") => {
+                let mut pin = String::new();
+                // Bounded: anyone on the network can send this.
+                let read = request.as_reader().take(64).read_to_string(&mut pin);
+                self.login(read.map_or("", |_| pin.trim()))
+            }
+            (Method::Get, "/state" | "/image") if !self.knows(&request) => text(401, "PIN needed"),
+            (Method::Get, "/state") => reply(200, "application/json", self.state()),
+            (Method::Get, "/image") => match self.image() {
+                Some(jpeg) => reply(200, "image/jpeg", jpeg),
+                None => text(404, "no image"),
+            },
+            _ => text(404, "not found"),
+        };
+        let _ = request.respond(answer); // the phone may be gone
+    }
+
+    fn login(&self, pin: &str) -> Reply {
+        let mut wrong = lock(&self.wrong);
+        if wrong.0 >= TRIES {
+            if wrong.1.elapsed() < PAUSE {
+                return text(429, "too many wrong PINs");
+            }
+            wrong.0 = 0;
+        }
+        let access = lock(&self.access);
+        if pin != access.pin {
+            *wrong = (wrong.0 + 1, Instant::now());
+            return text(403, "wrong PIN");
+        }
+        wrong.0 = 0;
+        let cookie = format!(
+            "{COOKIE}={}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict",
+            access.token
+        );
+        text(200, "ok").with_header(header("Set-Cookie", &cookie))
+    }
+
+    fn knows(&self, request: &Request) -> bool {
+        let expected = format!("{COOKIE}={}", lock(&self.access).token);
+        let mut cookies = request.headers().iter().filter(|h| h.field.equiv("Cookie"));
+        cookies.any(|h| h.value.as_str().split(';').any(|c| c.trim() == expected))
+    }
+
+    fn state(&self) -> String {
+        // The window only updates when something happens; make sure it does.
+        self.ctx.request_repaint();
+        let live = lock(&self.live).clone();
+        let picture = live.and_then(|l| {
+            let latest = lock(&l.latest);
+            let l = latest.as_ref()?;
+            Some(json!({"id": l.id, "stacked": l.stacked, "age": l.at.elapsed().as_secs()}))
+        });
+        let state = lock(&self.state);
+        let age = state.1.elapsed().as_secs();
+        let picture = picture.unwrap_or_default();
+        format!(r#"{{"age":{age},"picture":{picture},"state":{}}}"#, state.0)
+    }
+
+    fn image(&self) -> Option<Vec<u8>> {
+        let live = lock(&self.live).clone()?;
+        let (id, view) = lock(&live.latest).as_ref().map(|l| (l.id, l.view.clone()))?;
+        // Held while encoding, so that two phones do not cause double work.
+        let mut last = lock(&self.jpeg);
+        if last.as_ref().is_none_or(|(sent, _)| *sent != id) {
+            *last = Some((id, encode(&view)?));
+        }
+        last.as_ref().map(|(_, jpeg)| jpeg.clone())
+    }
+}
+
+fn encode(view: &ColorImage) -> Option<Vec<u8>> {
+    let [w, h] = view.size.map(|n| n as u32);
+    let rgb = view.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+    let mut image = RgbImage::from_raw(w, h, rgb)?;
+    let longest = w.max(h);
+    if longest > LONGEST_SIDE {
+        let scaled = |n: u32| (n * LONGEST_SIDE / longest).max(1);
+        image = imageops::thumbnail(&image, scaled(w), scaled(h));
+    }
+    let mut jpeg = Vec::new();
+    image.write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, 85)).ok()?;
+    Some(jpeg)
+}
+
+/// This computer's address on the network of the telescope, or else on the one
+/// that leads to the internet. Sends nothing.
+pub fn own_address(telescope: Option<IpAddr>) -> Option<IpAddr> {
+    let toward = |ip: IpAddr| {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        socket.connect((ip, 80)).ok()?;
+        let own = socket.local_addr().ok()?.ip();
+        (!own.is_loopback() && !own.is_unspecified()).then_some(own)
+    };
+    telescope.and_then(toward).or_else(|| toward(Ipv4Addr::new(8, 8, 8, 8).into()))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::live::Latest;
+
+    /// The status and body of a request.
+    pub fn get(port: u16, path: &str, access: Option<&Access>) -> (u16, Vec<u8>) {
+        let agent: ureq::Agent =
+            ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let token = access.map_or("", |a| &a.token);
+        let r = agent.get(format!("http://127.0.0.1:{port}{path}"));
+        let mut r = r.header("Cookie", format!("a=b; {COOKIE}={token}")).call().unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_vec().unwrap())
+    }
+
+    fn login(port: u16, pin: &str) -> (u16, Option<String>) {
+        let agent: ureq::Agent =
+            ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let r = agent.post(format!("http://127.0.0.1:{port}/login")).send(pin).unwrap();
+        let cookie = r.headers().get("Set-Cookie").map(|c| c.to_str().unwrap().to_owned());
+        (r.status().as_u16(), cookie)
+    }
+
+    fn server(access: &Access) -> Server {
+        let at = (Ipv4Addr::LOCALHOST, 0).into();
+        Server::start(at, access.clone(), egui::Context::default()).unwrap()
+    }
+
+    #[test]
+    fn needs_the_pin() {
+        let access = Access { pin: "012345".into(), token: "a".repeat(32) };
+        assert_eq!(Access::load(&access.settings()), Some(access.clone()));
+        assert_eq!(Access::load("12 x"), None);
+        let s = server(&access);
+        s.publish(&json!({"name": "secret"}), None);
+
+        let (status, page) = get(s.port, "/", None);
+        assert!(status == 200 && !String::from_utf8(page).unwrap().contains(&access.pin));
+        for path in ["/state", "/image"] {
+            assert_eq!(get(s.port, path, None), (401, b"PIN needed".to_vec()));
+        }
+        assert_eq!(get(s.port, "/settings.cfg", Some(&access)).0, 404);
+        assert_eq!(login(s.port, "012346"), (403, None));
+        assert_eq!(login(s.port, &"012345".repeat(100)), (403, None));
+        let (status, cookie) = login(s.port, "012345");
+        assert!(
+            status == 200 && cookie.unwrap().starts_with(&format!("scopsy={}; ", access.token))
+        );
+        let (status, state) = get(s.port, "/state", Some(&access));
+        let state: Value = serde_json::from_slice(&state).unwrap();
+        assert_eq!((status, &state["state"]["name"]), (200, &json!("secret")));
+        assert_eq!(state["picture"], Value::Null);
+        assert_eq!(get(s.port, "/image", Some(&access)).0, 404);
+
+        let new = Access::new();
+        assert!(new.pin.len() == 6 && Access::load(&new.settings()).is_some());
+        s.set_access(new.clone());
+        assert_eq!(get(s.port, "/state", Some(&access)).0, 401, "signed out");
+        for _ in 0..TRIES {
+            assert_eq!(login(s.port, "no").0, 403);
+        }
+        assert_eq!(login(s.port, &new.pin).0, 429, "has to wait");
+        assert_eq!(get(s.port, "/state", Some(&new)).0, 200, "who is in stays in");
+    }
+
+    #[test]
+    fn sends_the_latest_picture_in_a_handy_size() {
+        let access = Access::new();
+        let s = server(&access);
+        let live = Arc::new(Shared::default());
+        s.publish(&Value::Null, Some(live.clone()));
+        for (id, size, sent) in [(1, [60, 40], (60, 40)), (2, [1080, 4320], (540, 2160))] {
+            let view = Arc::new(ColorImage::new(size, egui::Color32::from_rgb(200, 100, 50)));
+            *lock(&live.latest) = Some(Latest { id, view, stacked: true, at: Instant::now() });
+            let (status, state) = get(s.port, "/state", Some(&access));
+            let state: Value = serde_json::from_slice(&state).unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(state["picture"], json!({"id": id, "stacked": true, "age": 0}));
+            let (_, jpeg) = get(s.port, &format!("/image?id={id}"), Some(&access));
+            let image = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+            assert_eq!(image.dimensions(), sent);
+            assert!(image
+                .get_pixel(20, 20)
+                .0
+                .iter()
+                .zip([200, 100, 50])
+                .all(|(a, b)| a.abs_diff(b) < 6));
+        }
+    }
+
+    #[test]
+    fn stops_when_dropped() {
+        let s = server(&Access::new());
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, s.port));
+        drop(s);
+        let started = Instant::now();
+        while std::net::TcpListener::bind(at).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(5), "the port is still in use");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

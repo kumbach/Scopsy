@@ -38,6 +38,18 @@ Right-click a target to edit its name, position and notes, or to remove it.
 **New Plan** starts another one; earlier plans stay in the **Select Plan** list.
 The pencil renames the current one. Not yet tried with a real telescope.
 
+## Watching from a phone
+
+Switch on **File / Preferences... / Let phones on this network watch**, open the address
+shown there in the phone's browser, and enter the PIN. The page shows the live view, the
+status and the log. It cannot control anything.
+
+- The computer has to stay on, with Scopsy running. Windows may ask to let Scopsy through
+  its firewall the first time: allow it on private networks.
+- The page is plain HTTP on port 8480. Use it on your own network, and do not forward the
+  port to the internet.
+- **New PIN** signs out every phone.
+
 ## Good to know
 
 - **STOP** ends a plan, slewing, focusing, alignment and stacking. Whether the firmware

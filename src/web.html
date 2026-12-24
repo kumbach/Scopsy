@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1b1b1b">
+<title>Scopsy</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: #1b1b1b; color: #d2d2d2; font: 16px/1.4 system-ui, sans-serif; }
+  main, header { max-width: 900px; margin: auto; padding: 10px 14px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  h1 { font-size: 18px; margin: 0; }
+  small, .dim, dt { color: #969696; font-size: 13px; }
+  #warning { background: #5a4310; color: #f0cf7a; padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; }
+  #view { position: relative; background: #141414; border-radius: 6px; overflow: hidden; min-height: 160px;
+          display: flex; align-items: center; justify-content: center; }
+  #picture { display: block; max-width: 100%; max-height: 78vh; }
+  #overlay { position: absolute; top: 8px; right: 8px; margin: 0; padding: 6px 8px; border-radius: 4px;
+             background: rgba(0, 0, 0, .6); color: #fff; font: 13px/1.35 ui-monospace, monospace; }
+  #age { white-space: nowrap; }
+  #caption { display: flex; justify-content: space-between; gap: 12px; margin: 6px 0 12px; }
+  dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 10px; margin: 0 0 14px;
+       background: #282828; border-radius: 6px; padding: 12px; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  #log { font-size: 13px; padding: 8px 0; }
+  #log span { color: #969696; margin-right: 8px; }
+  a { color: #969696; }
+  form { max-width: 280px; margin: 18vh auto 0; padding: 0 14px; text-align: center; }
+  input, button { width: 100%; font-size: 20px; padding: 10px; margin-top: 12px; border-radius: 6px; border: 0; }
+  input { background: #101010; color: #fff; text-align: center; letter-spacing: 4px; }
+  button { background: #1f5fb4; color: #fff; }
+  #refused { color: #ff6e6e; min-height: 1.4em; margin-top: 10px; }
+</style>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>Scopsy</h1>
+  <label for="pin" class="dim">The PIN is in Scopsy under File / Preferences...</label>
+  <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6" required>
+  <button>Open</button>
+  <div id="refused" role="alert"></div>
+</form>
+<div id="app" hidden>
+  <header><h1 id="name"></h1><small id="model"></small></header>
+  <main>
+    <div id="warning" role="status" hidden></div>
+    <div id="view"><img id="picture" alt="Live view" hidden><span id="none" class="dim">No image yet</span>
+      <pre id="overlay" hidden></pre></div>
+    <div id="caption" class="dim"><span id="progress"></span><span id="age"></span></div>
+    <dl id="readings"></dl>
+    <dl id="details"></dl>
+    <details><summary>Log</summary><div id="log"></div></details>
+    <p><small>Weather data by <a href="https://open-meteo.com/">Open-Meteo.com</a></small></p>
+  </main>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let timer, failures = 0, shown = null, loading = false;
+
+function make(tag, text, color) {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  if (color) e.style.color = color;
+  return e;
+}
+function list(id, rows) {
+  $(id).replaceChildren(...rows.map(([label, value, color]) => {
+    const div = document.createElement("div");
+    div.append(make("dt", label), make("dd", value ?? "-", value ? color : "#969696"));
+    return div;
+  }));
+}
+function warn(text) { $("warning").textContent = text; $("warning").hidden = !text; }
+function ago(s) { return s < 60 ? s + " s ago" : Math.floor(s / 60) + " min ago"; }
+
+function showPicture(p) {
+  $("age").textContent = p ? (p.stacked ? "Stacked, " : "Single exposure, ") + ago(p.age) : "";
+  if (!p) {
+    shown = null;
+    $("picture").hidden = true;
+    $("none").hidden = false;
+  } else if (p.id !== shown && !loading) {
+    // Loaded aside, so that the old one stays until the new one is complete.
+    const next = new Image();
+    loading = true;
+    next.onload = () => {
+      loading = false;
+      shown = p.id;
+      $("picture").src = next.src;
+      $("picture").hidden = false;
+      $("none").hidden = true;
+    };
+    next.onerror = () => { loading = false; };
+    next.src = "/image?id=" + p.id;
+  }
+}
+function show({ age, picture, state: s }) {
+  $("name").textContent = s.name ?? "Scopsy";
+  $("model").textContent = s.name ? s.model ?? "" : "";
+  $("overlay").textContent = s.overlay ?? "";
+  $("overlay").hidden = !s.overlay;
+  $("progress").textContent = s.progress ?? "";
+  list("readings", s.readings);
+  list("details", s.details);
+  $("log").replaceChildren(...s.log.map(([time, text, color]) => {
+    const line = make("div", text, color);
+    line.prepend(make("span", time));
+    return line;
+  }));
+  showPicture(picture);
+  warn(age > 20 ? "Scopsy last updated these values " + ago(age) + "." : s.problem ?? "");
+}
+async function poll() {
+  clearTimeout(timer);
+  try {
+    const r = await fetch("/state", { signal: AbortSignal.timeout(8000) });
+    if (r.status === 401) {
+      $("app").hidden = true;
+      $("login").hidden = false;
+      return;
+    }
+    if (!r.ok) throw new Error(r.status);
+    show(await r.json());
+    failures = 0;
+    $("login").hidden = true;
+    $("app").hidden = false;
+  } catch (e) {
+    if (++failures > 1) {
+      $("app").hidden = false;
+      warn("Cannot reach Scopsy. What you see may be out of date.");
+    }
+  }
+  if (!document.hidden) timer = setTimeout(poll, 2000);
+}
+$("login").onsubmit = async e => {
+  e.preventDefault();
+  try {
+    const r = await fetch("/login", { method: "POST", body: $("pin").value.trim() });
+    $("refused").textContent = r.ok ? "" : r.status === 429 ? "Too many wrong PINs. Wait a minute." : "Wrong PIN";
+    $("pin").value = "";
+    if (r.ok) poll();
+  } catch (e) {
+    $("refused").textContent = "Cannot reach Scopsy";
+  }
+};
+document.addEventListener("visibilitychange", () => { if (!document.hidden && $("login").hidden) poll(); });
+poll();
+</script>
+</body>
+</html>

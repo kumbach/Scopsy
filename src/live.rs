@@ -1,10 +1,10 @@
 //! Turns the telescope's image stream into pictures egui can show.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage};
 use seestar::stream::{Frame, Image, ImageStream, Pixels};
@@ -14,12 +14,22 @@ use seestar::Camera;
 #[derive(Default)]
 pub struct Shared {
     pub picture: Mutex<Option<Picture>>,
+    /// Stays, for the web page, when the window takes the picture.
+    pub latest: Mutex<Option<Latest>>,
     /// Once a stack exists, single exposures are ignored until this is reset.
     stacked: AtomicBool,
 }
 
+pub struct Latest {
+    /// Different for every picture since the app started.
+    pub id: u64,
+    pub view: Arc<ColorImage>,
+    pub stacked: bool,
+    pub at: Instant,
+}
+
 pub struct Picture {
-    pub view: ColorImage,
+    pub view: Arc<ColorImage>,
     pub stacked: bool,
     /// Full data for saving.
     pub image: Image,
@@ -49,6 +59,13 @@ impl Live {
                 let (out, ctx, pattern) = (shared_state.clone(), ctx.clone(), pattern.clone());
                 let stream = ImageStream::start(ip, camera, move |frame| {
                     if let Some(picture) = decode(&frame, &out, &pattern) {
+                        static PICTURES: AtomicU64 = AtomicU64::new(1);
+                        *lock(&out.latest) = Some(Latest {
+                            id: PICTURES.fetch_add(1, Ordering::Relaxed),
+                            view: picture.view.clone(),
+                            stacked: picture.stacked,
+                            at: Instant::now(),
+                        });
                         *lock(&out.picture) = Some(picture);
                         ctx.request_repaint();
                     }
@@ -101,7 +118,7 @@ fn decode(frame: &Frame, shared: &Shared, pattern: &str) -> Option<Picture> {
     let image = frame.decode().ok()?;
     let colour = image.debayer(pattern).map(neutral_background);
     let shown = colour.as_ref().unwrap_or(&image);
-    let view = ColorImage::from_rgb([shown.width, shown.height], &shown.to_rgb8());
+    let view = Arc::new(ColorImage::from_rgb([shown.width, shown.height], &shown.to_rgb8()));
     if stacked {
         shared.stacked.store(true, Ordering::Release);
     }

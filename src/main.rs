@@ -10,6 +10,7 @@ mod store;
 mod style;
 mod tonight;
 mod weather;
+mod web;
 
 use std::path::PathBuf;
 
