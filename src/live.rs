@@ -7,8 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage};
-use seestar::stream::{Frame, Image, ImageStream, Pixels};
+use seestar::stars::{measure_exposure, Measurement};
+use seestar::stream::{Frame, FrameKind, Image, ImageStream, Pixels};
 use seestar::Camera;
+
+/// How soon to try again when no stars could be measured, or when an exposure
+/// that was asked for has not come.
+const RETRY: Duration = Duration::from_secs(60);
 
 /// Holds only the newest picture, so a slow screen never builds a queue.
 #[derive(Default)]
@@ -18,6 +23,28 @@ pub struct Shared {
     pub latest: Mutex<Option<Latest>>,
     /// Once a stack exists, single exposures are ignored until this is reset.
     stacked: AtomicBool,
+    /// Measure the stars in single exposures this often, also while a stack is
+    /// shown. Each one is about 16 MB, so do not ask for too many.
+    pub measure_every: Mutex<Option<Duration>>,
+    /// The newest measurement, until the window takes it.
+    pub measurement: Mutex<Option<(Instant, Measurement)>>,
+    /// When stars were last measured, and whether that worked.
+    measured: Mutex<Option<(Instant, bool)>>,
+}
+
+impl Shared {
+    fn measure_now(&self) -> bool {
+        let Some(every) = *lock(&self.measure_every) else { return false };
+        lock(&self.measured).is_none_or(|(at, worked)| {
+            at.elapsed() >= if worked { every } else { every.min(RETRY) }
+        })
+    }
+
+    /// For a new stack: do not wait with the first measurement.
+    pub fn measure_soon(&self) {
+        *lock(&self.measured) = None;
+        *lock(&self.measurement) = None;
+    }
 }
 
 pub struct Latest {
@@ -58,6 +85,15 @@ impl Live {
             while !stopped.load(Ordering::Acquire) {
                 let (out, ctx, pattern) = (shared_state.clone(), ctx.clone(), pattern.clone());
                 let stream = ImageStream::start(ip, camera, move |frame| {
+                    if frame.kind == FrameKind::Preview && out.measure_now() {
+                        let new = frame.decode().ok().and_then(|i| measure_exposure(&i));
+                        let stars = new.is_some_and(|m| m.stars.is_some());
+                        *lock(&out.measured) = Some((Instant::now(), stars));
+                        if let Some(new) = new {
+                            *lock(&out.measurement) = Some((Instant::now(), new));
+                            ctx.request_repaint();
+                        }
+                    }
                     if let Some(picture) = decode(&frame, &out, &pattern) {
                         static PICTURES: AtomicU64 = AtomicU64::new(1);
                         *lock(&out.latest) = Some(Latest {
@@ -72,6 +108,7 @@ impl Live {
                 });
                 if let Ok(stream) = stream {
                     let mut tick = 0;
+                    let mut asked: Option<Instant> = None;
                     while stream.is_running() && !stopped.load(Ordering::Acquire) {
                         // Every 5 seconds, ask for the stack or, until there is
                         // one, for the latest exposure. A raw stack can take
@@ -81,8 +118,13 @@ impl Live {
                         }
                         if tick == 0 {
                             let _ = stream.request_stacked();
-                            if !shared_state.stacked.load(Ordering::Acquire) {
+                            // Do not ask twice for the same measurement.
+                            let measure = shared_state.measure_now()
+                                && asked
+                                    .is_none_or(|t| t.elapsed() >= RETRY.min(every(&shared_state)));
+                            if !shared_state.stacked.load(Ordering::Acquire) || measure {
                                 let _ = stream.request_current();
+                                asked = Some(Instant::now());
                             }
                         }
                         tick += 1;
@@ -104,6 +146,10 @@ impl Live {
     pub fn reset(&self) {
         self.shared.stacked.store(false, Ordering::Release);
     }
+}
+
+fn every(shared: &Shared) -> Duration {
+    lock(&shared.measure_every).unwrap_or(RETRY)
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -148,6 +194,24 @@ fn neutral_background(mut image: Image) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stars_are_measured_as_often_as_wanted() {
+        let shared = Shared::default();
+        assert!(!shared.measure_now(), "not unless asked to");
+        *lock(&shared.measure_every) = Some(Duration::from_secs(600));
+        assert!(shared.measure_now(), "the first one at once");
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        for (seconds, worked, due) in
+            [(590, true, false), (610, true, true), (50, false, false), (70, false, true)]
+        {
+            *lock(&shared.measured) = Some((ago(seconds), worked));
+            assert_eq!(shared.measure_now(), due, "{seconds} {worked}");
+        }
+        *lock(&shared.measured) = Some((ago(1), true));
+        shared.measure_soon();
+        assert!(shared.measure_now());
+    }
 
     #[test]
     fn background_becomes_grey() {

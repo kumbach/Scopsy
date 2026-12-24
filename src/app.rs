@@ -19,8 +19,9 @@ use crate::live::{lock, Live, Picture};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::store;
-use crate::style::{self, header, primary, row, BLUE, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED};
+use crate::style::{self, header, primary, Icon, BLUE, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED};
 use crate::tonight::{self, Tonight};
+use crate::tracking::{self, Tracking};
 use crate::weather::Reports;
 use crate::web::{self, Access};
 
@@ -51,6 +52,7 @@ struct Preferences {
     /// The live preview's stacked images: raw, or else JPEG. `None` until the
     /// telescope has told.
     raw_images: Option<bool>,
+    star_minutes: Option<u64>,
     phone: Option<Phone>,
 }
 
@@ -154,11 +156,17 @@ pub struct App {
     /// Looking up a target for the Tonight list.
     finding: bool,
     live: Option<Live>,
+    tracking: Tracking,
+    /// Minutes between two measurements of the stars.
+    star_minutes: u64,
     live_on: bool,
     pattern: String,
     texture: Option<egui::TextureHandle>,
     image: Option<(Image, bool)>,
+    /// Relative to the size at which the whole image fits.
     zoom: f32,
+    /// Keep the image covering the view, also when the view changes its size.
+    fill: bool,
     offset: Vec2,
 
     folders: Option<Vec<(String, u64)>>,
@@ -221,11 +229,17 @@ impl App {
             save_problem: None,
             finding: false,
             live: None,
+            tracking: Tracking::default(),
+            star_minutes: saved("star_minutes")
+                .and_then(|v| v.parse().ok())
+                .filter(|m| tracking::MINUTES.contains(m))
+                .unwrap_or(tracking::DEFAULT_MINUTES),
             live_on: true,
             pattern: "GR".into(),
             texture: None,
             image: None,
             zoom: 1.0,
+            fill: false,
             offset: Vec2::ZERO,
             folders: None,
             folder: None,
@@ -279,11 +293,6 @@ impl App {
             _ => None,
         };
         let readings = self.readings().map(|(label, value, c)| json!([label, value, color(c)]));
-        // The others are among the readings.
-        let details = self.details().into_iter();
-        let details = details.filter(|d| !["Activity", "Mount", "Battery"].contains(&d.0));
-        let details =
-            details.chain([("Frames", self.frames()), ("Integration", self.integration())]);
         let log = self.log.iter().rev().take(50);
         json!({
             "name": online.then(|| device.name.as_deref().unwrap_or(model)),
@@ -292,7 +301,7 @@ impl App {
             "progress": progress,
             "problem": problem,
             "readings": readings,
-            "details": details.collect::<Vec<_>>(),
+            "details": self.details(),
             "log": log.map(|(time, c, text)| json!([time, text, color(*c)])).collect::<Vec<_>>(),
         })
     }
@@ -368,6 +377,7 @@ impl App {
         self.next_id += 1; // whatever is still in flight is now out of date
         self.link = Link::Offline;
         self.live = None;
+        self.tracking = Tracking::default();
         self.status = Status::default();
         self.reconnecting = false;
         self.operation = None;
@@ -1024,8 +1034,8 @@ impl App {
     fn focus_section(&mut self, ui: &mut egui::Ui) {
         header(ui, "Focus and dew", |_| {});
         let position = self.status.focus_position;
-        ui.add_enabled_ui(self.idle(), |ui| {
-            ui.horizontal(|ui| {
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.idle(), |ui| {
                 if ui.button("Autofocus").clicked() {
                     self.operate("Autofocus", |s, e| s.autofocus(e));
                 }
@@ -1039,6 +1049,9 @@ impl App {
                     }
                 }
             });
+            // Not greyed out with the buttons: it is for reading.
+            let text = position.map_or("-".into(), |p| p.to_string());
+            ui.label(text).on_hover_text("Focus position");
         });
         let mut heater = self.heater.unwrap_or(false);
         if ui.checkbox(&mut heater, "Dew heater").changed() {
@@ -1197,25 +1210,45 @@ impl App {
         Some(format!("{}h {:02}m", minutes / 60, minutes % 60))
     }
 
-    fn details(&self) -> [(&'static str, Option<String>); 6] {
+    /// For the phone page, besides the readings.
+    fn details(&self) -> [(&'static str, Option<String>); 5] {
         let s = &self.status;
         [
-            ("Activity", self.activity()),
             ("Target", s.target_name.clone()),
-            ("Mount", s.eq_mode.map(|eq| mode_name(eq).into())),
             ("Gain", s.gain.map(|v| format!("{v:.0}"))),
             ("Focus", s.focus_position.map(|v| v.to_string())),
-            ("Battery", s.battery_percent.map(|v| format!("{v:.0}%"))),
+            ("Frames", self.frames()),
+            ("Integration", self.integration()),
         ]
     }
 
-    fn right_panel(&mut self, ui: &mut egui::Ui) {
-        header(ui, "Status", |_| {});
-        egui::Grid::new("status").num_columns(2).striped(true).min_col_width(90.0).show(ui, |ui| {
-            for (label, value) in self.details() {
-                row(ui, label, value);
+    /// Collect the measurements, whichever screen is shown.
+    fn track(&mut self) {
+        let stacking = self.stacking();
+        let s = &self.status;
+        let new = stacking
+            && self.tracking.stack(s.target_name.as_deref(), s.stacked_frames.unwrap_or(0));
+        if let Some(live) = &self.live {
+            let measure = stacking && live.camera == Camera::Tele && self.star_minutes > 0;
+            // Tests cannot wait for minutes.
+            let every = Duration::from_secs(if cfg!(test) { 3 } else { self.star_minutes * 60 });
+            *lock(&live.shared.measure_every) = measure.then_some(every);
+            if new {
+                live.shared.measure_soon();
             }
-        });
+            let new = lock(&live.shared.measurement).take();
+            if let (true, Some((at, measurement))) = (measure, new) {
+                self.tracking.add(at, measurement);
+            }
+        }
+    }
+
+    fn trend(&self, ui: &mut egui::Ui) {
+        let every = Duration::from_secs(self.star_minutes * 60);
+        let paused = self.live.as_ref().is_none_or(|l| l.camera != Camera::Tele);
+        let note = paused.then_some("Paused: choose Telescope under Camera to measure");
+        self.tracking.show(ui, every, note);
+        ui.ctx().request_repaint_after(Duration::from_secs(30));
     }
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
@@ -1338,9 +1371,12 @@ impl App {
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         ui.painter().rect_filled(rect, 0.0, IMAGE_BG);
-        if let Some(tex) = &self.texture {
-            let size = tex.size_vec2();
-            let fit = (rect.width() / size.x).min(rect.height() / size.y);
+        if let Some((tex, size)) = self.texture.as_ref().map(|t| (t.id(), t.size_vec2())) {
+            let (across, down) = (rect.width() / size.x, rect.height() / size.y);
+            let fit = across.min(down);
+            if self.fill {
+                self.zoom = across.max(down) / fit;
+            }
             // Wheel zooms around the pointer, drag pans, double-click resets.
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if let (true, Some(p)) = (scroll != 0.0, resp.hover_pos()) {
@@ -1348,16 +1384,16 @@ impl App {
                 let centre = rect.center() + self.offset;
                 self.offset = p - (p - centre) * (zoom / self.zoom) - rect.center();
                 self.zoom = zoom;
+                self.fill = false;
             }
             self.offset += resp.drag_delta();
             if resp.double_clicked() {
-                self.zoom = 1.0;
-                self.offset = Vec2::ZERO;
+                self.show_all(false);
             }
             let area =
                 egui::Rect::from_center_size(rect.center() + self.offset, size * fit * self.zoom);
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter_at(rect).image(tex.id(), area, uv, Color32::WHITE);
+            ui.painter_at(rect).image(tex, area, uv, Color32::WHITE);
         } else {
             let text = match (&self.link, self.live_on) {
                 (Link::Online(_), true) => "No image yet. Go to a target or start the camera.",
@@ -1374,13 +1410,22 @@ impl App {
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Reset view").clicked() {
-                    self.zoom = 1.0;
-                    self.offset = Vec2::ZERO;
+                for (icon, fill) in [(Icon::Fit, false), (Icon::Fill, true)] {
+                    if style::icon_button(ui, icon).clicked() {
+                        self.show_all(fill);
+                        ui.ctx().request_repaint();
+                    }
                 }
             });
         });
         self.target_label(ui, rect);
+    }
+
+    /// Centre the image, as large as fits or, to `fill` the view, larger.
+    fn show_all(&mut self, fill: bool) {
+        self.fill = fill;
+        self.zoom = 1.0;
+        self.offset = Vec2::ZERO;
     }
 
     fn files_tab(&mut self, ui: &mut egui::Ui) {
@@ -1654,13 +1699,14 @@ impl App {
         let Some(mut prefs) = self.preferences.take() else { return };
         let current = self.session().and(self.status.raw_images);
         prefs.raw_images = prefs.raw_images.or(current);
+        let star_minutes = prefs.star_minutes.get_or_insert(self.star_minutes);
         let phone = prefs.phone.get_or_insert_with(|| Phone {
             on: self.web_on,
             access: self.access.clone(),
             address: self.web_address(self.web.as_ref().map_or(web::PORT, |w| w.port)),
         });
         let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, egui::vec2(420.0, 300.0), "Preferences", |ui| {
+        style::dialog(ctx, below_menu, egui::vec2(420.0, 370.0), "Preferences", |ui| {
             ui.add_enabled_ui(current.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Live Preview");
@@ -1682,6 +1728,26 @@ impl App {
                      each, and may take half a minute over Wi-Fi."
                 }
             };
+            ui.label(RichText::new(text).size(12.0).color(DIM));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let name = |m: u64| match m {
+                    0 => "Off".into(),
+                    1 => "1 minute".into(),
+                    _ => format!("{m} minutes"),
+                };
+                ui.label("Measure stars and luminance every");
+                ui.add_space(4.0);
+                egui::ComboBox::from_id_salt("star_minutes")
+                    .selected_text(name(*star_minutes))
+                    .show_ui(ui, |ui| {
+                        for m in tracking::MINUTES {
+                            ui.selectable_value(star_minutes, m, name(m));
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+            let text = "Shown as a trend while stacking. Each time takes about 16 MB over Wi-Fi.";
             ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(14.0);
             ui.checkbox(&mut phone.on, "Let phones on this network watch");
@@ -1719,6 +1785,7 @@ impl App {
             let done = if raw { "FIT (raw)" } else { "JPG" };
             self.quick("Live preview format", done, move |s| s.set_raw_images(raw));
         }
+        self.star_minutes = prefs.star_minutes.unwrap_or(self.star_minutes);
         let Some(phone) = prefs.phone else { return };
         self.access = phone.access;
         self.web_on = phone.on;
@@ -1829,6 +1896,7 @@ impl eframe::App for App {
         storage.set_string("ra", self.ra.clone());
         storage.set_string("dec", self.dec.clone());
         storage.set_string("show_log", self.show_log.to_string());
+        storage.set_string("star_minutes", self.star_minutes.to_string());
         storage.set_string("web", self.web_on.to_string());
         storage.set_string("web_access", self.access.settings());
         let problem = self.tonight.write_files().err();
@@ -1843,6 +1911,7 @@ impl eframe::App for App {
 impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         self.receive();
+        self.track();
         self.update_title(ctx);
         if let Some(web) = &self.web {
             web.publish(&self.web_state(), self.live.as_ref().map(|l| l.shared.clone()));
@@ -1914,15 +1983,14 @@ impl App {
                     block(ui);
                     self.left_panel(ui);
                 });
-            egui::SidePanel::right("status")
-                .resizable(true)
-                .default_width(290.0)
-                .frame(style::panel_frame(ctx))
-                .show(ctx, |ui| {
+            // After the side panel, so that they are beside it, and from the
+            // bottom up.
+            if self.stacking() && self.star_minutes > 0 {
+                egui::TopBottomPanel::bottom("trend").frame(frame).show(ctx, |ui| {
                     block(ui);
-                    self.right_panel(ui);
+                    self.trend(ui);
                 });
-            // After the side panels, so that it is between them.
+            }
             egui::TopBottomPanel::bottom("image_bar").frame(frame).show(ctx, |ui| {
                 block(ui);
                 self.image_bar(ui);
@@ -2053,12 +2121,53 @@ mod tests {
         ];
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
-        assert!(at[0].y < b.find("Status").unwrap().y);
+        assert!(at[0].y < b.find("Target").unwrap().y);
         b.click("Files");
         assert!(b.find("Scope temp").is_none());
-        for panel in ["Target", "Capture", "Mount", "Focus and dew", "Status"] {
+        for panel in ["Target", "Capture", "Mount", "Focus and dew"] {
             assert!(b.find(panel).is_none(), "{panel}");
         }
+    }
+
+    #[test]
+    fn the_image_fits_or_fills_the_view() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.status.focus_position = Some(1580);
+        let image = egui::ColorImage::new([108, 192], Color32::WHITE);
+        b.app.texture = Some(b.ctx.load_texture("test", image, Default::default()));
+        let texture = b.app.texture.as_ref().unwrap().id();
+        // Where the image is, and the part of the window it may be drawn in.
+        let area = |b: &mut Bench| {
+            let shapes = b.frame(vec![]).shapes;
+            let mut found = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == texture => {
+                    Some((m.calc_bounds(), s.clip_rect))
+                }
+                egui::Shape::Rect(r) if r.fill_texture_id == texture => Some((r.rect, s.clip_rect)),
+                _ => None,
+            });
+            found.next().expect("an image")
+        };
+        let press = |b: &mut Bench, x: f32| {
+            let (_, view) = area(b);
+            let at = view.min + egui::vec2(x, 20.0);
+            b.drag(at, at);
+        };
+        area(&mut b);
+        assert!(b.find("1580").unwrap().x < 310.0);
+        press(&mut b, 52.0);
+        let (image, view) = area(&mut b);
+        assert!((image.width() - view.width()).abs() < 1.0, "{image:?} {view:?}");
+        assert!(image.height() > view.height() && (image.center() - view.center()).length() < 1.0);
+        // The trend makes the view smaller, but not the image narrower.
+        b.app.status.stage = Some("Stack".into());
+        b.frame(vec![]);
+        let (image, less) = area(&mut b);
+        assert!(less.height() < view.height() && (image.width() - less.width()).abs() < 1.0);
+        press(&mut b, 20.0);
+        let (image, view) = area(&mut b);
+        assert!((image.height() - view.height()).abs() < 1.0 && image.width() < view.width());
     }
 
     #[test]
@@ -2115,6 +2224,38 @@ mod tests {
         let tiny = Rect::from_min_size(Pos2::ZERO, egui::vec2(64.0, 64.0));
         let input = RawInput { screen_rect: Some(tiny), ..Default::default() };
         drop(ctx.run(input, |ctx| app.draw(ctx)));
+    }
+
+    #[test]
+    fn the_time_between_star_measurements_is_a_preference() {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        assert_eq!(b.app.star_minutes, 2);
+        let mut shown = "2 minutes".to_owned();
+        for (choice, button, kept) in
+            [("10 minutes", "Cancel", 2), ("1 minute", "Save", 1), ("15 minutes", "Save", 15)]
+        {
+            b.click("File");
+            b.click("Preferences...");
+            b.click(&shown);
+            for m in ["Off", "1 minute", "2 minutes", "5 minutes", "10 minutes", "15 minutes"] {
+                assert!(b.find(m).is_some(), "{m}");
+            }
+            b.click(choice);
+            b.click(button);
+            assert_eq!(b.app.star_minutes, kept);
+            if button == "Save" {
+                shown = choice.into();
+            }
+        }
+        let mut settings = Settings::default();
+        b.app.save(&mut settings);
+        assert_eq!(App::new(&b.ctx, Some(&settings), None).star_minutes, 15);
+        for (saved, used) in [("0", 0), ("3", 2), ("", 2)] {
+            settings.0.insert("star_minutes".into(), saved.into());
+            assert_eq!(App::new(&b.ctx, Some(&settings), None).star_minutes, used);
+        }
     }
 
     #[test]
@@ -2188,6 +2329,15 @@ mod tests {
             })
         };
         b.wait("a JPEG stack", |a| shows(a, false) && a.status.raw_images == Some(false));
+        // The stars are measured all the same, and swell in the simulator.
+        b.wait("star sizes", |a| a.tracking.count() > 2);
+        assert!(shows(&b.app, false), "the stack stays on screen");
+        b.frame(vec![]);
+        for text in ["Star size", "Luminance", "Start", "0%"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        let [stars, luminance] = b.app.tracking.latest().map(Option::unwrap);
+        assert!(stars > 0.0 && stars < 40.0 && luminance > 0.0, "{stars} {luminance}");
         assert_eq!(b.app.status.filter, Some(Filter::Narrowband));
         // Works while stacking, and leaves the mount alone.
         for (name, raw) in [("FIT (raw)", true), ("JPG", false)] {
@@ -2265,6 +2415,20 @@ mod tests {
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.frame(vec![]);
         assert!(b.find("Filter").is_some(), "always there");
+        assert!(b.find("Status").is_none());
+        assert!(b.find("Luminance").is_none(), "only while stacking");
+        b.app.status.stage = Some("Stack".into());
+        for (minutes, shown) in [(0, false), (2, true)] {
+            b.app.star_minutes = minutes;
+            b.frame(vec![]);
+            b.frame(vec![]);
+            for text in ["Star size", "Luminance"] {
+                let at = b.find(text);
+                assert_eq!(at.is_some(), shown);
+                let bar = b.find("Filter").unwrap();
+                assert!(at.is_none_or(|p| p.y > bar.y + 100.0 && p.x > 310.0), "{at:?} {bar:?}");
+            }
+        }
         assert_eq!(b.app.overlay(), None);
         b.app.status = Status {
             ra: Some(5.5),
@@ -2288,8 +2452,8 @@ mod tests {
                 let at = [name, shown[0], shown[1], "12 stacked, 1 dropped", "1h 20m"]
                     .map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
                 assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0));
-                // Between the side panels, above the log.
-                assert!(at[0].x > 310.0 && at[4].x < 1110.0 && at[0].y > 600.0, "{at:?}");
+                // Beside the controls, above the log.
+                assert!(at[0].x > 310.0 && at[4].x > 1110.0 && at[0].y > 600.0, "{at:?}");
                 assert!(at[0].y < b.find("Log").unwrap().y);
                 assert!(hidden.iter().all(|text| b.find(text).is_none()));
             }
@@ -2307,7 +2471,7 @@ mod tests {
         // The target is on the image, top and centre, and larger than the rest.
         let target = texts.iter().filter(|(g, _)| g.text() == "NGC 7000").map(|t| t.1);
         let target = target.max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
-        assert!((target.center().x - 710.0).abs() < 6.0 && target.top() < 130.0, "{target:?}");
+        assert!((target.center().x - 855.0).abs() < 6.0 && target.top() < 130.0, "{target:?}");
         assert!(target.height() > 15.0, "{target:?}");
         let camera = ["Camera", "Telescope", "Wide", "Off", "Save image..."];
         assert!(camera.iter().all(|text| b.find(text).unwrap().x < 310.0));

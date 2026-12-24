@@ -1059,7 +1059,9 @@ impl Tonight {
         let tip = "Click a target to trace it on the chart. Drag it onto the chart to schedule \
                    it. Right-click to edit or remove it.";
         ui.label(RichText::new(tip).size(12.0).color(DIM));
-        ui.add_space(10.0);
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
         ui.label(RichText::new("Observing site").strong());
         let mut changed = false;
         egui::Grid::new("site_grid").num_columns(2).show(ui, |ui| {

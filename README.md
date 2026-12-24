@@ -52,6 +52,12 @@ status and the log. It cannot control anything.
 
 ## Good to know
 
+- The trend below the image in **Live View** shows how the size of the stars and the
+  luminance develop during a stack, in percent of change since its start. They are measured
+  in a single exposure every 2 minutes, or as often as **File / Preferences...** says, which
+  can also switch it off. Each takes about 16 MB over Wi-Fi. Luminance is the mean of all
+  pixels: it rises with moonlight, dawn or lit clouds. The star size is the half-flux diameter in
+  pixels of the sensor. Growing stars mean that focus, tracking or the air got worse.
 - **STOP** ends a plan, slewing, focusing, alignment and stacking. Whether the firmware
   lets it interrupt opening or parking the arm is not known.
 - Moving and focusing are locked while stacking. Stop stacking first.

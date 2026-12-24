@@ -7,7 +7,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 - `src/app.rs` window and state, `session.rs` connection threads and messages,
   `live.rs` image stream, `sky.rs` coordinates, Sun and Moon, `style.rs` look,
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
-  `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
+  `tracking.rs` the trend of star size and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
   `web.rs` and `web.html` the page for phones (view only, behind a PIN, off by default)
 - `seestar/` control library, a port of seestarpy (GPL-3.0-only, so the app is too;
   don't copy this code into MIT-licensed Fitsy)

@@ -445,14 +445,18 @@ fn images(s: TcpStream, scope: &Shared) {
         let (kind, payload) = match stage {
             None => return, // the real one hangs up too when it has no view
             Some("Stack") if stacked && depth > 0 => {
-                let pixels = stars(depth as f64, true);
+                let pixels = stars(depth as f64, 1.0, true);
                 if raw {
                     (5, pixels)
                 } else {
                     (4, jpeg(&pixels))
                 }
             }
-            Some("ContinuousExposure" | "Stack") if !stacked => (1, stars(1.0, false)),
+            // The stars swell slowly, as if the focus drifted, and the sky
+            // gets brighter.
+            Some("ContinuousExposure" | "Stack") if !stacked => {
+                (1, stars(1.0, 1.0 + 0.015 * depth.min(60) as f64, false))
+            }
             _ => (0, Vec::new()),
         };
         let mut header = [0u8; 80];
@@ -486,7 +490,7 @@ fn jpeg(rgb16: &[u8]) -> Vec<u8> {
 }
 
 /// A star field with a nebula. Noise falls as `depth` grows.
-fn stars(depth: f64, rgb: bool) -> Vec<u8> {
+fn stars(depth: f64, width: f64, rgb: bool) -> Vec<u8> {
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut random = move || {
         seed ^= seed << 13;
@@ -495,12 +499,13 @@ fn stars(depth: f64, rgb: bool) -> Vec<u8> {
         (seed >> 11) as f64 / (1u64 << 53) as f64
     };
     let mut img = vec![[0f64; 3]; W * H];
+    let sky = 1100.0 + 1500.0 * (width - 1.0);
     for (i, px) in img.iter_mut().enumerate() {
         let (x, y) = ((i % W) as f64 / W as f64 - 0.5, (i / W) as f64 / W as f64 - 0.9);
         let r = x.hypot(y * 0.8) * 4.0;
         let swirl = 1.0 + 0.5 * (x * 17.0 + (y * 11.0).sin() * 2.0).sin();
         let glow = 420.0 * swirl * (-r * r).exp();
-        *px = [1100.0 + glow, 1100.0 + glow * 0.35, 1100.0 + glow * 0.5];
+        *px = [sky + glow, sky + glow * 0.35, sky + glow * 0.5];
     }
     for _ in 0..400 {
         let (cx, cy) = (random() * W as f64, random() * H as f64);
@@ -508,7 +513,7 @@ fn stars(depth: f64, rgb: bool) -> Vec<u8> {
         for y in (cy as usize).saturating_sub(9)..(cy as usize + 9).min(H) {
             for x in (cx as usize).saturating_sub(9)..(cx as usize + 9).min(W) {
                 let d2 = (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2);
-                let v = peak * (-d2 / 5.0).exp();
+                let v = peak * (-d2 / (5.0 * width * width)).exp();
                 let px = &mut img[y * W + x];
                 px[0] += v * (0.7 + 0.3 * tint);
                 px[1] += v * 0.9;

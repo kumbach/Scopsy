@@ -1,0 +1,264 @@
+//! The trend below the live view: how the size of the stars and the luminance
+//! of the exposures develop during a stack.
+
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, RichText, Stroke};
+use seestar::stars::Measurement;
+
+use crate::style::{AMBER, DIM, PANEL_BG, PANEL_TEXT};
+
+/// Choices for the minutes between two measurements. 0 is off.
+pub const MINUTES: [u64; 6] = [0, 1, 2, 5, 10, 15];
+pub const DEFAULT_MINUTES: u64 = 2;
+
+/// Tell the lines apart also with a colour vision deficiency.
+const STARS: Color32 = Color32::from_rgb(0x33, 0x8c, 0xed);
+const LUMINANCE: Color32 = Color32::from_rgb(0xe7, 0x66, 0x24);
+/// The chart covers at least this change to either side, in percent, so that
+/// it does not make a drama of tiny ones.
+const LEAST_CHANGE: f64 = 10.0;
+
+#[derive(Default)]
+pub struct Tracking {
+    points: Vec<(Instant, Measurement)>,
+    target: Option<String>,
+    frames: i64,
+}
+
+impl Tracking {
+    /// Tell it about the stack in progress. A new one starts a new trend; an
+    /// interruption, such as for focusing, does not. Returns whether it is new.
+    pub fn stack(&mut self, target: Option<&str>, frames: i64) -> bool {
+        let new = target != self.target.as_deref() || frames < self.frames;
+        if new {
+            self.points.clear();
+        }
+        self.target = target.map(str::to_owned);
+        self.frames = frames;
+        new
+    }
+
+    pub fn add(&mut self, at: Instant, measurement: Measurement) {
+        self.points.push((at, measurement));
+    }
+
+    /// Both in percent of change since the first value: they have no scale in
+    /// common otherwise. Star sizes are missing where there were no stars.
+    fn changes(&self) -> [Vec<Option<f64>>; 2] {
+        let change = |value: fn(&Measurement) -> Option<f64>| {
+            let first = self.points.iter().find_map(|p| value(&p.1)).unwrap_or(1.0).max(0.01);
+            let values = self.points.iter().map(|p| value(&p.1));
+            values.map(|v| v.map(|v| (v / first - 1.0) * 100.0)).collect()
+        };
+        [change(|m| m.stars.map(|s| s.pixels)), change(|m| Some(m.luminance))]
+    }
+
+    /// The chart and its legend. Measurements come `every` so often; `note`
+    /// says why there are none.
+    pub fn show(&self, ui: &mut egui::Ui, every: Duration, note: Option<&str>) {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        self.chart(ui);
+        ui.horizontal(|ui| {
+            for (name, color) in [("Star size", STARS), ("Luminance", LUMINANCE)] {
+                let (key, _) = ui.allocate_exact_size(egui::vec2(18.0, 14.0), egui::Sense::hover());
+                ui.painter().hline(key.x_range(), key.center().y, Stroke::new(3.0_f32, color));
+                ui.label(RichText::new(name).size(12.0).color(PANEL_TEXT));
+                ui.add_space(12.0);
+            }
+            let quiet = |t: Instant| t.elapsed() > every * 2 + Duration::from_secs(30);
+            let last_stars = self.points.iter().rev().find(|p| p.1.stars.is_some());
+            let late = last_stars.filter(|p| quiet(p.0)).map(|p| p.0.elapsed().as_secs() / 60);
+            let late = late.map(|m| format!("No stars measured for {m} min"));
+            let (text, color) = match (note, &late) {
+                (Some(note), _) => (note, AMBER),
+                (_, Some(late)) => (late.as_str(), AMBER),
+                _ => ("Change since the start of the stack", DIM),
+            };
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate());
+        });
+    }
+
+    fn chart(&self, ui: &mut egui::Ui) {
+        let size = egui::vec2(ui.available_width(), 104.0);
+        let (area, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let plot = egui::Rect::from_min_max(
+            area.min + egui::vec2(40.0, 7.0),
+            area.max - egui::vec2(8.0, 18.0),
+        );
+        let painter = ui.painter_at(area);
+        let font = FontId::proportional(11.0);
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
+            let text = "Waiting for the first exposure to measure";
+            let font = FontId::proportional(13.0);
+            painter.text(area.center(), Align2::CENTER_CENTER, text, font, DIM);
+            return;
+        };
+        let changes = self.changes();
+        let range = scale(changes.iter().flatten().flatten().copied());
+        let total = last.0.duration_since(first.0).as_secs_f32().max(1.0);
+        let height = |change: f64| {
+            let y = (change - range.start) / (range.end - range.start);
+            plot.bottom() - y as f32 * plot.height()
+        };
+        let across = |at: Instant| {
+            plot.left() + at.duration_since(first.0).as_secs_f32() / total * plot.width()
+        };
+
+        for change in [range.start, range.end] {
+            painter.hline(
+                plot.x_range(),
+                height(change),
+                Stroke::new(1.0_f32, Color32::from_gray(62)),
+            );
+        }
+        // The values at the start, to compare with.
+        let ends = [plot.left(), plot.right()].map(|x| Pos2::new(x, height(0.0)));
+        let dashes = Stroke::new(1.0_f32, Color32::from_gray(110));
+        painter.extend(egui::Shape::dashed_line(&ends, dashes, 4.0, 4.0));
+        for change in [range.start, 0.0, range.end] {
+            // Not on top of one another.
+            if change == 0.0 || (height(change) - height(0.0)).abs() > 12.0 {
+                let at = Pos2::new(plot.left() - 6.0, height(change));
+                let text = percent(change);
+                painter.text(at, Align2::RIGHT_CENTER, text, font.clone(), DIM);
+            }
+        }
+        let below = plot.bottom() + 4.0;
+        let left = Pos2::new(plot.left(), below);
+        painter.text(left, Align2::LEFT_TOP, "Start", font.clone(), DIM);
+        if self.points.len() > 1 {
+            let right = Pos2::new(plot.right(), below);
+            painter.text(right, Align2::RIGHT_TOP, after(last.0 - first.0), font, DIM);
+        }
+
+        let near = response.hover_pos().and_then(|p| {
+            let distance = |i: &usize| (across(self.points[*i].0) - p.x).abs();
+            (0..self.points.len()).min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        });
+        if let Some(i) = near {
+            let x = across(self.points[i].0);
+            painter.vline(x, plot.y_range(), Stroke::new(1.0_f32, DIM));
+        }
+        let place = |i: usize, change: f64| Pos2::new(across(self.points[i].0), height(change));
+        let dot = |at: Pos2, color| {
+            painter.circle_filled(at, 6.0, PANEL_BG);
+            painter.circle_filled(at, 4.0, color);
+        };
+        // The stars last, on top.
+        let lines = changes.iter().zip([STARS, LUMINANCE]).rev();
+        for (line, color) in lines.clone() {
+            let points = line.iter().enumerate().map(|(i, c)| c.map(|c| place(i, c)));
+            let points: Vec<_> = points.collect();
+            for part in points.split(|p| p.is_none()) {
+                let part: Vec<_> = part.iter().copied().flatten().collect();
+                match part[..] {
+                    [] => {}
+                    [alone] => drop(painter.circle_filled(alone, 2.0, color)),
+                    _ => drop(painter.add(egui::Shape::line(part, Stroke::new(2.0_f32, color)))),
+                }
+            }
+        }
+        for (line, color) in lines {
+            for i in [Some(self.points.len() - 1), near].into_iter().flatten() {
+                if let Some(change) = line[i] {
+                    dot(place(i, change), color);
+                }
+            }
+        }
+        if let Some(i) = near {
+            let (at, m) = &self.points[i];
+            let with = |change: Option<f64>| percent(change.unwrap_or(0.0));
+            let stars = m.stars.map_or("no stars".into(), |s| {
+                format!("{:.1} px ({}), {} stars", s.pixels, with(changes[0][i]), s.stars)
+            });
+            let luminance = format!("{:.0} ({})", m.luminance, with(changes[1][i]));
+            response.on_hover_ui_at_pointer(|ui| {
+                let time = format!("{} after the start", after(*at - first.0));
+                ui.label(RichText::new(time).size(12.0).color(DIM));
+                ui.label(RichText::new(format!("Star size: {stars}")).color(PANEL_TEXT));
+                ui.label(RichText::new(format!("Luminance: {luminance}")).color(PANEL_TEXT));
+            });
+        }
+    }
+}
+
+/// What to show of the changes, with the start always in it.
+fn scale(changes: impl Iterator<Item = f64>) -> Range<f64> {
+    let (low, high) = changes.fold((0.0, 0.0), |(l, h), c| (f64::min(l, c), f64::max(h, c)));
+    let spare = 0.08 * (high - low);
+    (low - spare).min(-LEAST_CHANGE)..(high + spare).max(LEAST_CHANGE)
+}
+
+fn percent(change: f64) -> String {
+    match change.round() as i64 {
+        0 => "0%".into(),
+        c => format!("{c:+}%"),
+    }
+}
+
+fn after(t: Duration) -> String {
+    match t.as_secs() {
+        s @ ..60 => format!("{s} s"),
+        s @ ..3600 => format!("{} min", s / 60),
+        s => format!("{}h {:02}m", s / 3600, s / 60 % 60),
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use seestar::stars::StarSize;
+
+    impl Tracking {
+        pub fn count(&self) -> usize {
+            self.points.len()
+        }
+
+        /// The latest changes of star size and luminance.
+        pub fn latest(&self) -> [Option<f64>; 2] {
+            self.changes().map(|c| c.last().copied().flatten())
+        }
+    }
+
+    pub fn measured(pixels: Option<f64>, luminance: f64) -> Measurement {
+        let stars = pixels.map(|pixels| StarSize { pixels, stars: 50 });
+        Measurement { stars, luminance }
+    }
+
+    #[test]
+    fn a_new_stack_starts_a_new_trend() {
+        let mut t = Tracking::default();
+        t.stack(Some("M 42"), 0);
+        t.add(Instant::now(), measured(Some(4.0), 900.0));
+        assert!(!t.stack(Some("M 42"), 5) && !t.stack(Some("M 42"), 5));
+        assert_eq!(t.points.len(), 1, "still the same");
+        assert!(t.stack(Some("M 42"), 0));
+        assert!(t.points.is_empty(), "restarted");
+        t.add(Instant::now(), measured(Some(4.0), 900.0));
+        assert!(t.stack(Some("M 31"), 0));
+        assert!(t.points.is_empty(), "another target");
+    }
+
+    #[test]
+    fn compares_with_the_first_values() {
+        let mut t = Tracking::default();
+        for (pixels, luminance) in [(None, 1000.0), (Some(4.0), 1500.0), (Some(5.0), 900.0)] {
+            t.add(Instant::now(), measured(pixels, luminance));
+        }
+        let round = |c: Vec<Option<f64>>| c.iter().map(|c| c.map(f64::round)).collect::<Vec<_>>();
+        let [stars, luminance] = t.changes().map(round);
+        assert_eq!(stars, [None, Some(0.0), Some(25.0)]);
+        assert_eq!(luminance, [Some(0.0), Some(50.0), Some(-10.0)]);
+        assert_eq!(scale([1.0, -2.0].into_iter()), -10.0..10.0);
+        assert_eq!(scale([100.0].into_iter()), -10.0..108.0);
+    }
+
+    #[test]
+    fn texts_are_short() {
+        let texts = [5, 90, 4000].map(|s| after(Duration::from_secs(s)));
+        assert_eq!(texts, ["5 s", "1 min", "1h 06m"]);
+        assert_eq!([-3.2, 0.2, -0.2, 12.0].map(percent), ["-3%", "0%", "0%", "+12%"]);
+    }
+}

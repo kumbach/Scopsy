@@ -40,6 +40,7 @@ mod event;
 mod files;
 pub mod plan;
 mod status;
+pub mod stars;
 pub mod stream;
 
 pub use auth::SigningKey;

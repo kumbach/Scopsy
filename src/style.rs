@@ -88,14 +88,39 @@ pub fn switch(ui: &mut egui::Ui, on: Option<bool>) -> egui::Response {
     response
 }
 
-/// Label and value on one line of a two-column grid.
-pub fn row(ui: &mut egui::Ui, label: &str, value: impl Into<Option<String>>) {
-    ui.label(RichText::new(label).color(DIM));
-    match value.into() {
-        Some(value) => ui.label(value),
-        None => ui.label(RichText::new("-").color(DIM)),
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    /// A picture within the corners of a frame.
+    Fit,
+    /// Arrows to all corners.
+    Fill,
+}
+
+pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
+    let name = match icon {
+        Icon::Fit => "Fit to view",
+        Icon::Fill => "Fill the view",
     };
-    ui.end_row();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    let look = ui.style().interact(&response);
+    let p = ui.painter();
+    p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
+    let stroke = egui::Stroke::new(1.5_f32, look.fg_stroke.color);
+    let c = rect.center();
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let at = |right: f32, down: f32| c + egui::vec2(x * right, y * down);
+        p.add(egui::Shape::line(vec![at(4.5, 8.0), at(8.0, 8.0), at(8.0, 4.5)], stroke));
+        if icon == Icon::Fill {
+            p.line_segment([at(2.5, 2.5), at(8.0, 8.0)], stroke);
+        }
+    }
+    if icon == Icon::Fit {
+        let picture = egui::Rect::from_center_size(c, egui::vec2(6.0, 9.0));
+        p.rect_filled(picture, 1.0, look.fg_stroke.color);
+    }
+    response.on_hover_text(name)
 }
 
 /// A dialog over everything below the menu bar: STOP has to stay within reach.
