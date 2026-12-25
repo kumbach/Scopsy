@@ -198,6 +198,17 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     response.on_hover_text(name)
 }
 
+/// The choice of the filter. Without the light pollution filter the telescope
+/// uses its IR-cut filter, so there is no "none".
+pub fn filter_list(ui: &mut egui::Ui, id: impl std::hash::Hash, lp_filter: &mut bool) {
+    let name = |lp: bool| if lp { "LP" } else { "IR-cut" };
+    egui::ComboBox::from_id_salt(id).selected_text(name(*lp_filter)).show_ui(ui, |ui| {
+        for lp in [false, true] {
+            ui.selectable_value(lp_filter, lp, name(lp));
+        }
+    });
+}
+
 /// A dialog over everything below the menu bar: STOP has to stay within reach.
 pub fn dialog(
     ctx: &egui::Context,

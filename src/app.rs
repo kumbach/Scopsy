@@ -32,6 +32,8 @@ const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
 /// Refuse to slew this close to the Sun without a confirmation.
 const SUN_LIMIT_DEG: f64 = 20.0;
 const LOG_LINES: usize = 300;
+const IR_CUT_TIP: &str = "Best for galaxies, reflection & dark nebulae, star clusters, and comets.";
+const LP_TIP: &str = "Best for emission & planetary nebulae, supernova remnants.";
 const HEATER: &str = "Dew heater";
 const STACKING: &str = "Stacking";
 /// The signing key, looked for next to the exe.
@@ -929,7 +931,7 @@ impl App {
             return;
         }
         let (mut go, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, egui::vec2(340.0, 214.0), "Select Target", |ui| {
+        style::dialog(ctx, below_menu, egui::vec2(340.0, 252.0), "Select Target", |ui| {
             self.target_fields(ui);
             ui.add_space(6.0);
             let filled = !self.ra.trim().is_empty() && !self.dec.trim().is_empty();
@@ -987,12 +989,20 @@ impl App {
                 egui::TextEdit::singleline(&mut self.dec).desired_width(150.0).hint_text("degrees"),
             );
             ui.end_row();
+            ui.label("Filter");
+            style::filter_list(ui, "target_filter", &mut self.lp_filter);
+            ui.end_row();
         });
         if look_up && !self.resolving && !self.target.trim().is_empty() {
             self.resolving = true;
             session::resolve(self.target.trim().to_owned(), &self.out, Msg::Resolved);
         }
-        ui.checkbox(&mut self.lp_filter, "Light pollution filter");
+        let tip = if self.lp_filter { LP_TIP } else { IR_CUT_TIP };
+        ui.scope(|ui| {
+            // Room for two lines, so that the buttons do not jump.
+            ui.set_min_height(30.0);
+            ui.label(RichText::new(tip).size(12.0).color(DIM));
+        });
     }
 
     fn capture_button(&mut self, ui: &mut egui::Ui) {
@@ -2601,9 +2611,13 @@ mod tests {
         b.app.target_dialog = true;
         b.frame(vec![]);
         let problem = sky::parse_target("5.5", "-95").unwrap_err();
-        for text in ["Name", "RA", "Dec", "Look up", "Light pollution filter", problem] {
+        for text in ["Name", "RA", "Dec", "Look up", "Filter", "IR-cut", IR_CUT_TIP, problem] {
             assert!(b.find(text).is_some(), "{text}");
         }
+        b.app.lp_filter = true;
+        b.frame(vec![]);
+        assert!(b.find("LP").is_some() && b.find(LP_TIP).is_some());
+        assert!(b.find(IR_CUT_TIP).is_none());
         b.click("Go to target");
         assert!(b.app.target_dialog && b.app.operation.is_none(), "not there");
         b.app.dec = "-5".into();

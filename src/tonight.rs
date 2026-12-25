@@ -1394,13 +1394,7 @@ impl Tonight {
                             .on_hover_text("Default is the exposure set in Live View")
                             .on_disabled_hover_text("Needs firmware 9 or later");
                     });
-                    let names = ["None", "Light pollution"];
-                    egui::ComboBox::from_id_salt(("filter", i))
-                        .selected_text(names[t.lp_filter as usize])
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut t.lp_filter, false, names[0]);
-                            ui.selectable_value(&mut t.lp_filter, true, names[1]);
-                        });
+                    style::filter_list(ui, ("filter", i), &mut t.lp_filter);
                     if ui.button("✖").on_hover_text("Take out of the plan").clicked() {
                         remove = Some(i);
                     }
