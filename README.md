@@ -52,7 +52,7 @@ Switch on **File / Preferences... / Let phones on this network watch**, open the
 shown there in the phone's browser, and enter the PIN. The page has these tabs:
 
 - **Control** is empty for now.
-- **Live** shows the latest preview image, and below it the trend while stacking.
+- **Live** shows the latest preview image, and below it the trend.
 - **Status** shows the readings, the details and the log.
 - **Review** lists the stacks that have ended. It is updated when you open it.
 
@@ -68,7 +68,8 @@ with the PIN can press it. The page cannot control anything else.
 ## Good to know
 
 - The trend below the image in **Live View** shows how the size of the stars and the
-  luminance develop during a stack, in percent of change since its start. They are measured
+  luminance develop during a stack, in percent of change since its start. After a stack it
+  stays until the next one, or until you disconnect. They are measured
   in a single exposure every 2 minutes, or as often as **File / Preferences...** says, which
   can also switch it off. Scopsy takes the newest file that the telescope has saved, about
   16 MB over Wi-Fi, so the telescope must be set to save every frame. Luminance is the mean of all

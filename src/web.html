@@ -210,8 +210,8 @@ function showTrend(trend) {
   $("trend").hidden = !trend;
   if (!trend) return;
   $("chart").replaceChildren(...(trend.chart ? [chart(trend.chart)] : []));
-  $("trendnote").textContent = trend.note ?? (trend.chart ? "" : "Waiting for the first exposure to measure");
-  $("trendnote").className = trend.note ? "problem dim" : "dim";
+  $("trendnote").textContent = trend.problem ?? (!trend.chart ? trend.empty : trend.running ? "" : "Last stack");
+  $("trendnote").className = trend.problem ? "problem dim" : "dim";
 }
 function showReview({ titles, stacks }) {
   $("stacks").replaceChildren(...stacks.map(({ cells, trend }) => {

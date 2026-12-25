@@ -123,21 +123,22 @@ impl Trend {
     }
 
     /// The chart and its legend. Measurements come `every` so often; `note`
-    /// says why there are none.
-    pub fn show(&self, ui: &mut egui::Ui, every: Duration, note: Option<&str>) {
+    /// says why there are none. The stack may also have ended.
+    pub fn show(&self, ui: &mut egui::Ui, every: Duration, note: Option<&str>, running: bool) {
         ui.spacing_mut().item_spacing.y = 4.0;
-        self.chart(ui, 104.0, "Waiting for the first exposure to measure");
+        self.chart(ui, 104.0, nothing_yet(running));
         ui.horizontal(|ui| {
             legend(ui);
             let now = chrono::Utc::now().timestamp();
             let quiet = |t: i64| now - t > every.as_secs() as i64 * 2 + 30;
             let last_stars = self.points.iter().rev().find(|p| p.1.stars.is_some());
-            let late = last_stars.filter(|p| quiet(p.0)).map(|p| (now - p.0) / 60);
+            let late = last_stars.filter(|p| running && quiet(p.0)).map(|p| (now - p.0) / 60);
             let late = late.map(|m| format!("No stars measured for {m} min"));
             let (text, color) = match (note, &late) {
                 (Some(note), _) => (note, AMBER),
                 (_, Some(late)) => (late.as_str(), AMBER),
-                _ => ("Change since the start of the stack", DIM),
+                _ if running || self.is_empty() => ("Change since the start of the stack", DIM),
+                _ => ("Change since the start of the last stack", DIM),
             };
             ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate());
         });
@@ -242,6 +243,14 @@ impl Trend {
                 ui.label(RichText::new(format!("Luminance: {luminance}")).color(PANEL_TEXT));
             });
         }
+    }
+}
+
+/// Said in place of a chart that is empty, depending on whether a stack is running.
+pub fn nothing_yet(running: bool) -> &'static str {
+    match running {
+        true => "Waiting for the first exposure to measure",
+        false => "The trend appears here during a stack",
     }
 }
 

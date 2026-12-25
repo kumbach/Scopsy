@@ -341,10 +341,14 @@ impl App {
         };
         let readings = self.readings().map(|(label, value, c)| json!([label, value, color(c)]));
         let log = self.log.iter().rev().take(50);
-        // As in the window: only during a stack, and if it is measured.
-        let trend = (online && self.stacking() && self.star_minutes > 0).then(|| {
-            let note = self.measuring.problem.as_deref().filter(|p| !p.is_empty());
-            json!({"chart": self.stacks.trend().and_then(Trend::for_web), "note": note})
+        let trend = (self.star_minutes > 0).then(|| {
+            let running = self.stacking();
+            json!({
+                "chart": self.stacks.trend().and_then(Trend::for_web),
+                "problem": self.trend_problem(),
+                "empty": tracking::nothing_yet(running),
+                "running": running,
+            })
         });
         json!({
             "name": online.then(|| device.name.as_deref().unwrap_or(model)),
@@ -1466,12 +1470,18 @@ impl App {
         self.measuring.done(problem);
     }
 
+    /// Why the stack that is running cannot be measured.
+    fn trend_problem(&self) -> Option<&str> {
+        self.measuring.problem.as_deref().filter(|p| self.stacking() && !p.is_empty())
+    }
+
+    /// Of the stack that is running, or else the last one of this connection.
     fn trend(&self, ui: &mut egui::Ui) {
         let every = Duration::from_secs(self.star_minutes * 60);
-        let note = self.measuring.problem.as_deref().filter(|p| !p.is_empty());
+        let (note, running) = (self.trend_problem(), self.stacking());
         match self.stacks.trend() {
-            Some(trend) => trend.show(ui, every, note),
-            None => Trend::default().show(ui, every, note),
+            Some(trend) => trend.show(ui, every, note, running),
+            None => Trend::default().show(ui, every, note, running),
         }
         ui.ctx().request_repaint_after(Duration::from_secs(30));
     }
@@ -2292,7 +2302,7 @@ impl App {
                 self.summary(ui);
             });
             // From the bottom up.
-            if self.stacking() && self.star_minutes > 0 {
+            if self.star_minutes > 0 {
                 egui::TopBottomPanel::bottom("trend").frame(frame).show(ctx, |ui| {
                     block(ui);
                     self.trend(ui);
@@ -3007,10 +3017,10 @@ mod tests {
         b.frame(vec![]);
         assert!(b.find("Filter").is_some(), "always there");
         assert!(b.find("Status").is_none());
-        assert!(b.find("Luminance").is_none(), "only while stacking");
-        b.app.status.stage = Some("Stack".into());
-        for (minutes, shown) in [(0, false), (2, true)] {
+        for (minutes, stage) in [(2, None), (0, None), (2, Some("Stack")), (0, Some("Stack"))] {
+            let shown = minutes > 0;
             b.app.star_minutes = minutes;
+            b.app.status.stage = stage.map(str::to_owned);
             b.frame(vec![]);
             b.frame(vec![]);
             for text in ["Star size", "Luminance"] {
@@ -3019,6 +3029,13 @@ mod tests {
                 let bar = b.find("Filter").unwrap();
                 assert!(at.is_none_or(|p| p.y > bar.y + 100.0), "{at:?} {bar:?}");
             }
+            for running in [false, true] {
+                let expected = shown && running == stage.is_some();
+                assert_eq!(b.find(tracking::nothing_yet(running)).is_some(), expected);
+            }
+            let trend = &b.app.web_state()["trend"];
+            assert_eq!(trend.is_null(), !shown);
+            assert!(!shown || trend["running"] == stage.is_some());
         }
         assert_eq!(b.app.overlay(), None);
         b.app.status = Status {
