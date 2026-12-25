@@ -27,6 +27,8 @@ struct Scope {
     target: Option<(String, f64, f64)>,
     lp: bool,
     stage: Option<&'static str>,
+    /// The last stage, which is still reported after a stop.
+    ended: Option<&'static str>,
     stacked: i64,
     dropped: i64,
     exposure_ms: i64,
@@ -162,6 +164,9 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         }),
         "iscope_get_app_state" => {
             let mut view = json!({"mode": "none", "state": "complete"});
+            if let Some(stage) = s.ended {
+                view = json!({"mode": "none", "state": "cancel", "stage": stage});
+            }
             if let Some(stage) = s.stage {
                 view = json!({"mode": "star", "state": "working", "stage": stage,
                               "lp_filter": s.lp, "gain": s.gain,
@@ -310,6 +315,7 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         }
         "iscope_stop_view" => {
             s.job += 1;
+            s.ended = s.stage.or(s.ended);
             s.stage = match p["stage"].as_str() {
                 Some("Stack") if s.stage == Some("Stack") => Some("ContinuousExposure"),
                 _ => None,

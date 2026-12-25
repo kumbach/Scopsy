@@ -123,6 +123,15 @@ pub fn azimuth_to_compass(degrees: f64) -> &'static str {
     DIRECTIONS[(degrees.rem_euclid(360.0) / 22.5 + 0.5) as usize % 16]
 }
 
+impl Status {
+    /// The stage the view is in now. After a stop, `stage` keeps the last one
+    /// and only `state` tells that it is over.
+    pub fn running_stage(&self) -> Option<&str> {
+        let over = matches!(self.state.as_deref(), Some("cancel" | "complete" | "fail"));
+        self.stage.as_deref().filter(|s| !over && !s.is_empty())
+    }
+}
+
 impl Seestar {
     pub fn device_info(&self) -> Result<DeviceInfo> {
         Ok(device_info(&self.get_device_state(&["device"])?))

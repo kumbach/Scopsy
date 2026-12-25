@@ -340,7 +340,7 @@ impl App {
     }
 
     fn stacking(&self) -> bool {
-        self.status.stage.as_deref() == Some("Stack")
+        self.status.running_stage() == Some("Stack")
     }
 
     /// Stacking, or about to: the telescope reports it only every few seconds.
@@ -1033,7 +1033,7 @@ impl App {
         style::dialog(ctx, below_menu, egui::vec2(340.0, 128.0), "Capture", |ui| {
             let ready = self.session().is_some() && !self.reconnecting;
             let idle = ready && self.idle();
-            let viewing = self.status.stage.as_deref() == Some("ContinuousExposure");
+            let viewing = self.status.running_stage() == Some("ContinuousExposure");
             ui.add_enabled_ui(ready && !self.capturing(), |ui| self.capture_fields(ui));
             ui.add_space(16.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1239,11 +1239,11 @@ impl App {
     /// What the telescope is doing. `None` without a connection.
     fn activity(&self) -> Option<String> {
         let Link::Online(_) = self.link else { return None };
-        Some(match (self.status.stage.as_deref(), self.status.parked) {
+        Some(match (self.status.running_stage(), self.status.parked) {
             (Some("ContinuousExposure"), _) => "Live view".into(),
             (Some("Stack"), _) => "Stacking".into(),
             (Some("AutoGoto"), _) => "Going to target".into(),
-            (Some(other), _) if !other.is_empty() => other.into(),
+            (Some(other), _) => other.into(),
             _ if self.plan_running() => "Running a plan".into(),
             (_, Some(true)) => "Parked".into(),
             _ => "Idle".into(),
@@ -2562,6 +2562,10 @@ mod tests {
         b.app.stack_asked = None;
         b.app.status.stage = Some("Stack".into());
         assert!(red(&mut b));
+        // How the telescope reports a stack that was stopped.
+        b.app.status.state = Some("cancel".into());
+        assert!(!red(&mut b) && b.app.idle());
+        b.app.status.state = None;
         b.app.status.stage = None;
         b.app.capture_dialog = true;
         b.frame(vec![]);
@@ -3129,7 +3133,11 @@ mod tests {
             b.frame(vec![]);
             assert!(!b.app.plan_running() && !b.app.stacking());
         }
-        let stage = b.app.status.stage.clone();
-        assert!(stage.is_none_or(|s| s.is_empty()));
+        let status = &b.app.status;
+        assert_eq!(
+            (status.stage.as_deref(), status.state.as_deref()),
+            (Some("Stack"), Some("cancel"))
+        );
+        assert!(status.running_stage().is_none() && !b.app.capturing());
     }
 }
