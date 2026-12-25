@@ -49,8 +49,15 @@ asking; the images on the telescope are kept.
 ## Watching from a phone
 
 Switch on **File / Preferences... / Let phones on this network watch**, open the address
-shown there in the phone's browser, and enter the PIN. The page shows the live view, the
-status and the log. It cannot control anything.
+shown there in the phone's browser, and enter the PIN. The page has these tabs:
+
+- **Control** is empty for now.
+- **Live** shows the latest preview image, and below it the trend while stacking.
+- **Status** shows the readings, the details and the log.
+- **Review** lists the stacks that have ended. It is updated when you open it.
+
+**Stop**, next to the tabs, does the same as **STOP** in the window, without asking. Anyone
+with the PIN can press it. The page cannot control anything else.
 
 - The computer has to stay on, with Scopsy running. Windows may ask to let Scopsy through
   its firewall the first time: allow it on private networks.

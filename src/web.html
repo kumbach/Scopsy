@@ -9,28 +9,64 @@
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; background: #1b1b1b; color: #d2d2d2; font: 16px/1.4 system-ui, sans-serif; }
-  main, header { max-width: 900px; margin: auto; padding: 10px 14px; }
-  header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  main { max-width: 900px; margin: auto; padding: 10px 14px; }
+  nav { position: sticky; top: 0; z-index: 1; background: #282828; border-bottom: 1px solid #484848; }
+  nav div { max-width: 900px; margin: auto; padding: 6px; display: flex; gap: 4px; }
+  nav button { flex: 0 1 auto; min-height: 44px; padding: 0 10px; font-size: 15px; background: none; color: #d2d2d2; }
+  nav button[aria-current] { background: #1f5fb4; color: #fff; }
+  nav #stop { margin-left: auto; min-width: 62px; background: #aa2828; color: #fff; font-weight: 600; }
+  nav #stop:disabled { background: #4a3030; color: #969696; }
+  @media (max-width: 350px) { nav button { padding: 0 6px; font-size: 14px; } }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 10px; }
   h1 { font-size: 18px; margin: 0; }
   small, .dim, dt { color: #969696; font-size: 13px; }
-  #warning { background: #5a4310; color: #f0cf7a; padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; }
-  #view { position: relative; background: #141414; border-radius: 6px; overflow: hidden; min-height: 160px;
+  #warning, #stopped { background: #5a4310; color: #f0cf7a; padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; }
+  #view { position: relative; background: #141414; border-radius: 6px; overflow: hidden;
           display: flex; align-items: center; justify-content: center; }
-  #picture { display: block; max-width: 100%; max-height: 78vh; }
+  /* The live tab takes exactly the screen: the image gets what the rest leaves. */
+  #app.fit { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+  .fit main { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; }
+  #live { flex: 1; min-height: 0; display: grid; grid-template: "view" minmax(0, 1fr) "caption" auto "trend" auto / minmax(0, 1fr); }
+  #view { grid-area: view; min-height: 0; }
+  #caption { grid-area: caption; }
+  #trend { grid-area: trend; }
+  #trend svg { max-height: 24vh; }
+  #trend .legend { margin: 4px 0 0; }
+  #trendnote { margin: 0; }
+  #trendnote.problem { color: #f0cf7a; }
+  @media (orientation: landscape) and (max-height: 500px) {
+    #live { grid-template: "view trend" minmax(0, 1fr) "caption trend" auto / minmax(0, 1fr) minmax(0, 1fr); column-gap: 12px; }
+    #live:has(#trend[hidden]) { grid-template-columns: minmax(0, 1fr) 0; column-gap: 0; }
+    #trend { align-self: center; }
+    #trend svg { max-height: 50vh; }
+  }
+  #picture { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   #overlay { position: absolute; top: 8px; right: 8px; margin: 0; padding: 6px 8px; border-radius: 4px;
              background: rgba(0, 0, 0, .6); color: #fff; font: 13px/1.35 ui-monospace, monospace; }
   #age { white-space: nowrap; }
-  #caption { display: flex; justify-content: space-between; gap: 12px; margin: 6px 0 12px; }
+  #caption { display: flex; justify-content: space-between; gap: 12px; margin: 6px 0; }
   dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 10px; margin: 0 0 14px;
        background: #282828; border-radius: 6px; padding: 12px; }
   dd { margin: 0; overflow-wrap: anywhere; }
+  #stopped { background: #282828; color: #d2d2d2; }
+  #stopped.failed { background: #5c1f1f; color: #fff; }
+  #stacks { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 12px; }
+  article { background: #282828; border-radius: 6px; padding: 12px; min-width: 0; }
+  h2 { font-size: 17px; margin: 0; overflow-wrap: anywhere; }
+  article dl { grid-template-columns: repeat(3, 1fr); padding: 0; margin: 10px 0; }
+  svg { display: block; width: 100%; }
+  svg text { fill: #969696; font-size: 10px; }
+  .legend { margin: 0 0 10px; }
+  .legend i { display: inline-block; width: 16px; height: 3px; margin: 0 6px 3px 0; vertical-align: middle; }
+  .legend span { margin-right: 14px; }
   #log { font-size: 13px; padding: 8px 0; }
   #log span { color: #969696; margin-right: 8px; }
   a { color: #969696; }
   form { max-width: 280px; margin: 18vh auto 0; padding: 0 14px; text-align: center; }
-  input, button { width: 100%; font-size: 20px; padding: 10px; margin-top: 12px; border-radius: 6px; border: 0; }
-  input { background: #101010; color: #fff; text-align: center; letter-spacing: 4px; }
-  button { background: #1f5fb4; color: #fff; }
+  button { border: 0; border-radius: 6px; font-family: inherit; }
+  form input, form button { width: 100%; font-size: 20px; padding: 10px; margin-top: 12px; border-radius: 6px; border: 0; }
+  form input { background: #101010; color: #fff; text-align: center; letter-spacing: 4px; }
+  form button { background: #1f5fb4; color: #fff; }
   #refused { color: #ff6e6e; min-height: 1.4em; margin-top: 10px; }
 </style>
 </head>
@@ -43,21 +79,47 @@
   <div id="refused" role="alert"></div>
 </form>
 <div id="app" hidden>
-  <header><h1 id="name"></h1><small id="model"></small></header>
+  <nav><div>
+    <button data-tab="control">Control</button>
+    <button data-tab="live">Live</button>
+    <button data-tab="status">Status</button>
+    <button data-tab="review">Review</button>
+    <button id="stop" disabled>Stop</button>
+  </div></nav>
   <main>
+    <div id="stopped" role="alert" hidden></div>
     <div id="warning" role="status" hidden></div>
+    <section id="control" hidden></section>
+    <section id="live" hidden>
     <div id="view"><img id="picture" alt="Live view" hidden><span id="none" class="dim">No image yet</span>
       <pre id="overlay" hidden></pre></div>
     <div id="caption" class="dim"><span id="progress"></span><span id="age"></span></div>
+    <div id="trend" hidden>
+      <div id="chart"></div>
+      <p id="trendnote" class="dim"></p>
+      <p class="legend dim"><span><i style="background:#338ced"></i>Star size</span><span><i style="background:#e76624"></i>Luminance</span>Change since the start</p>
+    </div>
+    </section>
+    <section id="status" hidden>
+    <header><h1 id="name"></h1><small id="model"></small></header>
     <dl id="readings"></dl>
     <dl id="details"></dl>
     <details><summary>Log</summary><div id="log"></div></details>
     <p><small>Weather data by <a href="https://open-meteo.com/">Open-Meteo.com</a></small></p>
+    </section>
+    <section id="review" hidden>
+      <p id="legend" class="legend dim" hidden><span><i style="background:#338ced"></i>Star size</span><span><i style="background:#e76624"></i>Luminance</span>Change since the start</p>
+      <p id="note" class="dim" role="status"></p>
+      <div id="stacks"></div>
+    </section>
   </main>
 </div>
 <script>
 const $ = id => document.getElementById(id);
+const TABS = ["control", "live", "status", "review"];
 let timer, failures = 0, shown = null, loading = false;
+// Until when the outcome of a stop is shown, and whether it was sent.
+let stopNote = 0, stopSent = false, stopping = false, reviews = 0;
 
 function make(tag, text, color) {
   const e = document.createElement(tag);
@@ -96,7 +158,122 @@ function showPicture(p) {
     next.src = "/image?id=" + p.id;
   }
 }
+
+function openTab(name) {
+  for (const tab of TABS) $(tab).hidden = tab !== name;
+  $("app").classList.toggle("fit", name === "live");
+  for (const b of document.querySelectorAll("[data-tab]")) {
+    if (b.dataset.tab === name) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  }
+  // Still there after a reload.
+  history.replaceState(null, "", "#" + name);
+  scrollTo(0, 0);
+  if (name === "review") loadReview();
+}
+
+function svg(tag, attributes, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) e.setAttribute(name, value);
+  if (text) e.textContent = text;
+  return e;
+}
+function chart({ range: [low, high], length, points }) {
+  const [left, right, top, bottom] = [36, 314, 8, 92];
+  const total = Math.max(points[points.length - 1][0], 1);
+  const x = t => left + t / total * (right - left);
+  const y = c => bottom - (c - low) / (high - low) * (bottom - top);
+  const percent = c => (Math.round(c) > 0 ? "+" : "") + (Math.round(c) || 0) + "%";
+  const root = svg("svg", { viewBox: "0 0 320 110", role: "img", "aria-label": "Change of star size and luminance" });
+  for (const c of [low, 0, high]) {
+    root.append(svg("line", { x1: left, x2: right, y1: y(c), y2: y(c), stroke: c ? "#3e3e3e" : "#6e6e6e",
+      "stroke-dasharray": c ? "none" : "4 4" }));
+    if (!c || Math.abs(y(c) - y(0)) > 12)
+      root.append(svg("text", { x: left - 5, y: y(c) + 3, "text-anchor": "end" }, percent(c)));
+  }
+  root.append(svg("text", { x: left, y: 106 }, "Start"));
+  if (points.length > 1) root.append(svg("text", { x: right, y: 106, "text-anchor": "end" }, length));
+  // The stars last, on top. A line has gaps where there were none.
+  for (const [i, color] of [[2, "#e76624"], [1, "#338ced"]]) {
+    let part = [];
+    const draw = () => {
+      if (part.length === 1) root.append(svg("circle", { cx: part[0][0], cy: part[0][1], r: 2, fill: color }));
+      if (part.length > 1) root.append(svg("polyline", { points: part.join(" "), fill: "none", stroke: color, "stroke-width": 2 }));
+      part = [];
+    };
+    for (const p of points) p[i] === null ? draw() : part.push([x(p[0]), y(p[i])]);
+    draw();
+  }
+  return root;
+}
+function showTrend(trend) {
+  $("trend").hidden = !trend;
+  if (!trend) return;
+  $("chart").replaceChildren(...(trend.chart ? [chart(trend.chart)] : []));
+  $("trendnote").textContent = trend.note ?? (trend.chart ? "" : "Waiting for the first exposure to measure");
+  $("trendnote").className = trend.note ? "problem dim" : "dim";
+}
+function showReview({ titles, stacks }) {
+  $("stacks").replaceChildren(...stacks.map(({ cells, trend }) => {
+    const card = document.createElement("article");
+    const [[day, hours], [target, position]] = cells;
+    const values = document.createElement("dl");
+    cells.slice(2).forEach(([value, more], i) => {
+      const div = document.createElement("div");
+      div.append(make("dt", titles[i + 2]), make("dd", value));
+      if (more) div.append(make("small", more));
+      values.append(div);
+    });
+    card.append(make("h2", target), make("small", day + ", " + hours + (position ? " \u00b7 " + position : "")), values);
+    card.append(trend ? chart(trend) : make("small", "No trend was measured"));
+    return card;
+  }));
+  $("legend").hidden = !stacks.some(s => s.trend);
+  $("note").textContent = stacks.length ? "" : "No completed stacks yet.";
+}
+async function loadReview() {
+  const asked = ++reviews;
+  if (!$("stacks").children.length) $("note").textContent = "Loading...";
+  try {
+    const r = await fetch("/review", { signal: AbortSignal.timeout(15000) });
+    if (r.status === 401) { poll(); return; }
+    if (!r.ok) throw new Error(r.status);
+    const review = await r.json();
+    if (asked === reviews) showReview(review);
+  } catch (e) {
+    if (asked === reviews) $("note").textContent = "Could not load the stacks. Open this tab again to retry.";
+  }
+}
+
+function noteStop(text, failed) {
+  stopNote = Date.now() + 10000;
+  stopSent = !failed;
+  $("stopped").textContent = text;
+  $("stopped").className = failed ? "failed" : "";
+  $("stopped").hidden = false;
+}
+$("stop").onclick = async () => {
+  if (stopping) return;
+  stopping = true;
+  noteStop("Stopping...");
+  try {
+    const r = await fetch("/stop", { method: "POST", headers: { "X-Scopsy": "1" }, signal: AbortSignal.timeout(8000) });
+    if (r.ok) noteStop("Stop was sent to the telescope.");
+    else if (r.status === 401) noteStop("Not stopped: enter the PIN first.", true);
+    else if (r.status === 409) noteStop("Not stopped: Scopsy is not connected to a telescope.", true);
+    else noteStop("Not stopped: Scopsy did not respond. Try again.", true);
+  } catch (e) {
+    noteStop("Scopsy did not answer, so the telescope may not have stopped. Try again.", true);
+  }
+  stopping = false;
+  poll();
+};
+
 function show({ age, picture, state: s }) {
+  $("stop").disabled = !s.online;
+  if (Date.now() > stopNote) $("stopped").hidden = true;
+  // Tells also whether the telescope has done it.
+  else if (stopSent && !stopping && s.progress) $("stopped").textContent = s.progress;
   $("name").textContent = s.name ?? "Scopsy";
   $("model").textContent = s.name ? s.model ?? "" : "";
   $("overlay").textContent = s.overlay ?? "";
@@ -109,6 +286,7 @@ function show({ age, picture, state: s }) {
     line.prepend(make("span", time));
     return line;
   }));
+  showTrend(s.trend);
   showPicture(picture);
   warn(age > 20 ? "Scopsy last updated these values " + ago(age) + "." : s.problem ?? "");
 }
@@ -124,8 +302,11 @@ async function poll() {
     if (!r.ok) throw new Error(r.status);
     show(await r.json());
     failures = 0;
-    $("login").hidden = true;
-    $("app").hidden = false;
+    if (!$("login").hidden || $("app").hidden) {
+      $("login").hidden = true;
+      $("app").hidden = false;
+      if (!$("review").hidden) loadReview();
+    }
   } catch (e) {
     if (++failures > 1) {
       $("app").hidden = false;
@@ -146,6 +327,8 @@ $("login").onsubmit = async e => {
   }
 };
 document.addEventListener("visibilitychange", () => { if (!document.hidden && $("login").hidden) poll(); });
+for (const b of document.querySelectorAll("[data-tab]")) b.onclick = () => openTab(b.dataset.tab);
+openTab(TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "live");
 poll();
 </script>
 </body>

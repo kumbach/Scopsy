@@ -106,6 +106,22 @@ impl Trend {
         [change(|m| m.stars.map(|s| s.pixels)), change(|m| Some(m.luminance))]
     }
 
+    /// What the web page needs to draw the chart: the range in percent, and for
+    /// each measurement the seconds since the first and both changes.
+    pub fn for_web(&self) -> Option<Value> {
+        let (first, last) = (self.points.first()?.0, self.points.last()?.0);
+        let changes = self.changes();
+        let range = scale(changes.iter().flatten().flatten().copied());
+        let round = |c: Option<f64>| c.map(|c| (c * 10.0).round() / 10.0);
+        let points = self.points.iter().zip(changes[0].iter().zip(&changes[1]));
+        let points = points.map(|(p, (s, l))| json!([p.0 - first, round(*s), round(*l)]));
+        Some(json!({
+            "range": [range.start, range.end],
+            "length": after(last - first),
+            "points": points.collect::<Vec<_>>(),
+        }))
+    }
+
     /// The chart and its legend. Measurements come `every` so often; `note`
     /// says why there are none.
     pub fn show(&self, ui: &mut egui::Ui, every: Duration, note: Option<&str>) {

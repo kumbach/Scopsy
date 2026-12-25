@@ -25,7 +25,7 @@ use crate::style::{self, header, primary, Icon, BLUE, DIM, GREEN, IMAGE_BG, PANE
 use crate::tonight::{self, Tonight};
 use crate::tracking::{self, Trend};
 use crate::weather::Reports;
-use crate::web::{self, Access};
+use crate::web::{self, Access, Ask};
 
 pub const EXPOSURES: [u32; 6] = [2, 5, 10, 20, 30, 60];
 const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
@@ -304,6 +304,25 @@ impl App {
         format!("http://{own}:{port}")
     }
 
+    /// Do what phones have asked for.
+    fn answer_phones(&mut self) {
+        for question in self.web.as_ref().map(|w| w.questions()).unwrap_or_default() {
+            match question.ask {
+                Ask::Stop if self.session().is_none() => question.answer(409, "not connected"),
+                Ask::Stop => {
+                    self.note(PANEL_TEXT, "Stop was pressed on a phone");
+                    self.stop();
+                    question.answer(200, "ok");
+                }
+                Ask::Review => {
+                    let target = self.status.target_name.as_deref().unwrap_or_default();
+                    let planned = self.plan_running().then_some(target);
+                    question.answer(200, self.stacks.completed(planned).to_string());
+                }
+            }
+        }
+    }
+
     /// What the web page shows.
     fn web_state(&self) -> serde_json::Value {
         let color = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
@@ -322,11 +341,18 @@ impl App {
         };
         let readings = self.readings().map(|(label, value, c)| json!([label, value, color(c)]));
         let log = self.log.iter().rev().take(50);
+        // As in the window: only during a stack, and if it is measured.
+        let trend = (online && self.stacking() && self.star_minutes > 0).then(|| {
+            let note = self.measuring.problem.as_deref().filter(|p| !p.is_empty());
+            json!({"chart": self.stacks.trend().and_then(Trend::for_web), "note": note})
+        });
         json!({
             "name": online.then(|| device.name.as_deref().unwrap_or(model)),
             "model": model,
+            "online": online,
             "overlay": online.then(|| self.overlay()).flatten(),
             "progress": progress,
+            "trend": trend,
             "problem": problem,
             "readings": readings,
             "details": self.details(),
@@ -1988,8 +2014,8 @@ impl App {
                     }
                 });
             }
-            let text = "They see the live view and the status, but cannot control anything. The \
-                        page is not encrypted: use it on your own network only.";
+            let text = "They see the live view, the status and past stacks, and can stop the \
+                        telescope. The page is not encrypted: use it on your own network only.";
             ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2182,6 +2208,7 @@ impl App {
         self.receive();
         self.track();
         self.update_title(ctx);
+        self.answer_phones();
         if let Some(web) = &self.web {
             web.publish(&self.web_state(), self.live.as_ref().map(|l| l.shared.clone()));
         }
@@ -2792,6 +2819,21 @@ mod tests {
         assert_eq!(state["readings"][8], json!(["Battery", "12%", "#ff6e6e"]));
         assert_eq!(state["details"][0], json!(["Target", null]));
         assert!(!state.to_string().contains(&old.pin), "the PIN stays in the app");
+        assert_eq!(state["online"], false);
+
+        let phone = old.clone();
+        let asked = std::thread::spawn(move || {
+            let review = web::tests::get(port, "/review", Some(&phone));
+            (review, web::tests::stop(port, Some(&phone), true))
+        });
+        while !asked.is_finished() {
+            b.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ((status, review), stop) = asked.join().unwrap();
+        let review: serde_json::Value = serde_json::from_slice(&review).unwrap();
+        assert_eq!((status, &review["stacks"]), (200, &json!([])));
+        assert_eq!(stop, 409, "nothing to stop without a telescope");
 
         b.click("File");
         b.click("Preferences...");

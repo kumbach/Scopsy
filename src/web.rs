@@ -1,9 +1,10 @@
-//! A web page for watching from a phone on the same network. It only shows
-//! things: nothing that arrives here can reach the telescope.
+//! A web page for watching from a phone on the same network. The only thing it
+//! can do to the telescope is to stop it, as the STOP button does.
 
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +25,30 @@ const LONGEST_SIDE: u32 = 2160;
 const TRIES: u32 = 5;
 const PAUSE: Duration = Duration::from_secs(60);
 const COOKIE: &str = "scopsy";
+/// The window has this long to deal with what a phone asks. It must not act on
+/// it later, when something else may be running.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ask {
+    /// Stop what the telescope is doing.
+    Stop,
+    /// The stacks that have ended.
+    Review,
+}
+
+/// Something only the window can answer, with a status and a body.
+pub struct Question {
+    pub ask: Ask,
+    at: Instant,
+    answer: Sender<(u16, String)>,
+}
+
+impl Question {
+    pub fn answer(self, status: u16, body: impl Into<String>) {
+        let _ = self.answer.send((status, body.into())); // the phone may be gone
+    }
+}
 
 /// What a phone needs to get in: the PIN once, and from then on the token.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +88,7 @@ struct Board {
     access: Mutex<Access>,
     /// Wrong PINs in a row, and when the last one came.
     wrong: Mutex<(u32, Instant)>,
+    questions: Mutex<Vec<Question>>,
 }
 
 /// Runs until dropped.
@@ -95,6 +121,7 @@ impl Server {
             jpeg: Mutex::default(),
             access: Mutex::new(access),
             wrong: Mutex::new((0, Instant::now())),
+            questions: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         for _ in 0..WORKERS {
@@ -113,6 +140,13 @@ impl Server {
     pub fn publish(&self, state: &Value, live: Option<Arc<Shared>>) {
         *lock(&self.board.state) = (state.to_string(), Instant::now());
         *lock(&self.board.live) = live;
+    }
+
+    /// What phones have asked since the last time, without what is too old.
+    pub fn questions(&self) -> Vec<Question> {
+        let mut questions = std::mem::take(&mut *lock(&self.board.questions));
+        questions.retain(|q| q.at.elapsed() < PATIENCE);
+        questions
     }
 
     /// Phones that are in with the old PIN are out.
@@ -158,7 +192,25 @@ impl Board {
                 let read = request.as_reader().take(64).read_to_string(&mut pin);
                 self.login(read.map_or("", |_| pin.trim()))
             }
-            (Method::Get, "/state" | "/image") if !self.knows(&request) => text(401, "PIN needed"),
+            (Method::Get, "/state" | "/image" | "/review") | (Method::Post, "/stop")
+                if !self.knows(&request) =>
+            {
+                text(401, "PIN needed")
+            }
+            // Pages from elsewhere cannot send this header.
+            (Method::Post, "/stop")
+                if !request.headers().iter().any(|h| h.field.equiv("X-Scopsy")) =>
+            {
+                text(403, "not from this page")
+            }
+            (Method::Post, "/stop") => match self.ask(Ask::Stop) {
+                Some((status, body)) => text(status, &body),
+                None => text(503, "no answer"),
+            },
+            (Method::Get, "/review") => match self.ask(Ask::Review) {
+                Some((status, body)) => reply(status, "application/json", body),
+                None => text(503, "no answer"),
+            },
             (Method::Get, "/state") => reply(200, "application/json", self.state()),
             (Method::Get, "/image") => match self.image() {
                 Some(jpeg) => reply(200, "image/jpeg", jpeg),
@@ -167,6 +219,15 @@ impl Board {
             _ => text(404, "not found"),
         };
         let _ = request.respond(answer); // the phone may be gone
+    }
+
+    /// Have the window answer. `None` if it does not, and then it never will.
+    fn ask(&self, ask: Ask) -> Option<(u16, String)> {
+        let (answer, answered) = channel();
+        lock(&self.questions).push(Question { ask, at: Instant::now(), answer });
+        self.ctx.request_repaint();
+        // A little longer, for an answer that has just been started.
+        answered.recv_timeout(PATIENCE + Duration::from_millis(1500)).ok()
     }
 
     fn login(&self, pin: &str) -> Reply {
@@ -264,6 +325,17 @@ pub mod tests {
         (r.status().as_u16(), r.body_mut().read_to_vec().unwrap())
     }
 
+    /// Press Stop. `own` is whether the request comes from the page itself.
+    pub fn stop(port: u16, access: Option<&Access>, own: bool) -> u16 {
+        let agent: ureq::Agent =
+            ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let token = access.map_or("", |a| &a.token);
+        let r = agent.post(format!("http://127.0.0.1:{port}/stop"));
+        let r = r.header("Cookie", format!("{COOKIE}={token}"));
+        let r = if own { r.header("X-Scopsy", "1") } else { r };
+        r.send("").unwrap().status().as_u16()
+    }
+
     fn login(port: u16, pin: &str) -> (u16, Option<String>) {
         let agent: ureq::Agent =
             ureq::Agent::config_builder().http_status_as_error(false).build().into();
@@ -287,7 +359,7 @@ pub mod tests {
 
         let (status, page) = get(s.port, "/", None);
         assert!(status == 200 && !String::from_utf8(page).unwrap().contains(&access.pin));
-        for path in ["/state", "/image"] {
+        for path in ["/state", "/image", "/review"] {
             assert_eq!(get(s.port, path, None), (401, b"PIN needed".to_vec()));
         }
         assert_eq!(get(s.port, "/settings.cfg", Some(&access)).0, 404);
@@ -312,6 +384,35 @@ pub mod tests {
         }
         assert_eq!(login(s.port, &new.pin).0, 429, "has to wait");
         assert_eq!(get(s.port, "/state", Some(&new)).0, 200, "who is in stays in");
+    }
+
+    #[test]
+    fn only_the_page_of_a_known_phone_can_stop() {
+        let access = Access::new();
+        let s = server(&access);
+        assert_eq!(stop(s.port, None, true), 401);
+        assert_eq!(stop(s.port, Some(&access), false), 403);
+        assert_eq!(get(s.port, "/stop", Some(&access)).0, 404, "not by a link");
+        assert!(s.questions().is_empty());
+
+        let port = s.port;
+        let phone = access.clone();
+        let pressed = thread::spawn(move || stop(port, Some(&phone), true));
+        let started = Instant::now();
+        let question = loop {
+            if let Some(q) = s.questions().pop() {
+                break q;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(question.ask, Ask::Stop);
+        question.answer(200, "ok");
+        assert_eq!(pressed.join().unwrap(), 200);
+
+        // The window is stuck: it must not stop anything later on.
+        assert_eq!(stop(s.port, Some(&access), true), 503);
+        assert!(s.questions().is_empty());
     }
 
     #[test]

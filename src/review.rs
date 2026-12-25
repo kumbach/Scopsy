@@ -152,6 +152,21 @@ impl Stacks {
         Ok(())
     }
 
+    /// For the web page: the stacks that have ended, the latest first. The plan
+    /// that is running may still go on with the one of its `planned` target.
+    pub fn completed(&self, planned: Option<&str>) -> Value {
+        let ended = |&i: &usize| {
+            let goes_on = self.current && i + 1 == self.list.len();
+            let goes_on = goes_on && planned == Some(self.list[i].target.as_str());
+            self.list[i].frames > 0 && !self.is_running(i) && !goes_on
+        };
+        let stacks = (0..self.list.len()).rev().filter(ended).map(|i| {
+            let s = &self.list[i];
+            json!({"cells": s.cells(false), "trend": s.trend.for_web()})
+        });
+        json!({"titles": COLUMNS.map(|c| c.0), "stacks": stacks.collect::<Vec<_>>()})
+    }
+
     fn is_running(&self, i: usize) -> bool {
         self.running && i + 1 == self.list.len()
     }
@@ -471,6 +486,30 @@ pub mod tests {
         s.write().unwrap();
         assert!(s.trend().is_none() && s.list[0].trend.is_empty(), "not of M 2");
         assert_eq!(Stacks::load(Some(&temp.0)).summary(), [("M 2", 5)]);
+    }
+
+    #[test]
+    fn phones_get_the_stacks_that_have_ended() {
+        let mut s = Stacks::default();
+        s.see(T, &status("M 1", Some(5)), None);
+        s.add(T + 5, measured(Some(4.0), 900.0));
+        s.see(T + 100, &status("M 2", Some(3)), None);
+        let targets = |s: &Stacks, planned| {
+            let stacks = s.completed(planned)["stacks"].as_array().unwrap().clone();
+            stacks
+                .iter()
+                .map(|s| s["cells"][1][0].as_str().unwrap().into())
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(targets(&s, None), ["M 1"], "the other is running");
+        s.pause();
+        assert_eq!(targets(&s, Some("M 2")), ["M 1"], "only interrupted");
+        assert_eq!(targets(&s, Some("M 3")), ["M 2", "M 1"]);
+        assert_eq!(targets(&s, None), ["M 2", "M 1"]);
+        let all = s.completed(None);
+        assert_eq!(all["titles"].as_array().unwrap().len(), COLUMNS.len());
+        assert!(all["stacks"][0]["trend"].is_null());
+        assert_eq!(all["stacks"][1]["trend"]["points"], json!([[0, 0.0, 0.0]]));
     }
 
     #[test]
