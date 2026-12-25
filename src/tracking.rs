@@ -2,7 +2,7 @@
 //! of the exposures develop during a stack.
 
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, RichText, Stroke};
 use seestar::stars::{Measurement, StarSize};
@@ -20,6 +20,43 @@ const LUMINANCE: Color32 = Color32::from_rgb(0xe7, 0x66, 0x24);
 /// The chart covers at least this change to either side, in percent, so that
 /// it does not make a drama of tiny ones.
 const LEAST_CHANGE: f64 = 10.0;
+
+/// How soon to try again when there was nothing to measure.
+const RETRY: Duration = Duration::from_secs(30);
+
+/// When to fetch and measure the next exposure. Each is about 16 MB, so not
+/// too often.
+#[derive(Default)]
+pub struct Schedule {
+    /// The stack that is being measured, so that a late answer about the
+    /// previous one is ignored.
+    pub stack: u64,
+    pub busy: bool,
+    /// When the last one was measured, and whether that worked.
+    last: Option<(Instant, bool)>,
+    /// Why there is nothing to measure.
+    pub problem: Option<String>,
+}
+
+impl Schedule {
+    /// For a new stack: do not wait with the first measurement.
+    pub fn restart(&mut self) {
+        *self = Schedule { stack: self.stack + 1, ..Default::default() };
+    }
+
+    pub fn due(&self, every: Duration) -> bool {
+        !self.busy
+            && self
+                .last
+                .is_none_or(|(at, ok)| at.elapsed() >= if ok { every } else { every.min(RETRY) })
+    }
+
+    pub fn done(&mut self, problem: Option<String>) {
+        self.busy = false;
+        self.last = Some((Instant::now(), problem.is_none()));
+        self.problem = problem;
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Trend {
@@ -242,6 +279,27 @@ pub mod tests {
     pub fn measured(pixels: Option<f64>, luminance: f64) -> Measurement {
         let stars = pixels.map(|pixels| StarSize { pixels, stars: 50 });
         Measurement { stars, luminance }
+    }
+
+    #[test]
+    fn exposures_are_measured_as_often_as_wanted() {
+        let every = Duration::from_secs(600);
+        let mut s = Schedule::default();
+        assert!(s.due(every), "the first one at once");
+        s.busy = true;
+        assert!(!s.due(every));
+        s.done(None);
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        for (seconds, ok, due) in
+            [(590, true, false), (610, true, true), (20, false, false), (40, false, true)]
+        {
+            s.last = Some((ago(seconds), ok));
+            assert_eq!(s.due(every), due, "{seconds} {ok}");
+        }
+        s.done(Some("no".into()));
+        assert!(!s.due(every) && s.problem.is_some());
+        s.restart();
+        assert!(s.due(every) && s.problem.is_none() && s.stack == 1);
     }
 
     #[test]

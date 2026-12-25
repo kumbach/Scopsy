@@ -13,6 +13,9 @@ use std::time::Duration;
 use eframe::egui;
 use seestar::{Discovered, Notice, Options, RemoteFile, Seestar, SigningKey, Status};
 
+use seestar::plan::Plan;
+use seestar::stars::{measure_exposure, Measurement};
+
 use crate::sky::Site;
 use crate::weather::{self, Weather};
 
@@ -28,6 +31,9 @@ pub enum Msg {
     /// Latitude and longitude, if the telescope knows them.
     Location(u64, Option<(f64, f64)>),
     Status(u64, Box<Status>),
+    /// Session, stack, Unix time, and what was measured in a new exposure, if
+    /// there was one.
+    Measured(u64, u64, i64, Result<Option<Measurement>, String>),
     Weather(Site, Result<Weather, String>),
     Notice(u64, Notice),
     /// A command finished. `op` is set for the long, exclusive ones.
@@ -193,6 +199,40 @@ impl Session {
                 out.send(Msg::ExposureRejected { session, wanted, actual });
             }
             result.map(|_| "changed".into())
+        });
+    }
+
+    /// Start a plan with one `exposure` for all its targets, or with the one
+    /// that is set.
+    pub fn start_plan(&self, plan: Plan, exposure: Option<u32>) {
+        let (out, session) = (self.out.clone(), self.id);
+        self.run(None, "Plan", move |scope, _| {
+            // The plan's times are read against the telescope's own clock.
+            scope.pi_set_time_now()?;
+            // It ignores the exposures in the plan. Rather no plan than one
+            // that wastes the night with a wrong exposure.
+            if let Some(wanted) = exposure {
+                if let Err(e) = scope.set_exposure(wanted) {
+                    let ms = scope.exposure_ms().ok().flatten();
+                    let actual = ms.map(|ms| (ms / 1000) as u32);
+                    out.send(Msg::ExposureRejected { session, wanted, actual });
+                    return Err(e);
+                }
+            }
+            scope.set_view_plan(&plan)?;
+            Ok("sent, the telescope starts it now".into())
+        });
+    }
+
+    /// Measure the newest exposure of a stack that began `age` ago.
+    pub fn measure(&self, stack: u64, age: Duration) {
+        let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
+        thread::spawn(move || {
+            let at = chrono::Utc::now().timestamp();
+            // Never one of an earlier stack.
+            let result = scope.newest_exposure(age.min(Duration::from_secs(300)));
+            let measured = result.map(|image| image.and_then(|i| measure_exposure(&i)));
+            out.send(Msg::Measured(id, stack, at, measured.map_err(|e| e.to_string())));
         });
     }
 

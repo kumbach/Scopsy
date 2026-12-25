@@ -68,6 +68,9 @@ pub struct Frame {
     pub width: usize,
     pub height: usize,
     pub image_id: u16,
+    /// Id of the request that this answers. The images that come by themselves
+    /// have the one of `begin_streaming`.
+    pub request: u8,
     pub payload: Vec<u8>,
 }
 
@@ -99,7 +102,12 @@ impl Frame {
     }
 
     pub fn is_stacked(&self) -> bool {
-        matches!(self.kind, FrameKind::Stacked | FrameKind::Jpeg)
+        match self.kind {
+            FrameKind::Stacked => true,
+            // Single exposures are JPEGs too while the telescope is stacking.
+            FrameKind::Jpeg => self.request == request_id(STACKED),
+            _ => false,
+        }
     }
 
     pub fn decode(&self) -> Result<Image> {
@@ -214,6 +222,11 @@ impl Image {
 
     /// Save the unstretched pixels as FITS: 3 planes for RGB, 1 for Bayer.
     pub fn save_fits(&self, path: impl AsRef<Path>) -> Result<()> {
+        Ok(std::fs::write(path, self.to_fits())?)
+    }
+
+    /// The contents of the file that [`Image::save_fits`] writes.
+    pub fn to_fits(&self) -> Vec<u8> {
         let (channels, bitpix) = match self.pixels {
             Pixels::Rgb8(_) => (3, 8),
             Pixels::Rgb16(_) => (3, 16),
@@ -251,8 +264,33 @@ impl Image {
             }
         }
         out.resize(out.len().next_multiple_of(2880), 0);
-        std::fs::write(path, out)?;
-        Ok(())
+        out
+    }
+
+    /// Read a single exposure as the telescope saves it: 16 bits, one plane.
+    pub fn from_fits(file: &[u8]) -> Result<Image> {
+        let bad = |m: &str| Error::Protocol(format!("unusable FITS file: {m}"));
+        let mut cards = file.chunks_exact(80);
+        let end = cards.position(|c| c.starts_with(b"END ")).ok_or_else(|| bad("no header"))?;
+        let number = |key: &str| {
+            let key = format!("{key:<8}=");
+            let card = file.chunks_exact(80).take(end).find(|c| c.starts_with(key.as_bytes()))?;
+            let value = std::str::from_utf8(&card[9..]).ok()?.split('/').next()?.trim();
+            value.parse::<f64>().ok()
+        };
+        if (number("BITPIX"), number("NAXIS")) != (Some(16.0), Some(2.0)) {
+            return Err(bad("not a single 16-bit plane"));
+        }
+        let size = |key| number(key).filter(|n| (1.0..=65535.0).contains(n)).map(|n| n as usize);
+        let (Some(width), Some(height)) = (size("NAXIS1"), size("NAXIS2")) else {
+            return Err(bad("no size"));
+        };
+        let start = ((end + 1) * 80).next_multiple_of(2880);
+        let data = file.get(start..start + width * height * 2).ok_or_else(|| bad("cut off"))?;
+        let zero = number("BZERO").unwrap_or(0.0) as i32;
+        let pixel = |b: &[u8]| (i16::from_be_bytes([b[0], b[1]]) as i32 + zero).clamp(0, 65535);
+        let pixels = data.chunks_exact(2).map(|b| pixel(b) as u16).collect();
+        Ok(Image { width, height, pixels: Pixels::Bayer16(pixels) })
     }
 }
 
@@ -291,8 +329,21 @@ fn quantile(data: &mut [f32], q: f64) -> f64 {
     lo as f64 + (hi as f64 - lo as f64) * pos.fract()
 }
 
+const STACKED: &str = "get_stacked_img";
+
+/// A different one for every kind of request, to tell the answers apart.
+fn request_id(method: &str) -> u8 {
+    match method {
+        "begin_streaming" => 21,
+        "get_current_img" => 22,
+        STACKED => 23,
+        _ => 2,
+    }
+}
+
 fn send(stream: &mut impl Write, method: &str) -> io::Result<()> {
-    stream.write_all(format!("{}\r\n", json!({"id": 2, "method": method})).as_bytes())
+    let request = json!({"id": request_id(method), "method": method});
+    stream.write_all(format!("{request}\r\n").as_bytes())
 }
 
 fn connect(addr: SocketAddr) -> Result<TcpStream> {
@@ -353,6 +404,7 @@ fn read_frame_noting(r: &mut impl BufRead, receiving: &AtomicBool) -> Result<Fra
         width: u16_at(16),
         height: u16_at(18),
         image_id: u16_at(28) as u16,
+        request: h[15],
         payload,
     })
 }
@@ -367,7 +419,7 @@ fn grab(addr: SocketAddr) -> Result<Frame> {
     let mut stream = connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::with_capacity(64 * 1024, stream.try_clone()?);
-    for method in ["get_stacked_img", "get_current_img"] {
+    for method in [STACKED, "get_current_img"] {
         send(&mut stream, method)?;
         for _ in 0..10 {
             match read_frame(&mut reader) {
@@ -447,7 +499,7 @@ impl ImageStream {
 
     /// Ask for the latest stacked image. Nothing arrives if there is none.
     pub fn request_stacked(&self) -> Result<()> {
-        Ok(send(&mut &self.socket, "get_stacked_img")?)
+        Ok(send(&mut &self.socket, STACKED)?)
     }
 
     /// Ask for the latest single exposure.
@@ -550,6 +602,33 @@ mod tests {
         let mut p = packet(5, 1, 1, &[]);
         p[6..10].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(matches!(read_frame(&mut p.as_slice()), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn tells_a_jpeg_stack_from_a_jpeg_exposure() {
+        for (kind, method, stacked) in [
+            (4, "begin_streaming", false),
+            (4, "get_current_img", false),
+            (4, STACKED, true),
+            (5, STACKED, true),
+            (1, STACKED, false),
+        ] {
+            let mut p = packet(kind, 2, 1, b"abcd");
+            p[15] = request_id(method);
+            let frame = read_frame(&mut &p[..]).unwrap();
+            assert_eq!(frame.is_stacked(), stacked, "{kind} {method}");
+        }
+    }
+
+    #[test]
+    fn reads_the_fits_files_of_exposures() {
+        let pixels = vec![0, 1, 32767, 32768, 40000, 65535];
+        let image = Image { width: 3, height: 2, pixels: Pixels::Bayer16(pixels) };
+        let file = image.to_fits();
+        assert_eq!(Image::from_fits(&file).unwrap(), image);
+        assert!(Image::from_fits(&file[..2885]).is_err() && Image::from_fits(b"").is_err());
+        let colour = Image { width: 1, height: 1, pixels: Pixels::Rgb16(vec![1, 2, 3]) };
+        assert!(Image::from_fits(&colour.to_fits()).is_err());
     }
 
     #[test]

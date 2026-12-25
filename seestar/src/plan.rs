@@ -45,11 +45,18 @@ pub struct Target {
 }
 
 impl Target {
-    /// Use this exposure instead of the telescope's general setting
-    /// (firmware 9+).
+    /// Ask for this exposure instead of the telescope's general setting
+    /// (firmware 9+). The S50 Pro with firmware 10.03 ignores it: use
+    /// [`crate::Seestar::set_exposure`] as well.
     pub fn set_exposure(&mut self, seconds: u32) {
         let camera = json!({"exp_ms": {"stack_l": seconds * 1000}});
         self.extra.insert("camera".into(), camera);
+    }
+
+    /// What [`Target::set_exposure`] has set, in seconds.
+    pub fn exposure(&self) -> Option<u32> {
+        let ms = self.extra.get("camera")?["exp_ms"]["stack_l"].as_u64()?;
+        Some((ms / 1000) as u32)
     }
 }
 

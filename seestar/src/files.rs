@@ -1,14 +1,18 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use chrono::NaiveDateTime;
 use serde_json::Value;
 
 use crate::error::invalid;
+use crate::stream::Image;
 use crate::{Error, Result, Seestar};
 
 const ROOT: &str = "MyWorks";
+/// No single exposure is nearly this large.
+const LARGEST: u64 = 100 << 20;
 
 /// A file on the telescope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,10 +87,51 @@ impl Seestar {
             format!("http://{}/{}", self.ip(), url_quote(&format!("{ROOT}/{folder}/{name}"), true));
         download(&url, name, dest)
     }
+
+    /// The newest single exposure among the saved ones, if it is not older
+    /// than `within`. While stacking, the telescope sends no raw exposures any
+    /// other way. It has to be set to save them.
+    pub fn newest_exposure(&self, within: Duration) -> Result<Option<Image>> {
+        let Some((path, saved)) = newest(&self.get_albums()?) else { return Ok(None) };
+        // Both in the telescope's time, which may differ from this computer's.
+        let now = clock(&self.pi_get_time()?)
+            .ok_or_else(|| Error::Protocol("the telescope did not tell its time".into()))?;
+        if (now - saved).num_seconds() > within.as_secs() as i64 {
+            return Ok(None);
+        }
+        let url = format!("http://{}/{}", self.ip(), url_quote(&format!("{ROOT}/{path}"), true));
+        let mut file = Vec::new();
+        get(&url, &path)?.body_mut().as_reader().take(LARGEST).read_to_end(&mut file)?;
+        Image::from_fits(&file).map(Some)
+    }
 }
 
-fn download(url: &str, name: &str, dest: &Path) -> Result<PathBuf> {
-    check_name(name)?;
+/// Path of the newest single exposure and when it was saved. The list of
+/// albums names the preview of the newest file of each folder.
+fn newest(albums: &Value) -> Option<(String, NaiveDateTime)> {
+    let groups = albums["list"].as_array()?.iter();
+    let folders = groups.flat_map(|group| group["files"].as_array().into_iter().flatten());
+    let exposures = folders.filter(|f| f["name"].as_str().is_some_and(|n| n.ends_with("_sub")));
+    let named = exposures.filter_map(|f| {
+        let path = f["thn"].as_str()?.strip_suffix("_thn.jpg")?;
+        let saved = path.rsplit('_').next()?;
+        let saved = NaiveDateTime::parse_from_str(saved, "%Y%m%d-%H%M%S").ok()?;
+        Some((format!("{path}.fit"), saved))
+    });
+    named.max_by_key(|(_, saved)| *saved)
+}
+
+/// The answer to `pi_get_time`.
+fn clock(t: &Value) -> Option<NaiveDateTime> {
+    let n = |key: &str| t[key].as_u64().map(|v| v as u32);
+    chrono::NaiveDate::from_ymd_opt(n("year")? as i32, n("mon")?, n("day")?)?.and_hms_opt(
+        n("hour")?,
+        n("min")?,
+        n("sec")?,
+    )
+}
+
+fn get(url: &str, name: &str) -> Result<ureq::http::Response<ureq::Body>> {
     // The telescope is on the LAN, so ignore any system-wide web proxy.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
@@ -94,10 +139,15 @@ fn download(url: &str, name: &str, dest: &Path) -> Result<PathBuf> {
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .build()
         .into();
-    let mut response = agent.get(url).call().map_err(|e| match e {
+    agent.get(url).call().map_err(|e| match e {
         ureq::Error::StatusCode(404) => Error::NotFound(name.to_owned()),
         e => Error::Http(e.to_string()),
-    })?;
+    })
+}
+
+fn download(url: &str, name: &str, dest: &Path) -> Result<PathBuf> {
+    check_name(name)?;
+    let mut response = get(url, name)?;
     fs::create_dir_all(dest)?;
     let (path, part) = (dest.join(name), dest.join(format!("{name}.part")));
     let copied = File::create(&part)
@@ -140,6 +190,23 @@ mod tests {
         assert!(download(&cut, "c.fit", &dir).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_newest_exposure() {
+        // As firmware 10.03 answers.
+        let folder = |name: &str, thn: &str| serde_json::json!({"name": name, "thn": thn});
+        let albums = serde_json::json!({"path": "MyWorks", "list": [{"group_name": "DeepSky", "files": [
+            folder("m41_sub", "m41_sub/Light_m41_2.0s_IRCUT_failed_20261224-171141_thn.jpg"),
+            folder("LBN 777_sub", "LBN 777_sub/Light_LBN 777_2.0s_IRCUT_20261224-234058_thn.jpg"),
+            folder("LBN 777", "LBN 777/Stacked_9_LBN 777_2.0s_IRCUT_20261225-010101_thn.jpg"),
+            folder("odd_sub", ""),
+        ]}]});
+        let (path, saved) = newest(&albums).unwrap();
+        assert_eq!(path, "LBN 777_sub/Light_LBN 777_2.0s_IRCUT_20261224-234058.fit");
+        let time = serde_json::json!({"year": 2026, "mon": 12, "day": 24, "hour": 23, "min": 41, "sec": 8});
+        assert_eq!((clock(&time).unwrap() - saved).num_seconds(), 10);
+        assert!(newest(&serde_json::json!({})).is_none() && clock(&Value::Null).is_none());
     }
 
     #[test]

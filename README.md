@@ -33,10 +33,11 @@ another terminal and connect to `127.0.0.1`.
 **Plan** shows how high your targets get between sunset and sunrise. Add targets,
 drag them onto the chart, adjust the blocks underneath, and press **Start this
 plan**. The telescope then works through the plan by itself, even if the app closes.
-Set the gain in **Live View** first; the exposure can be chosen for each target.
+Set the gain in **Live View** first. The telescope uses one exposure for the whole plan: choose
+the same one for every target, or Scopsy asks whether to use the first one for all.
 Right-click a target to edit its name, position and notes, or to remove it.
 **New Plan** starts another one; earlier plans stay in the **Select Plan** list.
-The pencil renames the current one. Not yet tried with a real telescope.
+The pencil renames the current one.
 
 ## Review your stacks
 
@@ -62,7 +63,8 @@ status and the log. It cannot control anything.
 - The trend below the image in **Live View** shows how the size of the stars and the
   luminance develop during a stack, in percent of change since its start. They are measured
   in a single exposure every 2 minutes, or as often as **File / Preferences...** says, which
-  can also switch it off. Each takes about 16 MB over Wi-Fi. Luminance is the mean of all
+  can also switch it off. Scopsy takes the newest file that the telescope has saved, about
+  16 MB over Wi-Fi, so the telescope must be set to save every frame. Luminance is the mean of all
   pixels: it rises with moonlight, dawn or lit clouds. The star size is the half-flux diameter in
   pixels of the sensor. Growing stars mean that focus, tracking or the air got worse.
 - **STOP** ends a plan, slewing, focusing, alignment and stacking. Whether the firmware

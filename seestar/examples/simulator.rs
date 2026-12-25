@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use chrono::{Datelike, Timelike};
 use image::ImageEncoder;
 use seestar::stream::{Image, Pixels};
 use serde_json::{json, Value};
@@ -46,6 +47,8 @@ type Shared = Arc<Mutex<Scope>>;
 type Clients = Arc<Mutex<Vec<TcpStream>>>;
 
 const FILES: usize = 12;
+/// Folder with the exposures of the stack that is running.
+const NOW: &str = "Now_sub";
 
 fn main() {
     let scope: Shared = Arc::new(Mutex::new(Scope {
@@ -64,7 +67,8 @@ fn main() {
         let scope = scope.clone();
         listen(port, move |s| images(s, &scope));
     }
-    listen(80, files);
+    let s = scope.clone();
+    listen(80, move |stream| files(stream, &s));
     let (s, c) = (scope.clone(), clients.clone());
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(5));
@@ -341,8 +345,24 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             s.job += 1;
             json!(0)
         }
-        "get_albums" => json!({"list": [{"files": [
-            {"name": "M 42", "count": 2}, {"name": "M 42_sub", "count": FILES}]}]}),
+        "get_albums" => {
+            let mut folders = vec![
+                json!({"name": "M 42", "count": 2}),
+                json!({"name": "M 42_sub", "count": FILES}),
+            ];
+            // The real one saves every exposure of a stack.
+            if s.stage == Some("Stack") && s.stacked > 0 {
+                let now = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                let thn = format!("{NOW}/Light_{now}_thn.jpg");
+                folders.push(json!({"name": NOW, "count": s.stacked, "thn": thn}));
+            }
+            json!({"list": [{"files": folders}]})
+        }
+        "pi_get_time" => {
+            let t = chrono::Local::now();
+            json!({"year": t.year(), "mon": t.month(), "day": t.day(),
+                   "hour": t.hour(), "min": t.minute(), "sec": t.second()})
+        }
         "get_img_file_page_number" => json!(1),
         "get_img_file_page_name" => json!((0..FILES)
             .map(|i| json!({"name": format!("Light_M 42_20.0s_LP_20261220-0{:05}.fit", 10_000 + i * 21),
@@ -396,9 +416,7 @@ fn run_plan(job: u64, list: Vec<Value>, park: bool, scope: &Shared, clients: &Cl
         if !fast && !wait(start * 60 - now()) {
             return state("cancel");
         }
-        if let Some(ms) = t["camera"]["exp_ms"]["stack_l"].as_i64() {
-            scope.lock().unwrap().exposure_ms = ms;
-        }
+        // The real one ignores the exposure of the target, too.
         give("iscope_start_view", t.clone());
         if !wait(6) {
             return state("cancel");
@@ -419,9 +437,23 @@ fn run_plan(job: u64, list: Vec<Value>, park: bool, scope: &Shared, clients: &Cl
     state("complete");
 }
 
-/// 2 MB of nothing for any path, slowly enough to see progress.
-fn files(mut s: TcpStream) {
-    let _ = s.read(&mut [0u8; 4096]);
+/// The current exposure, or 2 MB of nothing for any other path, slowly enough
+/// to see progress.
+fn files(mut s: TcpStream, scope: &Shared) {
+    let mut request = [0u8; 4096];
+    let n = s.read(&mut request).unwrap_or(0);
+    if String::from_utf8_lossy(&request[..n]).contains(NOW) {
+        // The stars swell slowly, as if the focus drifted, and the sky gets
+        // brighter.
+        let depth = scope.lock().unwrap().stacked.min(60) as f64;
+        let raw = stars(1.0, 1.0 + 0.015 * depth, false);
+        let pixels = raw.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let file = Image { width: W, height: H, pixels: Pixels::Bayer16(pixels) }.to_fits();
+        let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+        let _ = s.write_all(format!("{head} {}\r\n\r\n", file.len()).as_bytes());
+        let _ = s.write_all(&file);
+        return;
+    }
     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2097152\r\n\r\n");
     for _ in 0..16 {
         thread::sleep(Duration::from_millis(40));
@@ -452,11 +484,9 @@ fn images(s: TcpStream, scope: &Shared) {
                     (4, jpeg(&pixels))
                 }
             }
-            // The stars swell slowly, as if the focus drifted, and the sky
-            // gets brighter.
-            Some("ContinuousExposure" | "Stack") if !stacked => {
-                (1, stars(1.0, 1.0 + 0.015 * depth.min(60) as f64, false))
-            }
+            // The real one sends no raw exposures while it is stacking.
+            Some("Stack") if !stacked && !raw => (4, jpeg(&stars(1.0, 1.0, true))),
+            Some("ContinuousExposure") if !stacked => (1, stars(1.0, 1.0, false)),
             _ => (0, Vec::new()),
         };
         let mut header = [0u8; 80];
@@ -464,6 +494,8 @@ fn images(s: TcpStream, scope: &Shared) {
         header[4..6].copy_from_slice(&80u16.to_be_bytes());
         header[6..10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
         header[13] = kind;
+        let request: Value = serde_json::from_str(&line).unwrap_or_default();
+        header[15] = request["id"].as_u64().unwrap_or(0) as u8;
         // As on the real one, a JPEG does not tell its size here.
         if kind == 1 || kind == 5 {
             header[16..18].copy_from_slice(&(W as u16).to_be_bytes());

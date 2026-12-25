@@ -130,6 +130,11 @@ impl Stacks {
         }
     }
 
+    /// Seconds since the stack that is running began.
+    pub fn age(&self, now: i64) -> i64 {
+        self.list.last().filter(|_| self.current).map_or(0, |s| now - s.started)
+    }
+
     /// Of the stack that is running.
     pub fn trend(&self) -> Option<&Trend> {
         self.list.last().filter(|_| self.current).map(|s| &s.trend)

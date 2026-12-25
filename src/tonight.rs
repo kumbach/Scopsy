@@ -1446,7 +1446,8 @@ impl Tonight {
                 }
                 if let Some(camera) = &app.camera {
                     ui.label(RichText::new(camera).color(DIM)).on_hover_text(
-                        "Set these in Live View. An exposure chosen in the table is used instead.",
+                        "Set these under Capture in Live View. An exposure chosen in the table is used \
+                         instead, but the telescope uses one for the whole plan.",
                     );
                 }
             });

@@ -36,6 +36,13 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 - Don't move the real telescope unless the user asks for that action.
 - RA is in decimal hours, Dec in degrees, everywhere in the library.
 
+## Real telescope (S50 Pro, firmware 10.03)
+- While stacking, the image port sends only JPGs, of the stack and of single exposures.
+  Byte 15 of the header is the id of the request, the only way to tell them apart.
+  Raw exposures are only in the files under `<target>_sub`.
+- A plan ignores `camera.exp_ms` of its targets and uses the general exposure setting, so
+  that is set before the plan is sent.
+
 ## Status
 - Tested against the original Python and the simulator. When this was written, it had
   not been confirmed working with a real telescope or as a Windows build. Ask the user.

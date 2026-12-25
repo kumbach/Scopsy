@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Vec2};
+use seestar::stars::Measurement;
 use seestar::stream::Image;
 use seestar::{azimuth_to_compass, Camera, Discovered, Error, Event, Notice, Outcome};
 use seestar::{Filter, OutcomeState, RemoteFile, Status};
@@ -92,6 +93,8 @@ struct Operation {
 enum Confirm {
     NearSun(f64),
     PlanNearSun(f64, Box<seestar::plan::Plan>),
+    /// Seconds to use for all targets of a plan that wants different ones.
+    OneExposure(u32, Box<seestar::plan::Plan>),
     PowerOff,
     Restart,
     /// Equatorial, or else alt-az.
@@ -172,6 +175,7 @@ pub struct App {
     finding: bool,
     live: Option<Live>,
     stacks: Stacks,
+    measuring: tracking::Schedule,
     /// Minutes between two measurements of the stars.
     star_minutes: u64,
     live_on: bool,
@@ -251,6 +255,7 @@ impl App {
             save_problem: None,
             finding: false,
             live: None,
+            measuring: Default::default(),
             star_minutes: saved("star_minutes")
                 .and_then(|v| v.parse().ok())
                 .filter(|m| tracking::MINUTES.contains(m))
@@ -414,6 +419,7 @@ impl App {
         self.download = None;
         self.exposure_s = None;
         self.stack_asked = None;
+        self.measuring.restart();
         self.heater = None;
     }
 
@@ -514,6 +520,11 @@ impl App {
                     }
                     if self.heater_set.is_none_or(|t| t.elapsed() > Duration::from_secs(6)) {
                         self.heater = self.status.dew_heater.or(self.heater);
+                    }
+                }
+                Msg::Measured(id, stack, at, result) if current == Some(id) => {
+                    if stack == self.measuring.stack {
+                        self.measured(at, result);
                     }
                 }
                 Msg::Weather(site, result) => {
@@ -685,21 +696,32 @@ impl App {
         });
     }
 
+    /// Start a plan, or ask first if its targets want different exposures: the
+    /// telescope uses one for all.
     fn start_plan(&mut self, plan: seestar::plan::Plan) {
+        let chosen: Vec<_> = plan.targets.iter().map(|t| t.exposure()).collect();
+        let used: Vec<_> = chosen.iter().map(|&e| e.or(self.exposure_s)).collect();
+        let first = used.iter().flatten().next().copied();
+        match first {
+            Some(first) if chosen.iter().any(|e| e.is_some()) => {
+                if used.iter().any(|&e| e != Some(first)) {
+                    self.confirm = Some(Confirm::OneExposure(first, Box::new(plan)));
+                } else {
+                    self.send_plan(plan, Some(first));
+                }
+            }
+            _ => self.send_plan(plan, None),
+        }
+    }
+
+    fn send_plan(&mut self, plan: seestar::plan::Plan, exposure: Option<u32>) {
+        let Some(s) = self.session() else { return };
+        s.start_plan(plan, exposure);
         self.reset_live();
         // Locks moving and focusing at once; the next status corrects it if
         // the telescope refuses.
         self.status.plan_state = Some("working".into());
-        self.quick("Plan", "sent, the telescope starts it now", move |s| {
-            // The plan's times are read against the telescope's own clock.
-            s.pi_set_time_now()?;
-            let ms =
-                |t: &seestar::plan::Target| t.extra.get("camera")?["exp_ms"]["stack_l"].as_u64();
-            if plan.targets.iter().filter_map(ms).any(|ms| ms < 10_000) {
-                s.unlock_short_exposures()?;
-            }
-            s.set_view_plan(&plan).map(drop)
-        });
+        self.exposure_s = exposure.or(self.exposure_s);
     }
 
     fn stop(&mut self) {
@@ -1377,25 +1399,40 @@ impl App {
         if !stacking && self.stacks.pause() {
             self.write_files();
         }
-        if let Some(live) = &self.live {
-            let measure = stacking && live.camera == Camera::Tele && self.star_minutes > 0;
-            // Tests cannot wait for minutes.
-            let every = Duration::from_secs(if cfg!(test) { 3 } else { self.star_minutes * 60 });
-            *lock(&live.shared.measure_every) = measure.then_some(every);
-            if new {
-                live.shared.measure_soon();
-            }
-            let new = lock(&live.shared.measurement).take();
-            if let (true, Some((at, measurement))) = (measure, new) {
-                self.stacks.add(now - at.elapsed().as_secs() as i64, measurement);
+        if new {
+            // In a plan, the picture of the previous target is still there.
+            self.reset_live();
+            self.measuring.restart();
+        }
+        // Tests cannot wait for minutes.
+        let every = Duration::from_secs(if cfg!(test) { 3 } else { self.star_minutes * 60 });
+        let age = Duration::from_secs(self.stacks.age(now).max(0) as u64);
+        if let (true, Some(s)) = (stacking && self.star_minutes > 0, self.session()) {
+            if self.measuring.due(every) {
+                s.measure(self.measuring.stack, age);
+                self.measuring.busy = true;
             }
         }
     }
 
+    fn measured(&mut self, at: i64, result: Result<Option<Measurement>, String>) {
+        let problem = match result {
+            Ok(Some(m)) => {
+                self.stacks.add(at, m);
+                // Try again soon if it was cloudy, say.
+                m.stars.is_none().then(String::new)
+            }
+            // The first ones take a while.
+            Ok(None) if self.stacks.age(at) < 180 => Some(String::new()),
+            Ok(None) => Some("Nothing to measure: the telescope saves no single exposures".into()),
+            Err(e) => Some(format!("Could not measure: {e}")),
+        };
+        self.measuring.done(problem);
+    }
+
     fn trend(&self, ui: &mut egui::Ui) {
         let every = Duration::from_secs(self.star_minutes * 60);
-        let paused = self.live.as_ref().is_none_or(|l| l.camera != Camera::Tele);
-        let note = paused.then_some("Paused: choose Telescope under Camera to measure");
+        let note = self.measuring.problem.as_deref().filter(|p| !p.is_empty());
         match self.stacks.trend() {
             Some(trend) => trend.show(ui, every, note),
             None => Trend::default().show(ui, every, note),
@@ -1997,6 +2034,15 @@ impl App {
                 ),
                 "Start anyway",
             ),
+            Confirm::OneExposure(seconds, _) => (
+                "One exposure for all targets?",
+                format!(
+                    "The targets in this plan have different exposures, but the telescope uses \
+                     one for the whole plan. Start with {seconds} s for all of them? To use \
+                     another one, cancel and choose it for every target."
+                ),
+                "Start plan",
+            ),
             Confirm::PowerOff => (
                 "Power off the telescope?",
                 "It has to be switched on again by hand. Park it first.".into(),
@@ -2064,6 +2110,15 @@ impl App {
                         Err(Error::ConnectionLost { .. }) => Ok(()),
                         other => other.map(drop),
                     })
+                }
+                (true, Some(Confirm::OneExposure(seconds, mut plan))) => {
+                    // Something may have started while the question was open.
+                    if self.idle() {
+                        plan.targets.iter_mut().for_each(|t| t.set_exposure(seconds));
+                        self.send_plan(*plan, Some(seconds));
+                    } else {
+                        self.say(RED, "The plan was not started: the telescope is busy");
+                    }
                 }
                 (true, Some(Confirm::PowerOff)) => {
                     self.quick("Power off", "shutting down", |s| s.pi_shutdown().map(drop))
@@ -3048,8 +3103,15 @@ mod tests {
         }
 
         b.app.tonight.targets[0].exposure_s = Some(5);
-        b.click("Start this plan");
+        // The other target has the general exposure, and there can be only one.
+        for answer in ["Cancel", "Start plan"] {
+            b.click("Start this plan");
+            assert!(matches!(b.app.confirm, Some(Confirm::OneExposure(5, _))));
+            assert!(!b.app.plan_running());
+            b.click(answer);
+        }
         assert!(b.app.plan_running() && !b.app.idle());
+        assert_eq!(b.app.exposure_s, Some(5));
         b.wait("stacking", |a| a.stacking());
         assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
         assert_eq!(b.app.status.exposure_ms, Some(5000.0));
