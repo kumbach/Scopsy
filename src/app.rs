@@ -2080,7 +2080,7 @@ impl App {
             for (tab, name) in [
                 (Tab::Live, "Live View"),
                 (Tab::Tonight, "Plan"),
-                (Tab::Review, "Review"),
+                (Tab::Review, "Observations"),
                 (Tab::Files, "Captures"),
             ] {
                 let on = self.tab == tab;
@@ -2541,6 +2541,12 @@ impl App {
         {
             self.stacks.stop_asking();
         }
+        if self.tab != Tab::Review || ctx.input(|i| i.viewport().close_requested()) {
+            self.stacks.finish_note();
+        }
+        if self.stacks.take_noted() {
+            self.write_files();
+        }
         if self.tab != Tab::Files
             || self.connect_dialog.is_some()
             || self.preferences.is_some()
@@ -2614,7 +2620,7 @@ impl App {
         self.view.apply(ctx, tonight::drag_layer());
     }
 
-    /// Live view, Review or Captures.
+    /// Live view, Observations or Captures.
     fn telescope_screen(&mut self, ctx: &egui::Context, modal: bool) {
         let block = |ui: &mut egui::Ui| {
             if modal {
@@ -2978,7 +2984,7 @@ mod tests {
         {
             b.menu(&["Theme", name]);
             assert_eq!(b.app.view.name(), name);
-            for tab in ["Live View", "Plan", "Review", "Captures"] {
+            for tab in ["Live View", "Plan", "Observations", "Captures"] {
                 b.click(tab);
                 assert_eq!(colours(&mut b, vec![]), expected, "{name}, {tab}");
             }
@@ -3130,7 +3136,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.app.say(RED, "a long message ".repeat(40));
-        for tab in ["Live View", "Plan", "Review", "Captures"] {
+        for tab in ["Live View", "Plan", "Observations", "Captures"] {
             b.click(tab);
             let before = chrono::Utc::now().timestamp();
             let shapes = b.frame(vec![]).shapes;
@@ -3327,10 +3333,10 @@ mod tests {
         let temp = store::tests::Temp::new("review");
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, Some(temp.0.clone())), ctx };
-        b.click("Review");
+        b.click("Observations");
         assert!(b.app.tab == Tab::Review && b.find("Integration").is_none());
         let (plan, files) = (b.find("Plan").unwrap(), b.find("Captures").unwrap());
-        assert!((plan.x..files.x).contains(&b.find("Review").unwrap().x));
+        assert!((plan.x..files.x).contains(&b.find("Observations").unwrap().x));
         for (target, frames) in [("M 42", 90), ("M 31", 12)] {
             for n in [0, frames] {
                 b.app.status = status(target, Some(n));
@@ -3357,6 +3363,41 @@ mod tests {
         saved.sort(); // both started in the same second
         assert_eq!(saved, [("M 31", 12), ("M 42", 90)]);
 
+        // The pencil of the lowest row, below its date.
+        let write = |b: &mut Bench, events: Vec<Input>| {
+            let mut pencil = b.find("M 42").unwrap();
+            let left = b.find("Started").unwrap().x;
+            (pencil.x, pencil.y) = (left - 8.0, pencil.y + 43.0);
+            b.drag(pencil, pencil);
+            for event in events {
+                b.frame(vec![event]);
+            }
+        };
+        let key = |key| Input::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let kept = |folder: &Path| {
+            let files = store::read_json(&folder.join("Stacks"));
+            let m42 = files.into_iter().find(|(_, v)| v["target"] == "M 42").unwrap();
+            m42.1["note"].as_str().unwrap().to_owned()
+        };
+        write(&mut b, vec![Input::Text("thin clouds ".into()), key(egui::Key::Enter)]);
+        assert!(b.find("thin clouds").is_some());
+        assert_eq!(kept(&temp.0), "thin clouds", "written at once");
+        write(&mut b, vec![Input::Text("no".into()), key(egui::Key::Escape)]);
+        assert!(b.find("thin clouds").is_some());
+        write(&mut b, vec![Input::Text("!".into())]);
+        b.click("M 31"); // anywhere else
+        assert!(b.find("thin clouds!").is_some());
+        write(&mut b, vec![Input::Text("!".into())]);
+        b.click("Live View");
+        b.click("Observations");
+        assert_eq!(kept(&temp.0), "thin clouds!!");
+
         b.click("✖"); // the lowest row
         let kept = "Only the summary is deleted. The images on the telescope are kept.";
         assert!(b.find("Delete summary").is_some() && b.find(kept).is_some());
@@ -3364,7 +3405,7 @@ mod tests {
         assert_eq!(b.app.stacks.summary().len(), 2);
         b.click("✖");
         b.click("Live View");
-        b.click("Review");
+        b.click("Observations");
         assert!(!b.app.stacks.asking());
         b.click("✖");
         b.click("Delete");
@@ -3578,8 +3619,8 @@ mod tests {
         for text in ["All folders", "Deep sky", "M 42  (2)", "Single exposures  (12)"] {
             assert!(b.find(text).is_some(), "{text}");
         }
-        // As from the Review tab.
-        b.click("Review");
+        // As from the Observations tab.
+        b.click("Observations");
         b.app.show_subs("M 42".into());
         b.wait("the folder", |a| a.files.count() == Some(12));
         assert!(b.find("M 42_sub").is_some());

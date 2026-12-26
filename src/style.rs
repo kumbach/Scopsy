@@ -208,8 +208,6 @@ pub enum Icon {
     Capture {
         running: bool,
     },
-    /// Four thumbnails.
-    Subs,
 }
 
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
@@ -221,7 +219,6 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         Icon::ManualFocus => "Manual focus",
         Icon::Mount => "Mount",
         Icon::Capture { running: false } => "Capture",
-        Icon::Subs => "View Subs",
         Icon::Capture { running: true } => "Stop the capture",
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
@@ -260,13 +257,6 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         shape(&[(1.0, 0.0), (-5.9, 1.4), (-0.4, 6.9)], ARROW);
         return response.on_hover_text(name);
     }
-    if icon == Icon::Subs {
-        for (x, y) in [(-4.0, -4.5), (4.0, -4.5), (-4.0, 4.5), (4.0, 4.5)] {
-            let picture = egui::Rect::from_center_size(c + egui::vec2(x, y), egui::vec2(6.0, 7.0));
-            p.rect_filled(picture, 1.0, look.fg_stroke.color);
-        }
-        return response.on_hover_text(name);
-    }
     if let Icon::Capture { running } = icon {
         // Seen at an angle: the top one whole, the others by their near edges.
         let at = |x: f32, y: f32| c + egui::vec2(x, y);
@@ -303,6 +293,49 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         let font = egui::FontId::proportional(11.0);
         p.text(c, egui::Align2::CENTER_CENTER, letters, font, look.fg_stroke.color);
     }
+    response.on_hover_text(name)
+}
+
+/// A button with a pencil, drawn because the fonts have no good one.
+pub fn pencil_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    let look = ui.style().interact(&response);
+    let p = ui.painter();
+    p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
+    // Along the pencil from its point, and across it.
+    let point = rect.center() + egui::vec2(-6.5, 6.5);
+    let at = |along: f32, across: f32| {
+        point
+            + (egui::vec2(along, -along) + egui::vec2(across, across))
+                * std::f32::consts::FRAC_1_SQRT_2
+    };
+    let stroke = egui::Stroke::new(1.4_f32, look.fg_stroke.color);
+    let outline = [(0.0, 0.0), (4.5, -2.7), (17.5, -2.7), (17.5, 2.7), (4.5, 2.7)];
+    let outline = outline.map(|(along, across)| at(along, across)).to_vec();
+    p.add(egui::Shape::closed_line(outline, stroke));
+    p.line_segment([at(14.0, -2.7), at(14.0, 2.7)], stroke);
+    response.on_hover_text(name)
+}
+
+pub const DELETE_BUTTON: egui::Vec2 = egui::vec2(22.0, 20.0);
+
+/// A red button with a cross exactly in its middle, which a text button does not manage.
+pub fn delete_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(DELETE_BUTTON, egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    let look = ui.style().interact(&response);
+    let fill = match response.hovered() {
+        true => Color32::from_rgb(220, 60, 45),
+        false => Color32::from_rgb(180, 40, 30),
+    };
+    let p = ui.painter();
+    p.rect(rect, look.rounding, fill, look.bg_stroke);
+    let font = egui::FontId::proportional(11.0);
+    let cross = p.layout_no_wrap("✖".into(), font, Color32::WHITE);
+    p.galley(rect.center() - cross.mesh_bounds.center().to_vec2(), cross, Color32::WHITE);
     response.on_hover_text(name)
 }
 

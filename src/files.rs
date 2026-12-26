@@ -86,6 +86,16 @@ pub struct Files {
     picked: HashSet<String>,
     /// The last one that was clicked, from where Shift highlights.
     pick_anchor: Option<usize>,
+    /// The one highlighted last, from where the arrow keys go on.
+    pick_cursor: Option<usize>,
+    /// To scroll to, if it is not in sight.
+    reach: Option<usize>,
+    /// Of the grid, when it was drawn last.
+    columns: usize,
+    /// Whole rows that fit.
+    rows: usize,
+    /// The first one in sight.
+    first: usize,
     /// Names of the selected images in the folder that is shown.
     marked: HashSet<String>,
     /// The last one whose box was clicked, from where Shift selects.
@@ -116,6 +126,11 @@ impl Default for Files {
             reveal: false,
             picked: HashSet::new(),
             pick_anchor: None,
+            pick_cursor: None,
+            reach: None,
+            columns: 1,
+            rows: 1,
+            first: 0,
             marked: HashSet::new(),
             anchor: None,
             asking: None,
@@ -251,7 +266,7 @@ impl Files {
             files.sort_by_key(|f| (taken(&f.name).is_none(), taken(&f.name)));
             self.marked.retain(|name| files.iter().any(|f| f.name == *name));
             self.picked.retain(|name| files.iter().any(|f| f.name == *name));
-            self.pick_anchor = None;
+            (self.pick_anchor, self.pick_cursor, self.reach) = (None, None, None);
             self.anchor = None;
             self.files = Some(files);
         }
@@ -297,7 +312,7 @@ impl Files {
         self.viewing = None;
         self.marked.clear();
         self.picked.clear();
-        self.pick_anchor = None;
+        (self.pick_anchor, self.pick_cursor, self.reach) = (None, None, None);
         self.anchor = None;
         if let Shown::Images(folder) = &shown {
             self.files = None;
@@ -602,6 +617,7 @@ impl Files {
         if list.is_empty() {
             ui.label(RichText::new("No images in this folder").color(DIM));
         }
+        self.arrow_keys(ui, list);
         let marked = std::mem::take(&mut self.marked); // borrowed too
         let picked = std::mem::take(&mut self.picked);
         let clicked = self.grid(ui, folder, list.len(), |i| {
@@ -634,6 +650,7 @@ impl Files {
     /// Highlight images as Explorer does: one, one more with Ctrl, or with Shift
     /// all from the last one.
     fn pick(&mut self, list: &[RemoteFile], i: usize, keys: egui::Modifiers) {
+        self.pick_cursor = Some(i);
         let name = &list[i].name;
         if keys.shift {
             let from = self.pick_anchor.filter(|a| *a < list.len()).unwrap_or(i);
@@ -652,6 +669,68 @@ impl Files {
             self.picked.insert(name.clone());
         }
         self.pick_anchor = Some(i);
+    }
+
+    /// Move the highlight, or extend it with Shift. The keys that scroll take it along,
+    /// if there is one; `grid` does the scrolling.
+    fn arrow_keys(&mut self, ui: &egui::Ui, list: &[RemoteFile]) {
+        if !ui.is_enabled() || list.is_empty() {
+            return;
+        }
+        let ([left, right, up, down], shift) = ui.input_mut(|i| {
+            use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+            let keys = [ArrowLeft, ArrowRight, ArrowUp, ArrowDown];
+            let count = |key| i.count_and_consume_key(egui::Modifiers::NONE, key);
+            (keys.map(count), i.modifiers.shift)
+        });
+        let (mut up, mut down) = (up, down);
+        let (mut home, mut end) = (false, false);
+        if !self.picked.is_empty() {
+            ui.input(|i| match i.modifiers.command {
+                true => {
+                    home = i.key_pressed(egui::Key::Home);
+                    end = i.key_pressed(egui::Key::End);
+                }
+                false => {
+                    up += self.rows * i.num_presses(egui::Key::PageUp);
+                    down += self.rows * i.num_presses(egui::Key::PageDown);
+                }
+            });
+        }
+        if left + right + up + down == 0 && !home && !end {
+            return;
+        }
+        // Otherwise egui moves the focus between the buttons as well.
+        ui.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        let last = list.len() - 1;
+        let from = self.pick_cursor.filter(|i| *i <= last);
+        let from = from.or_else(|| list.iter().position(|f| self.picked.contains(&f.name)));
+        let to = match from {
+            _ if home => 0,
+            _ if end => last,
+            None => self.first.min(last),
+            Some(mut i) => {
+                let columns = self.columns;
+                for _ in 0..down {
+                    // The last row may have none right below.
+                    if i / columns < last / columns {
+                        i = (i + columns).min(last);
+                    }
+                }
+                for _ in 0..up {
+                    i = i.checked_sub(columns).unwrap_or(i);
+                }
+                (i + right).min(last).saturating_sub(left)
+            }
+        };
+        let keys = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        self.picked.clear(); // picking one that is highlighted would undo it
+        self.pick(list, to, keys);
+        self.reach = Some(to);
     }
 
     /// Select the highlighted images or not.
@@ -804,7 +883,7 @@ impl Files {
         let room = ui.available_width() - ui.spacing().scroll.bar_width - GAP;
         let columns = (((room + GAP) / (TILE.x + GAP)) as usize).max(1);
         let area = egui::ScrollArea::vertical().id_salt(id).auto_shrink(false);
-        area.show_rows(ui, TILE.y, count.div_ceil(columns), |ui, rows| {
+        let mut shown = area.show_rows(ui, TILE.y, count.div_ceil(columns), |ui, rows| {
             for row in rows {
                 ui.horizontal(|ui| {
                     for i in row * columns..((row + 1) * columns).min(count) {
@@ -813,6 +892,37 @@ impl Files {
                 });
             }
         });
+        // A page is as many whole rows as fit.
+        let (height, row) = (shown.inner_rect.height(), TILE.y + GAP);
+        let rows = ((height + GAP) / row).floor().max(1.0);
+        let page = rows * row;
+        self.rows = rows as usize;
+        let end = (shown.content_size.y - height).max(0.0);
+        let before = shown.state.offset.y;
+        let mut to = before;
+        if ui.is_enabled() {
+            ui.input_mut(|i| {
+                let (none, ctrl) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND);
+                to += page * i.count_and_consume_key(none, egui::Key::PageDown) as f32;
+                to -= page * i.count_and_consume_key(none, egui::Key::PageUp) as f32;
+                if i.consume_key(ctrl, egui::Key::Home) {
+                    to = 0.0;
+                }
+                if i.consume_key(ctrl, egui::Key::End) {
+                    to = end;
+                }
+            });
+        }
+        if let Some(i) = self.reach.take() {
+            let top = (i / columns) as f32 * row;
+            to = to.min(top).max(top + TILE.y - height);
+        }
+        (self.columns, self.first) = (columns, (to.min(end) / row).ceil() as usize * columns);
+        if to != before {
+            shown.state.offset.y = to.clamp(0.0, end);
+            shown.state.store(ui.ctx(), shown.id);
+            ui.ctx().request_repaint();
+        }
         clicked
     }
 
@@ -871,12 +981,20 @@ impl Files {
                 p.rect_stroke(rect.shrink(1.0), 4.0, egui::Stroke::new(2.0_f32, BLUE));
             }
             let corner = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(26.0, 26.0));
-            p.rect_filled(corner, 4.0, Color32::from_black_alpha(170));
             // The whole corner, not to open the image when just missing the box.
             let hit = ui.interact(corner, ui.id().with(("mark", i)), Sense::click());
             let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight);
             let inner = egui::UiBuilder::new().max_rect(corner.shrink(4.0)).layout(layout);
             let mut inner = ui.new_child(inner);
+            // Only an outline, for the picture to show through.
+            let looks = &mut inner.visuals_mut().widgets;
+            for (look, grey) in
+                [(&mut looks.inactive, 200), (&mut looks.hovered, 255), (&mut looks.active, 255)]
+            {
+                look.bg_fill = Color32::TRANSPARENT;
+                look.bg_stroke = egui::Stroke::new(1.5_f32, Color32::from_gray(grey));
+                look.fg_stroke = egui::Stroke::new(2.0_f32, Color32::WHITE);
+            }
             if inner.add(egui::Checkbox::without_text(&mut marked)).changed() || hit.clicked() {
                 return Some(Click::Mark(i));
             }
@@ -1018,7 +1136,7 @@ mod tests {
         files.files_loaded("M 42", list.clone());
         frame(&ctx, &mut files, vec![]);
         frame(&ctx, &mut files, vec![]);
-        // Find the corner of the first tile, wherever it is.
+        // Find the box of the first tile, wherever it is: only an outline.
         let mut at = None;
         let _ = ctx.run(
             egui::RawInput {
@@ -1032,13 +1150,15 @@ mod tests {
                     let list = g.get(egui::LayerId::background())?;
                     let mut all = list.all_entries();
                     all.find_map(|s| match &s.shape {
-                        egui::Shape::Rect(r) if r.rect.size() == vec2(26.0, 26.0) => Some(r.rect),
+                        egui::Shape::Rect(r) if r.stroke.width == 1.5 && r.fill.a() == 0 => {
+                            Some(r.rect)
+                        }
                         _ => None,
                     })
                 });
             },
         );
-        let pos = at.expect("a corner").center();
+        let pos = at.expect("a box").center();
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -1058,6 +1178,135 @@ mod tests {
         assert_eq!(files.marked.len(), 1);
         files.select(Shown::Images("M 42_sub".into()), &mut Vec::new());
         assert!(files.marked.is_empty());
+    }
+
+    #[test]
+    fn keys_scroll_the_thumbnails() {
+        let ctx = egui::Context::default();
+        let mut files = Files::default();
+        files.folders_loaded(folders());
+        files.shown = Shown::Images("M 42".into());
+        let list = (100..200).map(|n| RemoteFile { name: format!("{n}.fit"), size: 1 });
+        files.files_loaded("M 42", list.collect());
+        frame(&ctx, &mut files, vec![]);
+        // The first and the last image that are drawn after pressing a key.
+        let mut press = |key, modifiers| {
+            let key = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            frame(&ctx, &mut files, vec![key]);
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 600.0)));
+            let input = egui::RawInput { screen_rect, ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| drop(files.show(ui, None, true, false)));
+            });
+            let mut drawn = Vec::new();
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    let number = t.galley.text().get(..3).and_then(|n| n.parse::<usize>().ok());
+                    drawn.extend(number.filter(|n| (100..200).contains(n)));
+                }
+            }
+            (*drawn.iter().min().unwrap(), *drawn.iter().max().unwrap())
+        };
+        let (none, ctrl) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND);
+        let top = press(egui::Key::PageUp, none);
+        assert_eq!(top.0, 100, "nothing above");
+        let second = press(egui::Key::PageDown, none);
+        assert!(second.0 > 100 && second.0 <= top.1 + 1, "nothing left out: {top:?} {second:?}");
+        assert!(press(egui::Key::PageDown, none).0 > second.0);
+        assert_eq!(press(egui::Key::PageUp, none), second);
+        let last = press(egui::Key::End, ctrl);
+        assert_eq!(last.1, 199);
+        assert_eq!(press(egui::Key::PageDown, none), last, "nothing below");
+        assert_eq!(press(egui::Key::Home, ctrl), top);
+    }
+
+    #[test]
+    fn arrow_keys_move_the_highlight() {
+        use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+        let ctx = egui::Context::default();
+        let mut files = Files::default();
+        files.folders_loaded(folders());
+        files.shown = Shown::Images("M 42".into());
+        let list = (100..150).map(|n| RemoteFile { name: format!("{n}.fit"), size: 1 });
+        files.files_loaded("M 42", list.collect());
+        frame(&ctx, &mut files, vec![]);
+        let columns = files.columns;
+        assert!(columns > 2 && 50 % columns != 0, "{columns}");
+        // The highlighted ones after pressing a key.
+        let press = |files: &mut Files, key, modifiers| {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 600.0)));
+            let input = egui::RawInput {
+                screen_rect,
+                events: vec![event],
+                modifiers,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| drop(files.show(ui, None, true, false)));
+            });
+            let mut picked: Vec<usize> =
+                files.picked.iter().map(|n| n[..3].parse::<usize>().unwrap() - 100).collect();
+            picked.sort();
+            picked
+        };
+        let (none, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+        assert_eq!(press(&mut files, ArrowDown, none), [0], "none was highlighted");
+        assert_eq!(press(&mut files, ArrowLeft, none), [0]);
+        assert_eq!(press(&mut files, ArrowUp, none), [0]);
+        assert_eq!(press(&mut files, ArrowRight, none), [1]);
+        assert_eq!(press(&mut files, ArrowDown, none), [1 + columns]);
+        assert_eq!(press(&mut files, ArrowRight, shift), [1 + columns, 2 + columns]);
+        assert_eq!(press(&mut files, ArrowLeft, shift), [1 + columns]);
+        assert_eq!(press(&mut files, ArrowUp, none), [1]);
+        assert_eq!(files.first, 0);
+        for _ in 0..20 {
+            press(&mut files, ArrowDown, none);
+        }
+        let last = press(&mut files, ArrowRight, none);
+        assert!(last[0] / columns == 49 / columns && files.first > columns, "scrolled along");
+        for _ in 0..columns {
+            press(&mut files, ArrowRight, none);
+        }
+        assert_eq!(press(&mut files, ArrowRight, none), [49]);
+        assert!(files.marked.is_empty());
+        for _ in 0..20 {
+            press(&mut files, ArrowUp, none);
+        }
+        assert_eq!(files.first, 0, "and back");
+
+        // Scrolling takes it along.
+        use egui::Key::{End, Home, PageDown, PageUp};
+        let ctrl = egui::Modifiers::COMMAND;
+        let page = files.rows * columns;
+        assert_eq!(press(&mut files, Home, ctrl), [0]);
+        press(&mut files, ArrowRight, none);
+        assert_eq!(press(&mut files, PageDown, none), [1 + page]);
+        assert_eq!(files.first, page);
+        assert_eq!(press(&mut files, PageDown, shift).len(), page + 1);
+        assert_eq!(press(&mut files, PageUp, none), [1 + page]);
+        assert_eq!(press(&mut files, End, ctrl), [49]);
+        assert!(files.first > 2 * page);
+        assert_eq!(press(&mut files, PageDown, none), [49]);
+        assert_eq!(press(&mut files, Home, ctrl | shift).len(), 50);
+        assert_eq!(files.first, 0);
+        files.picked.clear();
+        assert!(press(&mut files, PageDown, none).is_empty(), "only scrolls");
+        assert_eq!(files.first, page);
     }
 
     #[test]

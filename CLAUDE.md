@@ -7,7 +7,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 - `src/app.rs` window and state, `session.rs` connection threads and messages,
   `live.rs` image stream, `sky.rs` coordinates, Sun and Moon, `style.rs` look,
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
-  `review.rs` the Review tab and the record of stacks, `tracking.rs` the trend of star size, star count and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
+  `review.rs` the Observations tab and the record of stacks, `tracking.rs` the trend of star size, star count and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
   `files.rs` the Captures tab (tree and thumbnails, it returns what the app has to do),
   `logfile.rs` the log on disk and its rotation,
   `web.rs` and `web.html` the page for phones (it can watch, stop and control the mount; behind a PIN, off by default)

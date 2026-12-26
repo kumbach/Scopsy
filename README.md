@@ -61,10 +61,11 @@ The pencil renames the current one.
 
 ## Review your stacks
 
-**Review** lists every stack that ran while Scopsy was connected, the newest first, with
+**Observations** lists every stack that ran while Scopsy was connected, the newest first, with
 its frames, exposure and filter, and the trend of star size, star count and luminance. Each is a
-JSON file in `Scopsy/Stacks` in your home folder. The icon beside the
-number of frames opens the single exposures of its target in **Captures**. **✖** deletes this summary of a stack, after
+JSON file in `Scopsy/Stacks` in your home folder. **view subs** beside the
+number of frames opens the single exposures of its target in **Captures**. The pencil at the
+bottom left of a stack edits a short note about it: Enter or a click elsewhere keeps it, Esc does not. **✖** deletes this summary of a stack, after
 asking; the images on the telescope are kept. A stack is added when it completes or is stopped.
 
 The log is also written to `Scopsy/logs/scopsy.log` in your home folder. When it reaches 5 MB it is renamed
@@ -80,7 +81,7 @@ shown there in the phone's browser, and enter the PIN. The page has these tabs:
   telescope stops within about a second after you let go, or if the phone loses the network.
 - **Live** shows the latest preview image, and below it the trend.
 - **Status** shows the readings, the details and the log.
-- **Review** lists the stacks that have ended. It is updated when you open it.
+- **Observations** lists the stacks that have ended. It is updated when you open it.
 
 **Stop**, next to the tabs, does the same as **STOP** in the window, without asking. Anyone
 with the PIN can stop the telescope and move its mount, but nothing else.
@@ -138,7 +139,9 @@ with the PIN can stop the telescope and move its mount, but nothing else.
   zooms, dragging moves the image, a double-click fits it, the two buttons fit it or fill the view as in **Live View**, the arrow keys step to the next, Space
   selects it and Esc goes back. Tick images to download them, or to delete them from the
   telescope for good. To tick several at once, highlight them with a click, Ctrl or Shift, and press Space
-  or click the box of one of them.
+  or click the box of one of them. The arrow keys move the highlight, and extend it
+  with Shift. Page Up and Page Down scroll the thumbnails by a page, Ctrl+Home and Ctrl+End go to
+  the first and the last, and the highlight moves along.
 - **Open in Explorer** in **Captures** opens the selected folder in Windows Explorer, or
   without one the telescope's shared folder, `\\<its address>\EMMC Images`.
 - While the telescope is plugged into a computer with USB, its images are a drive on that computer, and

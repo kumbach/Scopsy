@@ -157,28 +157,6 @@ pub fn drag_layer() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_target"))
 }
 
-/// A button with a pencil, drawn because the fonts have no good one.
-fn pencil_button(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Rename this plan")
-    });
-    let look = ui.style().interact(&response);
-    let p = ui.painter();
-    p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
-    // Along the pencil from its point, and across it.
-    let point = rect.center() + vec2(-6.5, 6.5);
-    let at = |along: f32, across: f32| {
-        point + (vec2(along, -along) + vec2(across, across)) * std::f32::consts::FRAC_1_SQRT_2
-    };
-    let stroke = Stroke::new(1.4_f32, look.fg_stroke.color);
-    let outline = [(0.0, 0.0), (4.5, -2.7), (17.5, -2.7), (17.5, 2.7), (4.5, 2.7)];
-    let outline = outline.map(|(along, across)| at(along, across)).to_vec();
-    p.add(egui::Shape::closed_line(outline, stroke));
-    p.line_segment([at(14.0, -2.7), at(14.0, 2.7)], stroke);
-    response
-}
-
 /// Name, RA and Dec of a saved target.
 fn saved_target(v: &Value) -> Option<(&str, f64, f64)> {
     Some((v["name"].as_str()?, v["ra"].as_f64()?, v["dec"].as_f64()?))
@@ -941,7 +919,7 @@ impl Tonight {
             let name = self.suggested_name();
             self.naming = Some(Naming { name, rename: false, problem: None, fresh: true });
         }
-        if pencil_button(ui).on_hover_text("Rename this plan").clicked() {
+        if style::pencil_button(ui, "Rename this plan").clicked() {
             let name = self.plans[self.current].name.clone();
             self.naming = Some(Naming { name, rename: true, problem: None, fresh: true });
         }

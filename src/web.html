@@ -16,7 +16,9 @@
   nav button[aria-current] { background: #1f5fb4; color: #fff; }
   nav #stop { margin-left: auto; min-width: 62px; background: #aa2828; color: #fff; font-weight: 600; }
   nav #stop:disabled { background: #4a3030; color: #969696; }
-  @media (max-width: 350px) { nav button { padding: 0 6px; font-size: 14px; } }
+  /* STOP has to fit beside the others. */
+  @media (max-width: 420px) { nav button { padding: 0 6px; font-size: 14px; } }
+  @media (max-width: 350px) { nav button { padding: 0 4px; font-size: 12px; } }
   header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 10px; }
   h1 { font-size: 18px; margin: 0; }
   small, .dim, dt { color: #969696; font-size: 13px; }
@@ -100,7 +102,7 @@
     <button data-tab="mount">Mount</button>
     <button data-tab="live">Live</button>
     <button data-tab="status">Status</button>
-    <button data-tab="review">Review</button>
+    <button data-tab="review">Observations</button>
     <button id="stop" disabled>Stop</button>
   </div></nav>
   <main>

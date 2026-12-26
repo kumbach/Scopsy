@@ -1,4 +1,4 @@
-//! The Review tab, and the record of every stack that it shows. A stack is
+//! The Observations tab, and the record of every stack that it shows. A stack is
 //! recorded while the app is connected, each in a file of its own.
 
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::night;
 use crate::store;
-use crate::style::{self, icon_button, primary, Icon, DIM, PANEL_TEXT};
+use crate::style::{self, primary, DIM, PANEL_TEXT};
 use crate::tracking::{legend, Trend};
 
 /// A restart of the app during a stack does not make it two, for this long.
@@ -27,7 +27,7 @@ const BUTTON: f32 = 40.0;
 const COLUMNS: [(&str, f32); 6] = [
     ("Started", 130.0),
     ("Target", 160.0),
-    ("Frames", 95.0),
+    ("Frames", 115.0),
     ("Integration", 85.0),
     ("Exposure", 75.0),
     ("Filter", 60.0),
@@ -49,6 +49,8 @@ struct Stack {
     gain: Option<f64>,
     filter: Option<String>,
     trend: Trend,
+    /// Written by the user.
+    note: String,
     /// Name of its file, without extension.
     file: String,
     /// Changed since it was written.
@@ -59,6 +61,27 @@ struct Stack {
 enum Click {
     Subs,
     Remove,
+    Note,
+}
+
+/// The note that is being written.
+struct Editing {
+    /// File of its stack.
+    file: String,
+    text: String,
+    /// Has not got the keyboard yet.
+    fresh: bool,
+    state: Writing,
+}
+
+/// What became of the field of a note in this frame.
+#[derive(PartialEq)]
+enum Writing {
+    /// Its row is not on the screen.
+    Hidden,
+    Active,
+    Done,
+    Cancelled,
 }
 
 #[derive(Default)]
@@ -71,6 +94,9 @@ pub struct Stacks {
     running: bool,
     /// File of the stack to delete, while asking whether to.
     removing: Option<String>,
+    editing: Option<Editing>,
+    /// A note has changed since the app asked.
+    noted: bool,
 }
 
 impl Stacks {
@@ -191,6 +217,22 @@ impl Stacks {
         self.removing = None;
     }
 
+    /// Keep the note that is being written, and close its field.
+    pub fn finish_note(&mut self) {
+        let Some(e) = self.editing.take() else { return };
+        let Some(s) = self.list.iter_mut().find(|s| s.file == e.file) else { return };
+        let note = e.text.trim();
+        if s.note != note {
+            s.note = note.into();
+            (s.dirty, self.noted) = (true, true);
+        }
+    }
+
+    /// Whether a note has changed since this was called last.
+    pub fn take_noted(&mut self) -> bool {
+        std::mem::take(&mut self.noted)
+    }
+
     /// Forget a stack and delete its file.
     fn remove(&mut self, file: &str) -> Result<(), String> {
         let Some(i) = self.list.iter().position(|s| s.file == file) else { return Ok(()) };
@@ -249,6 +291,7 @@ impl Stacks {
     ) -> Option<String> {
         let shown = self.ended(planned);
         if shown.is_empty() {
+            self.finish_note();
             ui.centered_and_justified(|ui| {
                 let text = "No completed stacks yet. Every stack that runs while Scopsy is \
                             connected is added here when it ends.";
@@ -274,7 +317,10 @@ impl Stacks {
         });
         ui.separator();
         ui.spacing_mut().item_spacing.y = 0.0;
-        let (mut remove, mut subs) = (None, None);
+        let (mut remove, mut subs, mut note) = (None, None, None);
+        if let Some(e) = &mut self.editing {
+            e.state = Writing::Hidden;
+        }
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             ROW,
@@ -282,16 +328,56 @@ impl Stacks {
             |ui, rows| {
                 for &i in &shown[rows] {
                     let stack = &self.list[i];
-                    match stack.row(ui, online) {
+                    let editing = self.editing.as_mut().filter(|e| e.file == stack.file);
+                    let writing = editing.is_some();
+                    match stack.row(ui, online, editing) {
                         Some(Click::Remove) => remove = Some(stack.file.clone()),
                         Some(Click::Subs) => subs = Some(stack.target.clone()),
-                        None => {}
+                        // The second click only closes the field.
+                        Some(Click::Note) if !writing => {
+                            note = Some(Editing {
+                                file: stack.file.clone(),
+                                text: stack.note.clone(),
+                                fresh: true,
+                                state: Writing::Active,
+                            });
+                        }
+                        Some(Click::Note) | None => {}
                     }
                 }
             },
         );
+        match self.editing.as_ref().map(|e| &e.state) {
+            Some(Writing::Cancelled) => self.editing = None,
+            Some(Writing::Active) if note.is_none() => {}
+            _ => self.finish_note(),
+        }
+        if note.is_some() {
+            self.editing = note;
+        }
         self.removing = remove.or(self.removing.take());
         subs
+    }
+}
+
+impl Editing {
+    /// Enter or a click elsewhere keeps the note, Esc does not.
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let field = egui::TextEdit::singleline(&mut self.text)
+            .id_salt("stack_note")
+            .char_limit(200)
+            .hint_text("Note")
+            .font(FontId::proportional(12.0))
+            .desired_width(f32::INFINITY);
+        let r = ui.add(field);
+        if std::mem::take(&mut self.fresh) {
+            r.request_focus();
+        }
+        self.state = match () {
+            _ if ui.input(|i| i.key_pressed(egui::Key::Escape)) => Writing::Cancelled,
+            _ if r.has_focus() => Writing::Active,
+            _ => Writing::Done,
+        };
     }
 }
 
@@ -321,7 +407,7 @@ impl Stack {
         ]
     }
 
-    fn row(&self, ui: &mut egui::Ui, online: bool) -> Option<Click> {
+    fn row(&self, ui: &mut egui::Ui, online: bool, editing: Option<&mut Editing>) -> Option<Click> {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let mut x = rect.left() + 8.0;
         let mut subs = Rect::NOTHING;
@@ -332,8 +418,8 @@ impl Stack {
                 // Right beside the number.
                 let font = FontId::proportional(14.0);
                 let number = ui.fonts(|f| f.layout_no_wrap(text.clone(), font, PANEL_TEXT));
-                let at = pos2(x + number.size().x + 8.0, top - 6.0);
-                subs = Rect::from_min_size(at, vec2(28.0, 26.0));
+                let left = x + number.size().x + 8.0;
+                subs = Rect::from_min_max(pos2(left, top), pos2(x + width, top + 18.0));
             }
             for (text, y, size, color) in
                 [(text, top, 14.0, PANEL_TEXT), (more, top + 19.0, 12.0, DIM)]
@@ -348,23 +434,40 @@ impl Stack {
             }
             x += width;
         }
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(subs), |ui| {
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(subs).layout(layout), |ui| {
             let why_not = match () {
                 _ if !online => Some("Connect to the telescope to see the single exposures"),
                 _ if self.target.is_empty() => Some("The target of this stack is not known"),
                 _ => None,
             };
-            let enabled = why_not.is_none();
-            let icon = ui.add_enabled_ui(enabled, |ui| icon_button(ui, Icon::Subs)).inner;
-            if icon.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
+            let link = egui::Link::new(RichText::new("view subs").size(12.0));
+            let link = ui.add_enabled(why_not.is_none(), link);
+            let link = link.on_hover_text("Show the single exposures in Captures");
+            if link.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
                 clicked = Some(Click::Subs);
             }
         });
+        let note = Rect::from_min_max(
+            pos2(rect.left() + 8.0, rect.bottom() - 31.0),
+            pos2(x - 8.0, rect.bottom() - 5.0),
+        );
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(note).layout(layout), |ui| {
+            if style::pencil_button(ui, "Edit the note").clicked() {
+                clicked = Some(Click::Note);
+            }
+            match editing {
+                Some(e) => e.show(ui),
+                None => {
+                    let text = RichText::new(&self.note).size(12.0).color(DIM);
+                    ui.add(egui::Label::new(text).truncate());
+                }
+            }
+        });
         let at = pos2(rect.right() - BUTTON / 2.0, rect.center().y);
-        let button = Rect::from_center_size(at, vec2(28.0, 26.0));
+        let button = Rect::from_center_size(at, style::DELETE_BUTTON);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(button), |ui| {
-            let cross = ui.add(egui::Button::new("✖").min_size(vec2(28.0, 26.0)));
-            if cross.on_hover_text("Delete this summary").clicked() {
+            if style::delete_button(ui, "Delete this summary").clicked() {
                 clicked = Some(Click::Remove);
             }
         });
@@ -389,6 +492,7 @@ impl Stack {
             "exposure_ms": self.exposure_ms,
             "gain": self.gain,
             "filter": self.filter,
+            "note": self.note,
             "trend": self.trend.to_json(),
         })
     }
@@ -409,6 +513,7 @@ impl Stack {
             gain: v["gain"].as_f64(),
             filter: v["filter"].as_str().map(str::to_owned),
             trend: Trend::from_json(&v["trend"]),
+            note: v["note"].as_str().unwrap_or_default().into(),
             file: file.into(),
             dirty: false,
         })
@@ -503,9 +608,8 @@ pub mod tests {
                 });
                 for shape in &out.shapes {
                     if let egui::Shape::Text(t) = &shape.shape {
-                        if t.galley.text() == "3" {
-                            // The icon beside the number of frames.
-                            pos = t.visual_bounding_rect().right_center() + vec2(22.0, 0.0);
+                        if t.galley.text() == "view subs" {
+                            pos = t.visual_bounding_rect().center();
                         }
                     }
                 }
