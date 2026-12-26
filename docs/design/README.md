@@ -16,7 +16,7 @@ the scope, at a desk and unattended. Style: Fitsy's family, more polished.
 ## Decided by the user, 23 December 2026
 - The minimum altitude starts at 20 degrees and can be changed on the screen.
 - Red mode covers **every** screen, not only At the scope. Built, with a
-  green one, as **View** in the menu: `style::View` recolours the whole app at the end of
+  green one, as **Theme** in the menu: `style::View` recolours the whole app at the end of
   a frame, so screens need no colours of their own for it.
 - Overnight is a separate screen.
 

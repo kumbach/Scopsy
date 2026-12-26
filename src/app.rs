@@ -1841,7 +1841,7 @@ impl App {
     fn main_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Seestar", |ui| self.telescope_menu(ui));
         ui.menu_button("Tele Camera", |ui| self.camera_menu(ui));
-        ui.menu_button("View", |ui| {
+        ui.menu_button("Theme", |ui| {
             for view in View::ALL {
                 if ui.radio(self.view == view, view.name()).clicked() {
                     ui.close_menu();
@@ -2798,7 +2798,7 @@ mod tests {
         for (name, expected) in
             [("Red", [true, false, false]), ("Green", [false, true, false]), ("Normal", [true; 3])]
         {
-            b.menu(&["View", name]);
+            b.menu(&["Theme", name]);
             assert_eq!(b.app.view.name(), name);
             for tab in ["Live View", "Plan", "Review", "Captures"] {
                 b.click(tab);

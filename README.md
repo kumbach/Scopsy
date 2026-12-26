@@ -121,7 +121,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - Slewing within 20 degrees of the Sun asks for confirmation. The direction
   buttons do not check.
 - Closing the app or losing Wi-Fi does not stop a running stack.
-- **☰ / View** colours the whole window **Red** or **Green**, to keep your eyes used to the dark.
+- **☰ / Theme** colours the whole window **Red** or **Green**, to keep your eyes used to the dark.
   Things that differ only in colour, such as the lines of the trend, then look alike.
 - **☰ / Seestar / Restart...** restarts the telescope's computer, after asking. It ends whatever
   is running. Give the telescope a minute afterwards before starting a plan.
