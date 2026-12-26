@@ -2494,7 +2494,8 @@ mod tests {
         let image = egui::ColorImage::new([108, 192], Color32::WHITE);
         b.app.texture = Some(b.ctx.load_texture("test", image, Default::default()));
         let texture = b.app.texture.as_ref().unwrap().id();
-        // Where the image is, and the part of the window it may be drawn in.
+        b.app.star_minutes = 0; // no trend
+                                // Where the image is, and the part of the window it may be drawn in.
         let area = |b: &mut Bench| {
             let shapes = b.frame(vec![]).shapes;
             let mut found = shapes.iter().filter_map(|s| match &s.shape {
@@ -2517,7 +2518,7 @@ mod tests {
         assert!((image.width() - view.width()).abs() < 1.0, "{image:?} {view:?}");
         assert!(image.height() > view.height() && (image.center() - view.center()).length() < 1.0);
         // The trend makes the view smaller, but not the image narrower.
-        b.app.status.stage = Some("Stack".into());
+        b.app.star_minutes = 2;
         b.frame(vec![]);
         let (image, less) = area(&mut b);
         assert!(less.height() < view.height() && (image.width() - less.width()).abs() < 1.0);
@@ -2904,6 +2905,39 @@ mod tests {
         assert_eq!(web::tests::get(port, "/state", Some(&b.app.access)).0, 200);
         set(&mut b, "Save");
         assert!(b.app.web.is_none() && !b.app.web_on);
+    }
+
+    /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn a_phone_moves_and_stops_the_mount() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.connect("127.0.0.1".into());
+        b.wait("the connection", |a| a.session().is_some());
+        b.app.start_web();
+        let (port, access) = (b.app.web.as_ref().unwrap().port, b.app.access.clone());
+        let post = |b: &mut Bench, path: &'static str, body: &'static str| {
+            let phone = access.clone();
+            let asked =
+                std::thread::spawn(move || web::tests::post(port, path, body, Some(&phone), true));
+            while !asked.is_finished() {
+                b.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            asked.join().unwrap()
+        };
+        assert_eq!(post(&mut b, "/mount", "open"), 200);
+        assert_eq!(post(&mut b, "/mount", "move 90 1"), 409, "busy with the arm");
+        b.wait("the arm", |a| a.operation.is_none() && a.status.parked == Some(false));
+        assert_eq!(post(&mut b, "/mount", "move 90 1"), 200);
+        assert_eq!(post(&mut b, "/stop", ""), 200);
+        assert_eq!(post(&mut b, "/mount", "move 90 1"), 409, "still held somewhere");
+        b.wait("the stop", |a| a.log.iter().any(|l| l.2 == "Stop: done"));
+        assert_eq!(post(&mut b, "/mount", "park"), 200);
+        b.wait("parking", |a| a.operation.is_none() && a.status.parked == Some(true));
+        let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
