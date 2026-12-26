@@ -205,6 +205,9 @@ impl Session {
                     return Err(e);
                 }
             }
+            if let (Some(refocus), Some(park)) = (plan.refocus, plan.park_at_end) {
+                scope.set_plan_options(refocus, park)?;
+            }
             scope.set_view_plan(&plan)?;
             Ok("sent, the telescope starts it now".into())
         });

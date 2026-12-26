@@ -191,6 +191,17 @@ impl Seestar {
         }
     }
 
+    /// The general settings for plans: refocus on every target, and park at the end.
+    /// They are also in a [`crate::plan::Plan`], but the S50 Pro has them here too.
+    /// One parked after a plan with both switched on here, so set both to be sure. A
+    /// telescope that does not know them is left as it is.
+    pub fn set_plan_options(&self, refocus: bool, park: bool) -> Result<()> {
+        match self.set_setting(json!({"plan_target_af": refocus, "viewplan_gohome": park})) {
+            Ok(_) | Err(Error::Command { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Current stacking exposure in milliseconds.
     pub fn exposure_ms(&self) -> Result<Option<i64>> {
         Ok(self.get_setting()?["exp_ms"]["stack_l"].as_i64())

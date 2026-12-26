@@ -3266,6 +3266,8 @@ mod tests {
         }
 
         b.app.tonight.targets[0].exposure_s = Some(5);
+        b.click("Park when finished");
+        assert!(!b.app.tonight.park);
         // The other target has the general exposure, and there can be only one.
         for answer in ["Cancel", "Start plan"] {
             b.click("Start this plan");
@@ -3278,8 +3280,15 @@ mod tests {
         b.wait("stacking", |a| a.stacking());
         assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
         assert_eq!(b.app.status.exposure_ms, Some(5000.0));
+        let setting = b.app.session().unwrap().scope.get_setting().unwrap();
+        assert_eq!(
+            (&setting["viewplan_gohome"], &setting["plan_target_af"]),
+            (&false.into(), &true.into())
+        );
         assert!(b.app.plan_running());
-        assert!(b.find("The telescope is running a plan").is_some());
+        assert!(b
+            .find("The telescope is running a plan.\nChanges here do not reach it.")
+            .is_some());
 
         b.click("New Plan"); // must not get in the way of STOP
         assert!(b.find("Create").is_some());

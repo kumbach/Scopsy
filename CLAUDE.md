@@ -46,6 +46,8 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   Raw exposures are only in the files under `<target>_sub`.
 - A plan ignores `camera.exp_ms` of its targets and uses the general exposure setting, so
   that is set before the plan is sent.
+- `get_setting` also has `viewplan_gohome` (park) and `plan_target_af` (refocus). It is not known
+  whether they win over the same ones in a plan, so both are set.
 - After a stop, `View.stage` stays (`Stack`) and only `View.state` says `cancel`: use
   `Status::running_stage`.
 

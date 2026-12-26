@@ -36,6 +36,8 @@ struct Scope {
     focus: i64,
     heater: bool,
     raw_images: bool,
+    /// The general settings to refocus and to park in plans.
+    plan_options: [bool; 2],
     /// 0 dark, 1 IR cut, 2 light pollution.
     wheel: i64,
     /// Bumped to cancel whatever is in progress.
@@ -56,6 +58,7 @@ fn main() {
     let scope: Shared = Arc::new(Mutex::new(Scope {
         parked: true,
         eq_mode: true,
+        plan_options: [true, true],
         radec: (5.0, 53.5),
         altaz: (10.0, 180.0),
         exposure_ms: 20_000,
@@ -210,6 +213,7 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             json!(0)
         }
         "get_setting" => json!({
+            "plan_target_af": s.plan_options[0], "viewplan_gohome": s.plan_options[1],
             "exp_ms": {"stack_l": s.exposure_ms}, "heater_enable": s.heater,
             "stack_dither": {"pix": 50, "interval": 5, "enable": true}}),
         "set_setting" => {
@@ -218,6 +222,11 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             }
             if let Some(mode) = p["preview"]["image_transfer_mode"].as_str() {
                 s.raw_images = mode == "Raw";
+            }
+            for (i, name) in ["plan_target_af", "viewplan_gohome"].into_iter().enumerate() {
+                if let Some(on) = p[name].as_bool() {
+                    s.plan_options[i] = on;
+                }
             }
             // As on a real S50 Pro.
             if p.get("heater_enable").is_some() {

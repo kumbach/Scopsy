@@ -49,6 +49,8 @@ position.
 **Plan** shows how high your targets get between sunset and sunrise. Add targets,
 drag them onto the chart, adjust the blocks underneath, and press **Start this
 plan**. The telescope then works through the plan by itself, even if the app closes.
+It has its own copy: changes that you make while it runs, also to **Park when finished**, only
+count when you start the plan again.
 Set the gain in **Live View** first. The telescope uses one exposure for the whole plan: choose
 the same one for every target, or Scopsy asks whether to use the first one for all.
 Right-click a target to edit its name, position and notes, or to remove it.

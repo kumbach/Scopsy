@@ -1453,7 +1453,11 @@ impl Tonight {
                 .on_hover_text("Targets lower than this are marked");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if app.running {
-                    ui.label(RichText::new("The telescope is running a plan").color(style::GREEN));
+                    let text = "The telescope is running a plan.\nChanges here do not reach it.";
+                    ui.label(RichText::new(text).size(12.0).color(style::GREEN)).on_hover_text(
+                        "It got its own copy at the start, with its times and whether to park. To \
+                         change it, stop it and start the plan again.",
+                    );
                     return;
                 }
                 let blocked = match self.blocks.is_empty() {
