@@ -54,6 +54,8 @@ pub enum Msg {
 
 /// What the window needs right after connecting.
 pub struct Ready {
+    /// The address that was used.
+    pub host: String,
     pub scope: Seestar,
     pub status: Status,
     pub exposure_s: Option<u32>,
@@ -104,6 +106,42 @@ pub fn connect(id: u64, host: String, key: PathBuf, out: &Outbox) {
     });
 }
 
+/// Connect to the telescope with this serial number, wherever it is on the
+/// network now. `host` is where it was the last time.
+pub fn connect_last(id: u64, serial: Option<String>, host: String, key: PathBuf, out: &Outbox) {
+    let out = out.clone();
+    thread::spawn(move || {
+        let search = || seestar::discover(Duration::from_secs(2));
+        match open_last(serial.as_deref(), &host, &key, search) {
+            Ok(ready) => out.send(Msg::Connected(id, Box::new(ready))),
+            Err(e) => out.send(Msg::ConnectFailed(id, e)),
+        }
+    });
+}
+
+fn open_last(
+    serial: Option<&str>,
+    host: &str,
+    key: &Path,
+    search: impl FnOnce() -> seestar::Result<Vec<Discovered>>,
+) -> seestar::Result<Ready> {
+    let Some(serial) = serial else { return open(host, key) };
+    // Not every network lets the search through, so a failure is no answer.
+    let found = search().unwrap_or_default();
+    if let Some(d) = found.iter().find(|d| d.serial == serial) {
+        return open(&d.ip.to_string(), key);
+    }
+    let ready = open(host, key)?;
+    // Another telescope may have that address by now.
+    if ready.status.device.serial.as_deref().is_some_and(|s| s != serial) {
+        ready.scope.close();
+        return Err(seestar::Error::NotFound(format!(
+            "the last telescope did not answer, and another one is at {host}"
+        )));
+    }
+    Ok(ready)
+}
+
 /// Older firmware works without a key, so a missing file is not an error here.
 fn open(host: &str, key: &Path) -> seestar::Result<Ready> {
     let key = match key.is_file() {
@@ -114,6 +152,7 @@ fn open(host: &str, key: &Path) -> seestar::Result<Ready> {
     let setting = scope.get_setting()?;
     let camera = scope.get_device_state(&["camera"])?;
     Ok(Ready {
+        host: host.into(),
         status: scope.status()?,
         exposure_s: setting["exp_ms"]["stack_l"].as_u64().map(|ms| (ms / 1000) as u32),
         heater: setting["heater_enable"].as_bool(),
@@ -189,7 +228,7 @@ impl Session {
     }
 
     /// Start a plan with one `exposure` for all its targets, or with the one
-    /// that is set. The same goes for the plan's gain.
+    /// that is set.
     pub fn start_plan(&self, plan: Plan, exposure: Option<u32>) {
         let (out, session) = (self.out.clone(), self.id);
         self.run(None, "Plan", move |scope, _| {
@@ -204,9 +243,6 @@ impl Session {
                     out.send(Msg::ExposureRejected { session, wanted, actual });
                     return Err(e);
                 }
-            }
-            if let Some(gain) = plan.gain {
-                scope.set_gain(gain)?;
             }
             if let (Some(refocus), Some(park)) = (plan.refocus, plan.park_at_end) {
                 scope.set_plan_options(refocus, park)?;
@@ -314,6 +350,31 @@ mod tests {
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator"]
+    fn finds_the_last_telescope_by_its_serial_number() {
+        let address = "127.0.0.1";
+        let at = |serial: &str, ip: &str| Discovered {
+            serial: serial.into(),
+            ip: ip.parse().unwrap(),
+            model: String::new(),
+            ssid: None,
+            clients: None,
+        };
+        let open = |serial, host, found| open_last(serial, host, Path::new(""), || found);
+        // It has moved: nobody is at the old address.
+        let found = vec![at("other", "127.0.0.250"), at("simulator", address)];
+        let ready = open(Some("simulator"), "127.0.0.251", Ok(found)).unwrap();
+        assert_eq!(ready.host, address);
+        ready.scope.close();
+        // The search fails, or the serial number is not known.
+        let failed = Err(seestar::Error::Closed);
+        open(Some("simulator"), address, failed).unwrap().scope.close();
+        open(None, address, Ok(vec![])).unwrap().scope.close();
+        let other = open(Some("other"), address, Ok(vec![]));
+        assert!(matches!(other, Err(seestar::Error::NotFound(_))), "not that one");
+    }
+
     #[test]
     #[ignore = "needs the simulator, started with --fast"]
     fn a_plan_runs_to_its_end_and_parks() {

@@ -22,8 +22,10 @@ cargo run --release
 2. Check the connection without moving anything:
    `cargo run --release -p seestar --example seestar -- probe`
    (this one looks for `seestar.pem` in the current directory)
-3. Choose **☰ / Telescope / Connect...** and pick your telescope, or type its
-   address, and press **Connect**.
+3. Choose **☰ / Seestar / Connect...** and pick your telescope, or type its
+   address, and press **Connect**. Switch on **☰ / Seestar / Auto-connect to last scope** to
+   connect to the same telescope whenever Scopsy starts. It is found by its serial number, so its
+   address may change.
 
 To try it indoors, run `cargo run --release -p seestar --example simulator` in
 another terminal and connect to `127.0.0.1`.
@@ -51,8 +53,7 @@ drag them onto the chart, adjust the blocks underneath, and press **Start this
 plan**. The telescope then works through the plan by itself, even if the app closes.
 It has its own copy: changes that you make while it runs, also to **Park when finished**, only
 count when you start the plan again.
-**Gain** applies to the whole plan and is set when the plan starts. Until you change it there, the
-plan uses the gain set in **Live View**; **Reset** goes back to that. The telescope uses one exposure for the whole plan: choose
+The telescope uses one exposure for the whole plan: choose
 the same one for every target, or Scopsy asks whether to use the first one for all.
 Right-click a target to edit its name, position and notes, or to remove it.
 **New Plan** starts another one; earlier plans stay in the **Select Plan** list.
@@ -61,7 +62,7 @@ The pencil renames the current one.
 ## Review your stacks
 
 **Review** lists every stack that ran while Scopsy was connected, the newest first, with
-its frames, exposure, gain and filter, and the trend of star size, star count and luminance. Each is a
+its frames, exposure and filter, and the trend of star size, star count and luminance. Each is a
 JSON file in `Scopsy/Stacks` in your home folder. **✖** deletes a stack from the list, after
 asking; the images on the telescope are kept. A stack is added when it completes or is stopped.
 
@@ -105,11 +106,11 @@ with the PIN can stop the telescope and move its mount, but nothing else.
   the focus position and buttons to change it; it can stay open while you use the rest.
   The telescope button below them opens such a window with the controls of the mount.
 - The arrow and star below the name of the target select another one to go to.
-- The lowest button on the image opens **Capture**: exposure, gain and **Start stacking**. It has
+- The lowest button on the image opens **Capture**: exposure and **Start stacking**. It has
   a red border while the telescope is stacking; press it then to stop.
-- **☰ / Camera / Save image...** saves the last image, also after the camera is off.
-- While the camera is off, the button in the middle of the view turns it on. **☰ / Camera** starts and stops
-  it too, but does not stop it while the telescope is stacking or busy.
+- **☰ / Tele Camera / Save image...** saves the last image, also after the camera is off.
+- While the camera is off, the button in the middle of the view turns it on. **☰ / Tele Camera** turns it on
+  and off too, but not off while the telescope is stacking or busy.
 - A direction button moves the telescope for up to a second after release.
 - **Mount** at the top of **Live View** sets the mount mode.
   The telescope can change it only by folding its arm, so choosing a different mode moves it.
@@ -119,7 +120,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - Slewing within 20 degrees of the Sun asks for confirmation. The direction
   buttons do not check.
 - Closing the app or losing Wi-Fi does not stop a running stack.
-- **☰ / Telescope / Restart telescope...** restarts the telescope's computer, after asking. It ends whatever
+- **☰ / Seestar / Restart...** restarts the telescope's computer, after asking. It ends whatever
   is running. Give the telescope a minute afterwards before starting a plan.
 - The outside temperature and dew point in **Live View** come from
   [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), so they need the internet. It is sent

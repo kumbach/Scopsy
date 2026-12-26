@@ -127,9 +127,13 @@ pub struct App {
     operations: u64,
     /// Address of the telescope last connected to, or being connected to.
     host: String,
+    /// Serial number of the telescope last connected to.
+    serial: Option<String>,
+    /// Connect to that telescope when the app starts.
+    auto_connect: bool,
     found: Option<Vec<Discovered>>,
     searching: bool,
-    /// Set while Telescope / Connect... is open.
+    /// Set while Seestar / Connect... is open.
     connect_dialog: Option<ConnectDialog>,
     /// Set while Preferences... is open.
     preferences: Option<Preferences>,
@@ -172,7 +176,6 @@ pub struct App {
     mount_window: bool,
 
     exposure_s: Option<u32>,
-    gain: i64,
     heater: Option<bool>,
     /// When the user last switched it. A status from just before that must not
     /// switch it back.
@@ -230,6 +233,8 @@ impl App {
             next_id: 1,
             operations: 0,
             host: saved("host").unwrap_or_default(),
+            serial: saved("serial").filter(|s| !s.is_empty()),
+            auto_connect: saved("auto_connect").is_some_and(|v| v == "true"),
             found: None,
             searching: false,
             connect_dialog: None,
@@ -247,9 +252,9 @@ impl App {
             log: VecDeque::new(),
             message: None,
             show_log: saved("show_log").is_none_or(|v| v != "false"),
-            target: saved("target").unwrap_or_default(),
-            ra: saved("ra").unwrap_or_default(),
-            dec: saved("dec").unwrap_or_default(),
+            target: String::new(),
+            ra: String::new(),
+            dec: String::new(),
             lp_filter: false,
             // Tests have no exe with a catalog next to it.
             catalog: Catalog::open(&match cfg!(test) {
@@ -264,7 +269,6 @@ impl App {
             focus_window: false,
             mount_window: false,
             exposure_s: None,
-            gain: 80,
             heater: None,
             heater_set: None,
             weather: Reports::default(),
@@ -298,6 +302,9 @@ impl App {
         };
         if app.web_on {
             app.start_web();
+        }
+        if app.auto_connect && !app.host.is_empty() {
+            app.connect_last();
         }
         app
     }
@@ -496,6 +503,14 @@ impl App {
         session::connect(self.next_id, host, self.key_file(), &self.out);
     }
 
+    /// To the same telescope as the last time, also if its address changed.
+    fn connect_last(&mut self) {
+        self.next_id += 1;
+        self.link = Link::Connecting;
+        let (serial, host) = (self.serial.clone(), self.host.clone());
+        session::connect_last(self.next_id, serial, host, self.key_file(), &self.out);
+    }
+
     fn disconnect(&mut self) {
         self.next_id += 1; // whatever is still in flight is now out of date
         self.link = Link::Offline;
@@ -518,14 +533,13 @@ impl App {
 
     fn connected(&mut self, id: u64, ready: Ready) {
         let ip = ready.scope.ip();
-        if let Some(gain) = ready.status.gain {
-            self.gain = gain as i64;
-        }
         self.exposure_s = ready.exposure_s;
         self.heater = ready.heater;
         self.heater_set = None;
         self.pattern = ready.debayer_pattern;
         self.status = ready.status;
+        self.host = ready.host;
+        self.serial = self.status.device.serial.clone();
         self.link = Link::Online(Session::new(id, ready.scope, self.out.clone()));
         let model = self.status.device.model.clone().unwrap_or("telescope".into());
         let firmware = self.status.device.firmware.clone().unwrap_or("unknown".into());
@@ -588,11 +602,6 @@ impl App {
                     self.tonight.telescope_at(lat, lon);
                 }
                 Msg::Status(id, status) if current == Some(id) => {
-                    // Also changed by a plan or the phone app. Only a change
-                    // counts, or it would undo what is being entered here.
-                    if let Some(gain) = status.gain.filter(|_| status.gain != self.status.gain) {
-                        self.gain = gain as i64;
-                    }
                     self.status = *status;
                     if self.stacking() {
                         self.stack_asked = None;
@@ -1158,13 +1167,6 @@ impl App {
                     }
                 },
             );
-            ui.add_space(12.0);
-            ui.label("Gain");
-            let r = ui.add(egui::DragValue::new(&mut self.gain).range(0..=tonight::MAX_GAIN));
-            if r.drag_stopped() || r.lost_focus() {
-                let gain = self.gain;
-                self.quick("Gain", "changed", move |scope| scope.set_gain(gain).map(drop));
-            }
         });
     }
 
@@ -1325,7 +1327,7 @@ impl App {
     }
 
     /// The state of the telescope at a glance.
-    fn readings(&self) -> [Reading; 9] {
+    fn readings(&self) -> [Reading; 8] {
         let s = &self.status;
         let mount = s.eq_mode.map(|eq| {
             let mode = mode_name(eq);
@@ -1335,7 +1337,6 @@ impl App {
                 _ => mode.into(),
             }
         });
-        let gain = s.gain.filter(|_| self.camera_on());
         let battery = s.battery_percent.map(|b| match s.charging {
             Some(true) => format!("{b:.0}%, charging"),
             _ => format!("{b:.0}%"),
@@ -1345,7 +1346,6 @@ impl App {
             ("Activity", self.activity(), PANEL_TEXT),
             ("Mount", mount, PANEL_TEXT),
             ("Tilt", s.balance_angle.map(|v| format!("{v:.2}°")), PANEL_TEXT),
-            ("Gain", gain.map(|v| format!("{v:.0}")), PANEL_TEXT),
             ("Scope temp", s.temperature_c.map(degrees), PANEL_TEXT),
             ("Sensor temp", s.sensor_temperature_c.map(degrees), PANEL_TEXT),
             (HEATER, self.heater.map(|on| if on { "On" } else { "Off" }.into()), PANEL_TEXT),
@@ -1446,7 +1446,6 @@ impl App {
                 }
                 let r = ui.add(egui::Label::new(value).truncate());
                 match label {
-                    "Gain" => drop(r.on_hover_text("Of the camera, as the telescope reports it")),
                     "Scope temp" => drop(r.on_hover_text("Inside the telescope")),
                     "Sensor temp" => drop(r.on_hover_text("The main camera's sensor")),
                     _ => {}
@@ -1477,11 +1476,10 @@ impl App {
     }
 
     /// For the phone page, besides the readings.
-    fn details(&self) -> [(&'static str, Option<String>); 5] {
+    fn details(&self) -> [(&'static str, Option<String>); 4] {
         let s = &self.status;
         [
             ("Target", s.target_name.clone()),
-            ("Gain", s.gain.map(|v| format!("{v:.0}"))),
             ("Focus", s.focus_position.map(|v| v.to_string())),
             ("Frames", self.frames()),
             ("Integration", self.integration()),
@@ -1875,8 +1873,8 @@ impl App {
     }
 
     fn main_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Telescope", |ui| self.telescope_menu(ui));
-        ui.menu_button("Camera", |ui| self.camera_menu(ui));
+        ui.menu_button("Seestar", |ui| self.telescope_menu(ui));
+        ui.menu_button("Tele Camera", |ui| self.camera_menu(ui));
         ui.separator();
         if ui.button("Preferences...").clicked() {
             ui.close_menu();
@@ -1914,18 +1912,29 @@ impl App {
             self.disconnect();
             self.say(style::PANEL_TEXT, "Disconnected");
         }
+        let tip = match (self.host.as_str(), &self.serial) {
+            ("", _) => "When Scopsy starts, once you have connected to a telescope".into(),
+            (_, Some(serial)) => {
+                format!("When Scopsy starts, to serial number {serial}, whatever its address")
+            }
+            (host, None) => format!("When Scopsy starts, to {host}"),
+        };
+        let auto = ui.checkbox(&mut self.auto_connect, "Auto-connect to last scope");
+        if auto.on_hover_text(tip).clicked() {
+            ui.close_menu();
+        }
         ui.separator();
         let online = self.session().is_some();
         let tip = "Set the telescope's clock from this computer";
-        let set_clock = ui.add_enabled(online, egui::Button::new("Set telescope clock"));
+        let set_clock = ui.add_enabled(online, egui::Button::new("Set clock"));
         if set_clock.on_hover_text(tip).clicked() {
             ui.close_menu();
             self.quick("Set clock", "set from this computer", |s| s.pi_set_time_now().map(drop));
         }
-        for (name, confirm) in [
-            ("Restart telescope...", Confirm::Restart),
-            ("Power off telescope...", Confirm::PowerOff),
-        ] {
+        ui.separator();
+        for (name, confirm) in
+            [("Restart...", Confirm::Restart), ("Power off...", Confirm::PowerOff)]
+        {
             if ui.add_enabled(online, egui::Button::new(name)).clicked() {
                 ui.close_menu();
                 self.close_dialogs();
@@ -1937,13 +1946,13 @@ impl App {
     fn camera_menu(&mut self, ui: &mut egui::Ui) {
         let usable = self.session().is_some() && !self.reconnecting && self.idle();
         let on = self.camera_on();
-        let start = ui.add_enabled(usable && !on, egui::Button::new("Start camera"));
+        let start = ui.add_enabled(usable && !on, egui::Button::new("Turn on"));
         if start.on_hover_text(CAMERA_TIP).clicked() {
             ui.close_menu();
             self.start_camera();
         }
         // Not while stacking: that would end the stack without a question.
-        let stop = ui.add_enabled(usable && on, egui::Button::new("Stop camera"));
+        let stop = ui.add_enabled(usable && on, egui::Button::new("Turn off"));
         let tip = "Only while the camera is on and the telescope is not stacking or busy";
         if stop.on_disabled_hover_text(tip).clicked() {
             ui.close_menu();
@@ -2018,7 +2027,6 @@ impl App {
             plan_options: firmware.is_some_and(|v| v >= 2900),
             old_firmware: firmware.is_some_and(|v| v < 2900),
             exposure_s: exposure,
-            gain: self.gain,
             catalog: &self.catalog,
         };
         match self.tonight.show(ctx, &context, enabled) {
@@ -2328,10 +2336,9 @@ impl eframe::App for App {
             w => self.window = w,
         }
         storage.set_string("host", self.host.clone());
+        storage.set_string("serial", self.serial.clone().unwrap_or_default());
+        storage.set_string("auto_connect", self.auto_connect.to_string());
         storage.set_string("save_dir", save_dir.unwrap_or_default());
-        storage.set_string("target", self.target.clone());
-        storage.set_string("ra", self.ra.clone());
-        storage.set_string("dec", self.dec.clone());
         storage.set_string("show_log", self.show_log.to_string());
         storage.set_string("star_minutes", self.star_minutes.to_string());
         storage.set_string("web", self.web_on.to_string());
@@ -2560,8 +2567,6 @@ mod tests {
             eq_mode: Some(true),
             tracking: Some(true),
             balance_angle: Some(0.4),
-            gain: Some(110.0),
-            stage: Some("ContinuousExposure".into()),
             temperature_c: Some(41.46),
             sensor_temperature_c: Some(21.19),
             battery_percent: Some(81.0),
@@ -2575,12 +2580,10 @@ mod tests {
         let weather = Weather { temperature: -3.2, dew_point: -4.0 };
         b.app.out.send(Msg::Weather(site, Ok(weather)));
         b.frame(vec![]);
-        let shown = ["EQ, tracking", "0.40°", "110", "41.5 °C", "21.2 °C", "On", "81%, charging"];
+        let shown = ["EQ, tracking", "0.40°", "41.5 °C", "21.2 °C", "On", "81%, charging"];
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
         assert!(at[0].y < b.target_icon().y);
-        b.app.status.state = Some("cancel".into());
-        assert!(b.find("110").is_none(), "the camera is off");
         // The weather is on the image, in the top right corner.
         let shapes = b.frame(vec![]).shapes;
         let weather = ["Outside temp", "-3.2 °C", "Dew point", "-4.0 °C"].map(|text| {
@@ -2709,7 +2712,7 @@ mod tests {
     fn restarting_the_telescope_asks_first() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        b.menu(&["Telescope", "Restart telescope..."]);
+        b.menu(&["Seestar", "Restart..."]);
         assert!(b.app.confirm.is_none(), "not without a telescope");
         b.app.confirm = Some(Confirm::Restart);
         b.frame(vec![]);
@@ -2719,15 +2722,53 @@ mod tests {
     }
 
     #[test]
+    fn connects_at_the_start_if_wanted() {
+        #[derive(Default)]
+        struct Saved(std::collections::HashMap<String, String>);
+        use eframe::Storage;
+        impl Storage for Saved {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn flush(&mut self) {}
+        }
+        let mut saved = Saved::default();
+        let start = |saved: &Saved| {
+            let ctx = egui::Context::default();
+            Bench { app: App::new(&ctx, Some(saved), None), ctx }
+        };
+        for on in [true, false] {
+            let mut b = start(&saved);
+            b.app.disconnect();
+            b.app.host = "127.0.0.1".into();
+            b.menu(&["Seestar", "Auto-connect to last scope"]);
+            assert_eq!(b.app.auto_connect, on);
+            assert!(matches!(b.app.link, Link::Offline), "only at the next start");
+            (b.app.target, b.app.ra, b.app.dec) = ("M 31".into(), "0.7".into(), "41".into());
+            eframe::App::save(&mut b.app, &mut saved);
+            let b = start(&saved);
+            assert_eq!([&b.app.target, &b.app.ra, &b.app.dec], [""; 3], "not kept");
+            assert_eq!(matches!(b.app.link, Link::Connecting), on);
+            assert_eq!(b.app.host, "127.0.0.1");
+        }
+        saved.set_string("auto_connect", "true".into());
+        saved.set_string("host", String::new());
+        assert!(matches!(start(&saved).app.link, Link::Offline), "no telescope yet");
+    }
+
+    #[test]
     fn the_camera_has_a_menu() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         assert!(b.find("Save image...").is_none());
-        b.menu(&["Camera"]);
-        for text in ["Start camera", "Stop camera", "Save image..."] {
+        b.menu(&["Tele Camera"]);
+        for text in ["Turn on", "Turn off", "Save image..."] {
             assert!(b.find(text).is_some(), "{text}");
         }
-        b.click("Start camera");
+        b.click("Turn on");
         assert!(b.app.camera_asked.is_none(), "not without a telescope");
     }
 
@@ -2758,7 +2799,7 @@ mod tests {
         b.app.status.stage = None;
         b.app.capture_dialog = true;
         b.frame(vec![]);
-        for text in ["Capture", "Exposure", "Gain", "Start stacking", "Start camera"] {
+        for text in ["Capture", "Exposure", "Start stacking", "Start camera"] {
             assert!(b.find(text).is_some(), "{text}");
         }
         b.click("Start stacking");
@@ -2843,7 +2884,7 @@ mod tests {
             }
         }
         b.frame(vec![]);
-        for text in ["Integration", "Star size", "Luminance", "00:30:00", "20 s", "80", "0%"] {
+        for text in ["Integration", "Star size", "Luminance", "00:30:00", "20 s", "0%"] {
             assert!(b.find(text).is_some(), "{text}");
         }
         assert!(b.find("M 42").is_some() && b.find("M 31").is_none(), "still running");
@@ -2981,7 +3022,7 @@ mod tests {
         let state = &state["state"];
         assert_eq!(status, 200);
         assert_eq!(state["problem"], "Not connected to a telescope");
-        assert_eq!(state["readings"][7], json!(["Battery", "12%", "#ff6e6e"]));
+        assert_eq!(state["readings"][6], json!(["Battery", "12%", "#ff6e6e"]));
         assert_eq!(state["details"][0], json!(["Target", null]));
         assert!(!state.to_string().contains(&old.pin), "the PIN stays in the app");
         assert_eq!(state["online"], false);
@@ -3055,6 +3096,7 @@ mod tests {
         assert!(b.find("Turn on camera").is_none(), "not without a telescope");
         b.app.connect("127.0.0.1".into());
         b.wait("the connection", |a| a.session().is_some());
+        assert_eq!(b.app.serial.as_deref(), Some("simulator"));
         b.click("STOP"); // whatever another test has left on
         b.wait("the camera to be off", |a| !a.camera_on());
         b.frame(vec![]);
@@ -3067,9 +3109,9 @@ mod tests {
         b.wait("the end", |a| !a.camera_on());
         b.frame(vec![]);
         assert!(b.app.texture.is_none() && b.find("Turn on camera").is_some());
-        b.menu(&["Camera", "Start camera"]);
+        b.menu(&["Tele Camera", "Turn on"]);
         b.wait("the status", |a| a.status.running_stage() == Some("ContinuousExposure"));
-        b.menu(&["Camera", "Stop camera"]);
+        b.menu(&["Tele Camera", "Turn off"]);
         b.wait("the end", |a| !a.camera_on());
     }
 
@@ -3318,7 +3360,7 @@ mod tests {
         b.click("Plan");
         assert!(b.find("Where are you observing from?").is_some());
 
-        b.menu(&["Telescope", "Connect..."]);
+        b.menu(&["Seestar", "Connect..."]);
         b.click("192.168.1.55"); // the hint
         b.frame(vec![Input::Text("127.0.0.1".into())]);
         b.click("Connect");
@@ -3396,7 +3438,6 @@ mod tests {
         }
 
         b.app.tonight.targets[0].exposure_s = Some(5);
-        b.app.tonight.gain = Some(120);
         b.click("Park when finished");
         assert!(!b.app.tonight.park);
         // The other target has the general exposure, and there can be only one.
@@ -3411,7 +3452,6 @@ mod tests {
         b.wait("stacking", |a| a.stacking());
         assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
         assert_eq!(b.app.status.exposure_ms, Some(5000.0));
-        assert_eq!((b.app.status.gain, b.app.gain), (Some(120.0), 120));
         let setting = b.app.session().unwrap().scope.get_setting().unwrap();
         assert_eq!(
             (&setting["viewplan_gohome"], &setting["plan_target_af"]),

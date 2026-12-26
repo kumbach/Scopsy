@@ -24,13 +24,12 @@ const ROW: f32 = 100.0;
 /// For the button at the end of a row.
 const BUTTON: f32 = 40.0;
 /// Titles and widths of the columns. The trend gets what is left.
-const COLUMNS: [(&str, f32); 7] = [
+const COLUMNS: [(&str, f32); 6] = [
     ("Started", 130.0),
     ("Target", 160.0),
     ("Frames", 95.0),
     ("Integration", 85.0),
     ("Exposure", 75.0),
-    ("Gain", 50.0),
     ("Filter", 60.0),
 ];
 
@@ -46,6 +45,7 @@ struct Stack {
     frames: i64,
     dropped: i64,
     exposure_ms: Option<f64>,
+    /// Only kept in the file, not shown.
     gain: Option<f64>,
     filter: Option<String>,
     trend: Trend,
@@ -301,7 +301,6 @@ impl Stack {
             (self.frames.to_string(), dropped.unwrap_or_default()),
             or_dash(self.exposure_ms.map(|ms| integration(self.frames, ms))),
             or_dash(self.exposure_ms.map(|ms| format!("{} s", ms / 1000.0))),
-            or_dash(self.gain.map(|g| format!("{g:.0}"))),
             or_dash(self.filter.clone()),
         ]
     }
@@ -528,6 +527,6 @@ pub mod tests {
         assert_eq!(integration(6001, 60_000.0), "100:01:00");
         assert_eq!(cells[1], ("M 42".into(), "05h 35m, -5.4°".into()));
         assert_eq!(cells[2], ("180".into(), "2 dropped".into()));
-        assert_eq!([3, 4, 5, 6].map(|i| cells[i].0.as_str()), ["01:00:00", "20 s", "80", "-"]);
+        assert_eq!([3, 4, 5].map(|i| cells[i].0.as_str()), ["01:00:00", "20 s", "-"]);
     }
 }

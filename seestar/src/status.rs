@@ -158,7 +158,7 @@ impl Seestar {
         }
     }
 
-    /// Everything a status display needs. Makes six or seven requests; use
+    /// Everything a status display needs. Makes six requests; use
     /// [`Seestar::subscribe`] for live updates in between.
     pub fn status(&self) -> Result<Status> {
         let dev = self.get_device_state(&[
@@ -179,11 +179,7 @@ impl Seestar {
         let wheel = optional(self.get_wheel_position())?;
         // A negative isp_gain means "automatic", not a value.
         let setting = dev["setting"]["isp_gain"].as_f64().filter(|g| *g >= 0.0);
-        let mut gain = app["View"]["gain"].as_f64().or(setting);
-        if gain.is_none() {
-            let control = optional(self.get_control_value("gain"))?;
-            gain = control["value"].as_f64().filter(|g| *g >= 0.0);
-        }
+        let gain = app["View"]["gain"].as_f64().or(setting);
         let (ra, dec) = pair(&equ, "ra", "dec");
         let (alt, az) = pair(&horiz, "alt", "az");
 

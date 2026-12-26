@@ -1,4 +1,4 @@
-//! The Telescope / Connect... dialog: pick one of the telescopes on the network, or
+//! The Seestar / Connect... dialog: pick one of the telescopes on the network, or
 //! type the address of one that the search cannot find.
 
 use std::net::IpAddr;
