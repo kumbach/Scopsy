@@ -208,6 +208,8 @@ pub enum Icon {
     Capture {
         running: bool,
     },
+    /// Four thumbnails.
+    Subs,
 }
 
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
@@ -219,6 +221,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         Icon::ManualFocus => "Manual focus",
         Icon::Mount => "Mount",
         Icon::Capture { running: false } => "Capture",
+        Icon::Subs => "View Subs",
         Icon::Capture { running: true } => "Stop the capture",
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
@@ -257,6 +260,13 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         shape(&[(1.0, 0.0), (-5.9, 1.4), (-0.4, 6.9)], ARROW);
         return response.on_hover_text(name);
     }
+    if icon == Icon::Subs {
+        for (x, y) in [(-4.0, -4.5), (4.0, -4.5), (-4.0, 4.5), (4.0, 4.5)] {
+            let picture = egui::Rect::from_center_size(c + egui::vec2(x, y), egui::vec2(6.0, 7.0));
+            p.rect_filled(picture, 1.0, look.fg_stroke.color);
+        }
+        return response.on_hover_text(name);
+    }
     if let Icon::Capture { running } = icon {
         // Seen at an angle: the top one whole, the others by their near edges.
         let at = |x: f32, y: f32| c + egui::vec2(x, y);
@@ -292,6 +302,55 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     if let Some(letters) = letters {
         let font = egui::FontId::proportional(11.0);
         p.text(c, egui::Align2::CENTER_CENTER, letters, font, look.fg_stroke.color);
+    }
+    response.on_hover_text(name)
+}
+
+/// The buttons that Windows has in the title bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+pub const WINDOW_BUTTON: egui::Vec2 = egui::vec2(46.0, 34.0);
+
+pub fn window_button(ui: &mut egui::Ui, button: WindowButton) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(WINDOW_BUTTON, egui::Sense::click());
+    let name = format!("{button:?}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+    let p = ui.painter();
+    if response.hovered() {
+        let fill = match button {
+            WindowButton::Close => Color32::from_rgb(196, 43, 28),
+            _ => Color32::from_gray(70),
+        };
+        p.rect_filled(rect, 0.0, fill);
+    }
+    let stroke = egui::Stroke::new(1.2_f32, Color32::WHITE);
+    let c = rect.center();
+    let at = |x: f32, y: f32| c + egui::vec2(x, y);
+    match button {
+        WindowButton::Minimize => {
+            p.line_segment([at(-5.0, 0.0), at(5.0, 0.0)], stroke);
+        }
+        WindowButton::Maximize => {
+            let window = egui::Rect::from_center_size(c, egui::Vec2::splat(10.0));
+            p.rect_stroke(window, 1.5, stroke);
+        }
+        WindowButton::Restore => {
+            // One window, and the edges of another behind it.
+            let front = egui::Rect::from_min_max(at(-5.0, -3.0), at(3.0, 5.0));
+            p.rect_stroke(front, 1.5, stroke);
+            let behind = vec![at(-2.5, -5.0), at(5.0, -5.0), at(5.0, 2.5)];
+            p.add(egui::Shape::line(behind, stroke));
+        }
+        WindowButton::Close => {
+            p.line_segment([at(-5.0, -5.0), at(5.0, 5.0)], stroke);
+            p.line_segment([at(-5.0, 5.0), at(5.0, -5.0)], stroke);
+        }
     }
     response.on_hover_text(name)
 }

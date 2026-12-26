@@ -9,6 +9,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
   `review.rs` the Review tab and the record of stacks, `tracking.rs` the trend of star size, star count and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
   `files.rs` the Captures tab (tree and thumbnails, it returns what the app has to do),
+  `logfile.rs` the log on disk and its rotation,
   `web.rs` and `web.html` the page for phones (it can watch, stop and control the mount; behind a PIN, off by default)
 - `src/catalog.rs` finds objects in `catalog.sqlite` (made from Stellarium's catalogue by
   `examples/catalog.rs`, copied next to the exe by `build.rs`), `search.rs` the list of matches
@@ -25,7 +26,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 
 ## Rules
 - Everything the app saves by itself goes into `Scopsy` in the user's home folder
-  (`src/store.rs`), never next to the exe. (`catalog.sqlite` is next to the exe, but only read.) Plans are JSON files named after the plan, stacks are in `Stacks`;
+  (`src/store.rs`), never next to the exe. (`catalog.sqlite` is next to the exe, but only read.) Plans are JSON files in `plans`, named after the plan, stacks are in `Stacks`, the log is in `logs`;
   the target list is `My Targets.json`, whose unknown properties are kept.
   Tests must use a temporary folder instead.
 - `seestar.pem` is looked for in that folder first, then next to the exe.

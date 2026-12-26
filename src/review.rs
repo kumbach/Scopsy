@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::night;
 use crate::store;
-use crate::style::{self, primary, DIM, PANEL_TEXT};
+use crate::style::{self, icon_button, primary, Icon, DIM, PANEL_TEXT};
 use crate::tracking::{legend, Trend};
 
 /// A restart of the app during a stack does not make it two, for this long.
@@ -324,14 +324,16 @@ impl Stack {
     fn row(&self, ui: &mut egui::Ui, online: bool) -> Option<Click> {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let mut x = rect.left() + 8.0;
-        let mut link = Rect::NOTHING;
+        let mut subs = Rect::NOTHING;
         let mut clicked = None;
         let top = rect.top() + 30.0;
         for ((text, more), (title, width)) in self.cells().into_iter().zip(COLUMNS) {
             if title == "Frames" {
-                // Right below the text, which may have one line or two.
-                let y = top + if more.is_empty() { 19.0 } else { 38.0 };
-                link = Rect::from_min_size(pos2(x, y), vec2(width - 8.0, 18.0));
+                // Right beside the number.
+                let font = FontId::proportional(14.0);
+                let number = ui.fonts(|f| f.layout_no_wrap(text.clone(), font, PANEL_TEXT));
+                let at = pos2(x + number.size().x + 8.0, top - 6.0);
+                subs = Rect::from_min_size(at, vec2(28.0, 26.0));
             }
             for (text, y, size, color) in
                 [(text, top, 14.0, PANEL_TEXT), (more, top + 19.0, 12.0, DIM)]
@@ -346,17 +348,15 @@ impl Stack {
             }
             x += width;
         }
-        let layout = egui::Layout::left_to_right(egui::Align::Center);
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(link).layout(layout), |ui| {
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(subs), |ui| {
             let why_not = match () {
                 _ if !online => Some("Connect to the telescope to see the single exposures"),
                 _ if self.target.is_empty() => Some("The target of this stack is not known"),
                 _ => None,
             };
-            let link = egui::Link::new(RichText::new("View Subs").size(12.0));
-            let link = ui.add_enabled(why_not.is_none(), link);
-            let link = link.on_hover_text("Show the single exposures in Captures");
-            if link.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
+            let enabled = why_not.is_none();
+            let icon = ui.add_enabled_ui(enabled, |ui| icon_button(ui, Icon::Subs)).inner;
+            if icon.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
                 clicked = Some(Click::Subs);
             }
         });
@@ -503,8 +503,9 @@ pub mod tests {
                 });
                 for shape in &out.shapes {
                     if let egui::Shape::Text(t) = &shape.shape {
-                        if t.galley.text() == "View Subs" {
-                            pos = t.visual_bounding_rect().center();
+                        if t.galley.text() == "3" {
+                            // The icon beside the number of frames.
+                            pos = t.visual_bounding_rect().right_center() + vec2(22.0, 0.0);
                         }
                     }
                 }

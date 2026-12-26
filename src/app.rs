@@ -6,7 +6,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText, Vec2};
+use eframe::egui::viewport::ResizeDirection;
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Vec2};
 use seestar::stars::Measurement;
 use seestar::stream::Image;
 use seestar::{azimuth_to_compass, Camera, Discovered, Error, Event, Notice, Outcome};
@@ -19,12 +20,15 @@ use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
 use crate::files::{self, Files};
 use crate::live::{lock, Latest, Live, Picture};
+use crate::logfile::LogFile;
 use crate::review::{self, Stacks};
 use crate::search::{self, Search};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::store;
-use crate::style::{self, header, primary, Icon, View, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED};
+use crate::style::{
+    self, header, primary, Icon, View, WindowButton, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED,
+};
 use crate::tonight::{self, Tonight};
 use crate::tracking::{self, Trend};
 use crate::weather::Reports;
@@ -56,6 +60,8 @@ const QUIET: [&str; 10] = [
     "DiskSpace",
     "Stack",
 ];
+
+const GITHUB: &str = "https://github.com/kumbach/Scopsy";
 
 /// The preferences as chosen in the dialog, not saved yet.
 #[derive(Default)]
@@ -139,6 +145,8 @@ pub struct App {
     connect_dialog: Option<ConnectDialog>,
     /// Set while Preferences... is open.
     preferences: Option<Preferences>,
+    /// Whether About is open.
+    about: bool,
     /// Set by STOP, for operations of more than one step.
     stopped: Arc<AtomicBool>,
     /// The window title as last set.
@@ -157,7 +165,11 @@ pub struct App {
     confirm: Option<Confirm>,
     log: VecDeque<(String, Color32, String)>,
     message: Option<(Color32, String)>,
+    /// The same log on disk. `None` without the app's folder.
+    log_file: Option<LogFile>,
     show_log: bool,
+    /// That of Windows, above the menu bar.
+    title_bar: bool,
     view: View,
 
     target: String,
@@ -243,6 +255,7 @@ impl App {
             searching: false,
             connect_dialog: None,
             preferences: None,
+            about: false,
             stopped: Default::default(),
             title: String::new(),
             window: saved(WINDOW).filter(|w| !is_minimized(w)),
@@ -254,8 +267,10 @@ impl App {
             operation: None,
             confirm: None,
             log: VecDeque::new(),
+            log_file: folder.as_deref().map(LogFile::new),
             message: None,
             show_log: saved("show_log").is_none_or(|v| v != "false"),
+            title_bar: saved("title_bar").is_none_or(|v| v != "false"),
             view: View::from_name(&saved("view").unwrap_or_default()),
             target: String::new(),
             ra: String::new(),
@@ -304,6 +319,10 @@ impl App {
             save_dir: saved("save_dir").map(PathBuf::from).filter(|p| p.is_dir()),
             download: None,
         };
+        if let Some(file) = &mut app.log_file {
+            // A problem with the file shows with the first message.
+            let _ = file.write(false, concat!("Scopsy ", env!("CARGO_PKG_VERSION"), " started"));
+        }
         if app.web_on {
             app.start_web();
         }
@@ -462,8 +481,15 @@ impl App {
     }
 
     fn note(&mut self, color: Color32, text: impl Into<String>) {
+        let text = text.into();
         let time = chrono::Local::now().format("%H:%M:%S").to_string();
-        self.log.push_back((time, color, text.into()));
+        let written = self.log_file.as_mut().map_or(Ok(()), |f| f.write(color == RED, &text));
+        self.log.push_back((time.clone(), color, text));
+        if let Err(e) = written {
+            // Said once: without the file until the next start.
+            self.log_file = None;
+            self.log.push_back((time, RED, format!("Could not write the log file: {e}")));
+        }
         while self.log.len() > LOG_LINES {
             self.log.pop_front();
         }
@@ -968,6 +994,57 @@ fn describe(e: &Event) -> String {
 }
 
 const WINDOW: &str = "window";
+
+/// In the corner where Windows has them, and as there above every dialog.
+fn window_buttons(ctx: &egui::Context) {
+    let corner = ctx.screen_rect().right_top();
+    let area = egui::Area::new(egui::Id::new("window_buttons")).order(egui::Order::Tooltip);
+    let area = area.fixed_pos(corner - egui::vec2(3.0 * style::WINDOW_BUTTON.x, 0.0));
+    area.fade_in(false).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let maximized = ui.input(|i| i.viewport().maximized).unwrap_or(false);
+            let size = if maximized { WindowButton::Restore } else { WindowButton::Maximize };
+            for button in [WindowButton::Minimize, size, WindowButton::Close] {
+                if style::window_button(ui, button).clicked() {
+                    ui.ctx().send_viewport_cmd(match button {
+                        WindowButton::Minimize => egui::ViewportCommand::Minimized(true),
+                        WindowButton::Maximize => egui::ViewportCommand::Maximized(true),
+                        WindowButton::Restore => egui::ViewportCommand::Maximized(false),
+                        WindowButton::Close => egui::ViewportCommand::Close,
+                    });
+                }
+            }
+        });
+    });
+}
+
+/// From the file with the settings, before there is a window: to take the title bar
+/// away later would make the window a little larger with every start.
+pub fn has_title_bar(settings: &str) -> bool {
+    !settings.lines().any(|l| l.trim().trim_end_matches(',') == r#""title_bar": "false""#)
+}
+
+/// Which edge or corner of the window this is, if any.
+fn edge(window: Rect, at: Pos2) -> Option<ResizeDirection> {
+    if !window.contains(at) || window.shrink(4.0).contains(at) {
+        return None;
+    }
+    // The corners are easier to hit than they are thick.
+    let corner = window.shrink(14.0);
+    let (west, east) = (at.x < corner.left(), at.x > corner.right());
+    let (north, south) = (at.y < corner.top(), at.y > corner.bottom());
+    Some(match (north, south, west, east) {
+        (true, _, true, _) => ResizeDirection::NorthWest,
+        (true, _, _, true) => ResizeDirection::NorthEast,
+        (_, true, true, _) => ResizeDirection::SouthWest,
+        (_, true, _, true) => ResizeDirection::SouthEast,
+        (true, ..) => ResizeDirection::North,
+        (_, true, ..) => ResizeDirection::South,
+        (_, _, true, _) => ResizeDirection::West,
+        _ => ResizeDirection::East,
+    })
+}
 
 /// Is this how eframe saves a minimized window?
 fn is_minimized(window: &str) -> bool {
@@ -1596,20 +1673,36 @@ impl App {
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
-            if let Some(o) = &self.operation {
-                ui.add(egui::Spinner::new().size(16.0));
-                ui.label(RichText::new(&o.name).strong());
-                ui.label(format!("{} s", o.started.elapsed().as_secs()));
-                ui.label(RichText::new(&o.progress).color(DIM));
-                ui.ctx().request_repaint_after(Duration::from_millis(500));
-            } else if matches!(self.link, Link::Connecting) {
-                ui.add(egui::Spinner::new().size(16.0));
-                ui.label(format!("Connecting to {}...", self.host));
-            } else if let Some((color, text)) = &self.message {
-                ui.add(egui::Label::new(RichText::new(text).color(*color)).truncate());
-            }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // First, so that a long message is cut off and not the times.
+            let now = chrono::Utc::now();
+            let local = now.with_timezone(&chrono::Local);
+            ui.label(format!("UTC {}", now.format("%H:%M:%S")));
+            ui.add_space(12.0);
+            ui.label(format!("Local {}", local.format("%H:%M:%S")));
+            ui.add_space(12.0);
+            // When the next second starts.
+            let rest = 1000 - now.timestamp_subsec_millis().min(999);
+            ui.ctx().request_repaint_after(Duration::from_millis(rest.into()));
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.with_layout(layout, |ui| self.progress(ui));
         });
+    }
+
+    /// What is going on, or the last message.
+    fn progress(&self, ui: &mut egui::Ui) {
+        if let Some(o) = &self.operation {
+            ui.add(egui::Spinner::new().size(16.0));
+            ui.label(RichText::new(&o.name).strong());
+            ui.label(format!("{} s", o.started.elapsed().as_secs()));
+            ui.add(egui::Label::new(RichText::new(&o.progress).color(DIM)).truncate());
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        } else if matches!(self.link, Link::Connecting) {
+            ui.add(egui::Spinner::new().size(16.0));
+            ui.label(format!("Connecting to {}...", self.host));
+        } else if let Some((color, text)) = &self.message {
+            ui.add(egui::Label::new(RichText::new(text).color(*color)).truncate());
+        }
     }
 
     /// Where the telescope points, in the coordinates its mount follows.
@@ -1848,12 +1941,22 @@ impl App {
                     self.set_view(view);
                 }
             }
+            ui.separator();
+            if ui.checkbox(&mut self.title_bar, "Title Bar").clicked() {
+                ui.close_menu();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(self.title_bar));
+            }
         });
         ui.separator();
         if ui.button("Preferences...").clicked() {
             ui.close_menu();
             self.close_dialogs();
             self.preferences = Some(Preferences::default());
+        }
+        if ui.button("About").clicked() {
+            ui.close_menu();
+            self.close_dialogs();
+            self.about = true;
         }
         ui.separator();
         if ui.button("Exit").clicked() {
@@ -1867,6 +1970,7 @@ impl App {
         self.target_dialog = false;
         self.capture_dialog = false;
         self.preferences = None;
+        self.about = false;
         self.confirm = None;
     }
 
@@ -1899,6 +2003,7 @@ impl App {
             self.target_dialog = false;
             self.capture_dialog = false;
             self.preferences = None;
+            self.about = false;
             self.open_connect_dialog();
         }
         // Stays available while connecting or reconnecting, as the way to
@@ -1992,6 +2097,10 @@ impl App {
             }
             // On every screen, so that it can always be reached.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.title_bar {
+                    // Well apart from STOP.
+                    ui.add_space(3.0 * style::WINDOW_BUTTON.x + 16.0);
+                }
                 let text = RichText::new("STOP").size(16.0).strong().color(Color32::WHITE);
                 let button = egui::Button::new(text)
                     .fill(Color32::from_rgb(170, 40, 40))
@@ -2006,8 +2115,50 @@ impl App {
                 } else {
                     ui.label(RichText::new("Not connected").color(DIM));
                 }
+                self.move_window(ui);
             });
         });
+    }
+
+    /// The free part of the menu bar stands in for a hidden title bar.
+    fn move_window(&self, ui: &mut egui::Ui) {
+        if self.title_bar {
+            return;
+        }
+        let free = ui.available_rect_before_wrap();
+        let free = ui.interact(free, ui.id().with("move"), Sense::click_and_drag());
+        if free.double_clicked() {
+            let maximized = ui.input(|i| i.viewport().maximized).unwrap_or(false);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        } else if free.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    /// Without the title bar, the window has no border to change its size either.
+    fn resize_window(&self, ctx: &egui::Context) {
+        let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+        if self.title_bar || maximized {
+            return;
+        }
+        let (at, pressed, down) = ctx
+            .input(|i| (i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.any_down()));
+        let Some(edge) = at.and_then(|at| edge(ctx.screen_rect(), at)) else { return };
+        if pressed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(edge));
+        }
+        if pressed || !down {
+            ctx.set_cursor_icon(match edge {
+                ResizeDirection::North | ResizeDirection::South => egui::CursorIcon::ResizeVertical,
+                ResizeDirection::East | ResizeDirection::West => egui::CursorIcon::ResizeHorizontal,
+                ResizeDirection::NorthEast | ResizeDirection::SouthWest => {
+                    egui::CursorIcon::ResizeNeSw
+                }
+                ResizeDirection::NorthWest | ResizeDirection::SouthEast => {
+                    egui::CursorIcon::ResizeNwSe
+                }
+            });
+        }
     }
 
     fn tonight_screen(&mut self, ctx: &egui::Context, enabled: bool) {
@@ -2085,6 +2236,24 @@ impl App {
         add(model, 11.0, DIM);
         ui.add_space(6.0);
         ui.add(egui::Label::new(text).halign(egui::Align::Max).extend());
+    }
+
+    fn show_about(&mut self, ctx: &egui::Context, below_menu: f32) {
+        if !self.about {
+            return;
+        }
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        style::dialog(ctx, below_menu, egui::vec2(360.0, 170.0), "About", |ui| {
+            ui.label(RichText::new("Scopsy").size(24.0).strong());
+            ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
+            ui.add_space(8.0);
+            ui.hyperlink(GITHUB);
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close |= ui.add(primary("Close")).clicked();
+            });
+        });
+        self.about = !close;
     }
 
     fn show_preferences(&mut self, ctx: &egui::Context, below_menu: f32) {
@@ -2340,6 +2509,7 @@ impl eframe::App for App {
         storage.set_string("save_dir", save_dir.unwrap_or_default());
         storage.set_string("view", self.view.name().into());
         storage.set_string("show_log", self.show_log.to_string());
+        storage.set_string("title_bar", self.title_bar.to_string());
         storage.set_string("star_minutes", self.star_minutes.to_string());
         storage.set_string("web", self.web_on.to_string());
         storage.set_string("web_access", self.access.settings());
@@ -2366,6 +2536,7 @@ impl App {
         if self.tab != Tab::Review
             || self.connect_dialog.is_some()
             || self.preferences.is_some()
+            || self.about
             || self.confirm.is_some()
         {
             self.stacks.stop_asking();
@@ -2373,6 +2544,7 @@ impl App {
         if self.tab != Tab::Files
             || self.connect_dialog.is_some()
             || self.preferences.is_some()
+            || self.about
             || self.confirm.is_some()
         {
             self.files.stop_asking();
@@ -2380,6 +2552,7 @@ impl App {
         // Keeps the keyboard, too, away from what is behind the dialog.
         let modal = self.connect_dialog.is_some()
             || self.preferences.is_some()
+            || self.about
             || self.target_dialog
             || self.capture_dialog
             || self.stacks.asking()
@@ -2424,6 +2597,7 @@ impl App {
         self.confirm_dialog(ctx);
         self.show_connect_dialog(ctx);
         self.show_preferences(ctx, below_menu);
+        self.show_about(ctx, below_menu);
         self.show_target_dialog(ctx, below_menu);
         self.show_capture_dialog(ctx, below_menu);
         if let Err(e) = self.stacks.removing_dialog(ctx, below_menu) {
@@ -2432,6 +2606,10 @@ impl App {
         let busy = self.capturing() || self.plan_running();
         let actions = self.files.delete_dialog(ctx, below_menu, busy);
         self.files_actions(actions);
+        if !self.title_bar {
+            window_buttons(ctx);
+        }
+        self.resize_window(ctx);
         // After everything has been drawn.
         self.view.apply(ctx, tonight::drag_layer());
     }
@@ -2945,6 +3123,202 @@ mod tests {
         assert!(b.find("Not in the catalog").is_some());
         b.menu(&["Preferences..."]);
         assert!(!b.app.target_dialog && b.app.preferences.is_some(), "one at a time");
+    }
+
+    #[test]
+    fn the_times_are_at_the_bottom_right() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.say(RED, "a long message ".repeat(40));
+        for tab in ["Live View", "Plan", "Review", "Captures"] {
+            b.click(tab);
+            let before = chrono::Utc::now().timestamp();
+            let shapes = b.frame(vec![]).shapes;
+            let after = chrono::Utc::now().timestamp();
+            // In the bar: the log above it has the message too.
+            let text = |wanted: &dyn Fn(&str) -> bool| {
+                shapes.iter().rev().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if wanted(t.galley.text()) && t.pos.y > 820.0 => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+            };
+            let time = |utc: bool| {
+                (before..=after).find_map(|t| {
+                    let t = chrono::DateTime::from_timestamp(t, 0).unwrap();
+                    let local = t.with_timezone(&chrono::Local);
+                    text(&|s| match utc {
+                        true => s == t.format("UTC %H:%M:%S").to_string(),
+                        false => s == local.format("Local %H:%M:%S").to_string(),
+                    })
+                })
+            };
+            let (local, utc) = (time(false).expect("local"), time(true).expect("UTC"));
+            assert!(utc.right() > 1380.0 && utc.top() > 820.0, "{tab}: {utc:?}");
+            assert!(local.right() < utc.left());
+            let message = text(&|s| s.starts_with("a long message")).unwrap();
+            assert!(message.left() < 20.0 && message.right() < local.left(), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn buttons_stand_in_for_those_of_the_title_bar() {
+        use egui::ViewportCommand::{self as Command, Close, Maximized, Minimized};
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.frame(vec![]);
+        let stop = b.find("STOP").unwrap().x;
+        let click = |b: &mut Bench, x: f32, maximized: bool| {
+            let pos = pos2(x, 20.0);
+            let button = |pressed| Input::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let mut asked: Vec<Command> = Vec::new();
+            for event in [Input::PointerMoved(pos), button(true), button(false)] {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 850.0))),
+                    events: vec![event],
+                    ..Default::default()
+                };
+                input.viewports.entry(input.viewport_id).or_default().maximized = Some(maximized);
+                let out = b.ctx.clone().run(input, |ctx| b.app.draw(ctx));
+                asked.extend(out.viewport_output.into_values().flat_map(|v| v.commands));
+            }
+            asked
+        };
+        let (minimize, size, close) = (1285.0, 1331.0, 1377.0);
+        for x in [minimize, size, close] {
+            assert_eq!(click(&mut b, x, false), [], "Windows has its own");
+        }
+        b.app.title_bar = false;
+        b.frame(vec![]);
+        b.frame(vec![]);
+        assert!(b.find("STOP").unwrap().x < stop - 130.0, "makes room");
+        // Also while a dialog has the menu bar disabled.
+        for dialog in [false, true] {
+            if dialog {
+                b.app.open_connect_dialog();
+            }
+            assert_eq!(click(&mut b, minimize, false), [Minimized(true)]);
+            assert_eq!(click(&mut b, size, false), [Maximized(true)]);
+            assert_eq!(click(&mut b, size, true), [Maximized(false)]);
+            assert_eq!(click(&mut b, close, true), [Close]);
+        }
+    }
+
+    #[test]
+    fn the_title_bar_can_be_hidden() {
+        use eframe::App as _;
+        use egui::ViewportCommand as Command;
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        // What a press, a move and a release ask of the window.
+        let drag = |b: &mut Bench, from: Pos2, to: Pos2| {
+            let button = |pos, pressed| Input::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let steps = [
+                Input::PointerMoved(from),
+                button(from, true),
+                Input::PointerMoved(to),
+                button(to, false),
+            ];
+            let mut asked = Vec::new();
+            for step in steps {
+                let out = b.frame(vec![step]).viewport_output;
+                asked.extend(out.into_values().flat_map(|v| v.commands));
+            }
+            asked
+        };
+        b.frame(vec![]); // sets the title
+        let (free, corner) = (pos2(800.0, 20.0), pos2(1398.0, 848.0));
+        let inside = pos2(700.0, 60.0);
+        assert_eq!(drag(&mut b, free, inside), []);
+        assert_eq!(drag(&mut b, corner, inside), []);
+        b.menu(&["Theme"]);
+        let toggle = b.find("Title Bar").unwrap();
+        assert_eq!(drag(&mut b, toggle, toggle), [Command::Decorations(false)]);
+        assert!(!b.app.title_bar);
+        b.frame(vec![]);
+        assert_eq!(drag(&mut b, free, inside), [Command::StartDrag]);
+        let resize = Command::BeginResize(ResizeDirection::SouthEast);
+        assert_eq!(drag(&mut b, corner, inside), [resize]);
+        // Not from the buttons in the same bar.
+        let plan = b.find("Plan").unwrap();
+        assert_eq!(drag(&mut b, plan, inside), []);
+
+        let mut settings = Settings::default();
+        b.app.save(&mut settings);
+        assert!(!App::new(&b.ctx, Some(&settings), None).title_bar);
+        assert!(!has_title_bar("{\r\n    \"title_bar\": \"false\",\r\n}"));
+        assert!(has_title_bar("{\n    \"title_bar\": \"true\",\n}") && has_title_bar(""));
+        let window = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        for (x, y, expected) in [
+            (500.0, 1.0, Some(ResizeDirection::North)),
+            (1.0, 300.0, Some(ResizeDirection::West)),
+            (999.0, 300.0, Some(ResizeDirection::East)),
+            (500.0, 599.0, Some(ResizeDirection::South)),
+            (10.0, 1.0, Some(ResizeDirection::NorthWest)),
+            (999.0, 9.0, Some(ResizeDirection::NorthEast)),
+            (1.0, 590.0, Some(ResizeDirection::SouthWest)),
+            (10.0, 10.0, None),
+        ] {
+            assert_eq!(edge(window, pos2(x, y)), expected, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn the_log_is_also_a_file() {
+        let temp = store::tests::Temp::new("app-log");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, Some(temp.0.clone()));
+        app.note(DIM, "a note");
+        app.say(RED, "a problem");
+        let text = std::fs::read_to_string(temp.0.join("logs/scopsy.log")).unwrap();
+        let ends = [" started", "INFO  a note", "ERROR a problem"];
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.lines().zip(ends).all(|(line, end)| line.ends_with(end)), "{text}");
+        assert_eq!(app.log.len(), 2);
+        // Where there cannot be a folder, the app goes on without the file.
+        let blocked = temp.0.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("logs"), "").unwrap();
+        let mut app = App::new(&ctx, None, Some(blocked));
+        app.note(DIM, "one");
+        app.note(DIM, "two");
+        let log: Vec<_> = app.log.iter().map(|l| l.2.as_str()).collect();
+        assert!(log.len() == 3 && log[1].starts_with("Could not write"), "{log:?}");
+    }
+
+    #[test]
+    fn about_shows_the_version_and_a_link() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.menu(&["Preferences..."]);
+        b.menu(&["About"]);
+        assert!(b.app.about && b.app.preferences.is_none(), "one at a time");
+        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+        assert!(b.find("Scopsy").is_some() && b.find(&version).is_some());
+        let pos = b.find(GITHUB).expect("a link");
+        let button = |pressed| Input::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        b.frame(vec![Input::PointerMoved(pos)]);
+        b.frame(vec![button(true)]);
+        let opened = b.frame(vec![button(false)]).platform_output.open_url;
+        assert_eq!(opened.map(|o| o.url).as_deref(), Some(GITHUB));
+        b.click("Close");
+        assert!(!b.app.about && b.find(GITHUB).is_none());
     }
 
     #[test]

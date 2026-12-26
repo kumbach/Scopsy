@@ -8,7 +8,9 @@ use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
 use seestar::{Folder, RemoteFile};
 
 use crate::session::DownloadState;
-use crate::style::{self, header, primary, BLUE, DIM, IMAGE_BG, PANEL_TEXT, RED};
+use crate::style::{
+    self, header, icon_button, primary, Icon, BLUE, DIM, IMAGE_BG, PANEL_TEXT, RED,
+};
 
 /// Ends the names of folders with the single exposures of a target.
 const SUBS: &str = "_sub";
@@ -36,7 +38,16 @@ struct Viewing {
     index: usize,
     /// 1 when the whole image fits.
     zoom: f32,
+    /// Zoom so that the image leaves no room around it, whatever its size.
+    fill: bool,
     offset: egui::Vec2,
+}
+
+impl Viewing {
+    /// Centred, as large as fits or, to `fill` the view, larger.
+    fn new(index: usize, fill: bool) -> Self {
+        Viewing { index, zoom: 1.0, fill, offset: egui::Vec2::ZERO }
+    }
 }
 
 /// What the app has to do for this tab.
@@ -611,7 +622,7 @@ impl Files {
         let keys = ui.input(|i| i.modifiers);
         match clicked {
             Some(Click::Open(index)) => {
-                self.viewing = Some(Viewing { index, zoom: 1.0, offset: egui::Vec2::ZERO });
+                self.viewing = Some(Viewing::new(index, false));
             }
             Some(Click::Pick(i)) => self.pick(list, i, keys),
             Some(Click::Mark(i)) => self.mark(list, i, keys.shift),
@@ -733,22 +744,36 @@ impl Files {
         p.rect_filled(rect, 0.0, IMAGE_BG);
         if let Some(texture) = large.and_then(|l| l.as_ref()).or(small) {
             // As in the live view.
+            let size = texture.size_vec2();
+            let room = rect.size() / size;
+            if view.fill {
+                view.zoom = room.max_elem() / room.min_elem();
+            }
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if let (true, Some(at)) = (scroll != 0.0, response.hover_pos()) {
                 let zoom = (view.zoom * (scroll * 0.002).exp()).clamp(0.2, 50.0);
                 let centre = rect.center() + view.offset;
                 view.offset = at - (at - centre) * (zoom / view.zoom) - rect.center();
                 view.zoom = zoom;
+                view.fill = false;
             }
             view.offset += response.drag_delta();
             if response.double_clicked() {
-                (view.zoom, view.offset) = (1.0, egui::Vec2::ZERO);
+                *view = Viewing::new(view.index, false);
             }
-            let size = texture.size_vec2();
-            let size = size * (rect.size() / size).min_elem() * view.zoom;
+            let size = size * room.min_elem() * view.zoom;
             let at = Rect::from_center_size(rect.center() + view.offset, size);
             let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
             p.image(texture.id(), at, uv, Color32::WHITE);
+        }
+        let corner = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(80.0, 26.0));
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(corner).layout(layout));
+        for (icon, fill) in [(Icon::Fit, false), (Icon::Fill, true)] {
+            if icon_button(&mut buttons, icon).clicked() {
+                *view = Viewing::new(view.index, fill);
+                ui.ctx().request_repaint();
+            }
         }
         let note = match large {
             None => Some("Loading..."),
@@ -1083,6 +1108,59 @@ mod tests {
     }
 
     #[test]
+    fn the_large_image_fits_or_fills_the_view() {
+        let ctx = egui::Context::default();
+        let mut files = Files::default();
+        files.folders_loaded(folders());
+        files.shown = Shown::Images("M 42".into());
+        let list = ["a.fit", "b.fit"].map(|name| RemoteFile { name: name.into(), size: 1 });
+        files.files_loaded("M 42", list.to_vec());
+        files.viewing = Some(Viewing::new(0, false));
+        frame(&ctx, &mut files, vec![]);
+        let picture = egui::ColorImage::new([108, 192], Color32::WHITE);
+        let texture = ctx.load_texture("test", picture, Default::default());
+        let id = texture.id();
+        files.picture_loaded("M 42/a.jpg".into(), Some(texture));
+        // Where the image is, and the part of the window it may be drawn in.
+        let area = |files: &mut Files| {
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 600.0)));
+            let input = egui::RawInput { screen_rect, ..Default::default() };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| drop(files.show(ui, None, true, false)));
+            });
+            let mut found = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == id => Some((m.calc_bounds(), s.clip_rect)),
+                egui::Shape::Rect(r) if r.fill_texture_id == id => Some((r.rect, s.clip_rect)),
+                _ => None,
+            });
+            found.next().expect("an image")
+        };
+        let press = |files: &mut Files, x: f32| {
+            let pos = area(files).1.min + vec2(x, 21.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(&ctx, files, vec![egui::Event::PointerMoved(pos)]);
+            frame(&ctx, files, vec![button(true)]);
+            frame(&ctx, files, vec![button(false)]);
+        };
+        let (image, view) = area(&mut files);
+        assert!((image.height() - view.height()).abs() < 1.0 && image.width() < view.width());
+        press(&mut files, 58.0);
+        let (image, view) = area(&mut files);
+        assert!((image.width() - view.width()).abs() < 1.0 && image.height() > view.height());
+        assert!((image.center() - view.center()).length() < 1.0);
+        press(&mut files, 20.0);
+        let (image, view) = area(&mut files);
+        assert!((image.height() - view.height()).abs() < 1.0 && image.width() < view.width());
+        assert_eq!(files.viewing.as_ref().unwrap().index, 0);
+    }
+
+    #[test]
     fn steps_through_the_large_images() {
         let ctx = egui::Context::default();
         let mut files = Files::default();
@@ -1091,7 +1169,7 @@ mod tests {
         let list = ["a.fit", "b.fit", "c.fit"];
         let list = list.map(|name| RemoteFile { name: name.into(), size: 1 }).to_vec();
         files.files_loaded("M 42", list);
-        files.viewing = Some(Viewing { index: 0, zoom: 3.0, offset: egui::Vec2::ZERO });
+        files.viewing = Some(Viewing { zoom: 3.0, ..Viewing::new(0, false) });
         let key = |key| egui::Event::Key {
             key,
             physical_key: None,

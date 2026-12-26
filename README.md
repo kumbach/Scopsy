@@ -63,9 +63,12 @@ The pencil renames the current one.
 
 **Review** lists every stack that ran while Scopsy was connected, the newest first, with
 its frames, exposure and filter, and the trend of star size, star count and luminance. Each is a
-JSON file in `Scopsy/Stacks` in your home folder. **View Subs**
-opens the single exposures of its target in **Captures**. **✖** deletes this summary of a stack, after
+JSON file in `Scopsy/Stacks` in your home folder. The icon beside the
+number of frames opens the single exposures of its target in **Captures**. **✖** deletes this summary of a stack, after
 asking; the images on the telescope are kept. A stack is added when it completes or is stopped.
+
+The log is also written to `Scopsy/logs/scopsy.log` in your home folder. When it reaches 5 MB it is renamed
+to `scopsy.1.log` and a new one is started; the last five are kept.
 
 ## Watching from a phone
 
@@ -123,6 +126,8 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - Closing the app or losing Wi-Fi does not stop a running stack.
 - **☰ / Theme** colours the whole window **Red** or **Green**, to keep your eyes used to the dark.
   Things that differ only in colour, such as the lines of the trend, then look alike.
+- **☰ / Theme / Title Bar** hides the title bar of the window. Its buttons then move to the menu bar.
+  Drag the free part of the menu bar to move the window, and double-click it to maximize.
 - **☰ / Seestar / Restart...** restarts the telescope's computer, after asking. It ends whatever
   is running. Give the telescope a minute afterwards before starting a plan.
 - The outside temperature and dew point in **Live View** come from
@@ -130,7 +135,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
   the coordinates of your observing site, rounded to about a kilometre.
 - **Captures** shows the folders on the telescope as a tree, and thumbnails of the images in them, oldest first. Only
   the thumbnails in sight are fetched, a few at a time. Double-click one for the full size: the wheel
-  zooms, dragging moves the image, a double-click fits it, the arrow keys step to the next, Space
+  zooms, dragging moves the image, a double-click fits it, the two buttons fit it or fill the view as in **Live View**, the arrow keys step to the next, Space
   selects it and Esc goes back. Tick images to download them, or to delete them from the
   telescope for good. To tick several at once, highlight them with a click, Ctrl or Shift, and press Space
   or click the box of one of them.
@@ -141,7 +146,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - Downloads skip files you already have, so an interrupted one can be resumed.
 - Only the weather uses the internet. Everything else works without it.
 - Settings, targets and plans are kept in the folder `Scopsy` in your home folder:
-  `settings.cfg`, `My Targets.json`, and one `.json` file for each plan, named after it.
+  `settings.cfg`, `My Targets.json`, and in `plans` one `.json` file for each plan, named after it.
 
 ## Layout
 

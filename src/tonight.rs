@@ -277,7 +277,7 @@ impl Default for Tonight {
 // ── state ───────────────────────────────────────────────────────────────
 
 impl Tonight {
-    /// From the settings and the files in `folder`.
+    /// From the settings and the files in `folder`, the app's own.
     pub fn load(text: &str, folder: Option<PathBuf>) -> Self {
         let mut s = Tonight { folder, ..Default::default() };
         let v: Value = serde_json::from_str(text).unwrap_or_default();
@@ -307,16 +307,22 @@ impl Tonight {
                 None => s.load_target(&t),
             }
         }
-        let files = s.folder.as_deref().map(store::read_plans).unwrap_or_default();
-        let mut plans: Vec<SavedPlan> = files
-            .into_iter()
-            .map(|(name, body)| SavedPlan {
-                created: body["created"].as_i64().unwrap_or(0),
-                written: Some(body.clone()),
-                name,
-                body,
-            })
-            .collect();
+        let mut plans: Vec<SavedPlan> = Vec::new();
+        if let Some(home) = &s.folder {
+            store::move_plans(home);
+            let folder = store::plans_folder(home);
+            // Those that could not be moved are written to the right place later.
+            for (from, moved) in [(folder.as_path(), true), (home.as_path(), false)] {
+                for (name, body) in store::read_plans(from) {
+                    if plans.iter().any(|p| same_file(&p.name, &name)) {
+                        continue;
+                    }
+                    let created = body["created"].as_i64().unwrap_or(0);
+                    let written = moved.then(|| body.clone());
+                    plans.push(SavedPlan { created, written, name, body });
+                }
+            }
+        }
         plans.sort_by_key(|p| p.created);
         // Plans that have no file: from an earlier version, or because the
         // file could not be written.
@@ -453,7 +459,7 @@ impl Tonight {
 
     /// Bring the files of the plans up to date.
     fn write_plans(&mut self) -> Result<(), String> {
-        let Some(folder) = self.folder.clone() else { return Ok(()) };
+        let Some(folder) = self.folder.as_deref().map(store::plans_folder) else { return Ok(()) };
         let mut result = Ok(());
         for i in 0..self.plans.len() {
             let Some(content) = self.content(i) else { continue };
@@ -590,7 +596,7 @@ impl Tonight {
     fn rename_plan(&mut self, name: String) -> Result<(), String> {
         let plan = &mut self.plans[self.current];
         if let (Some(folder), Some(_)) = (&self.folder, &plan.written) {
-            match store::rename_plan(folder, &plan.name, &name) {
+            match store::rename_plan(&store::plans_folder(folder), &plan.name, &name) {
                 Ok(()) => {}
                 // Deleted by hand: the plan is still here, so write it again.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => plan.written = None,
@@ -604,7 +610,7 @@ impl Tonight {
 
     fn name_taken(&self, name: &str) -> bool {
         // Also a file that is not a readable plan must not be overwritten.
-        let file = self.folder.as_ref().map(|f| store::plan_path(f, name));
+        let file = self.folder.as_ref().map(|f| store::plan_path(&store::plans_folder(f), name));
         let targets = store::TARGETS.trim_end_matches(".json");
         same_file(name, targets)
             || self.plans.iter().any(|p| same_file(&p.name, name))
@@ -1788,7 +1794,7 @@ mod tests {
         b.drag(row, b.line(0.4));
         b.tonight.notes = "cold".into();
         b.tonight.write_plans().unwrap();
-        let path = temp.0.join("Winter_ 1_2.json");
+        let path = temp.0.join("plans/Winter_ 1_2.json");
         let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((&file["name"], &file["notes"]), (&json!("Winter: 1/2"), &json!("cold")));
         let block = b.tonight.blocks[0];
@@ -1969,7 +1975,7 @@ mod tests {
     fn renaming_a_plan_renames_its_file() {
         let temp = store::tests::Temp::new("rename");
         let files = || {
-            let names = std::fs::read_dir(&temp.0).unwrap();
+            let names = std::fs::read_dir(temp.0.join("plans")).unwrap();
             let mut names: Vec<_> =
                 names.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
             names.sort();
@@ -2002,7 +2008,7 @@ mod tests {
         b.drag(cancel, cancel);
         assert_eq!(files(), ["BETTER.json", "Other.json"]);
 
-        std::fs::remove_file(temp.0.join("BETTER.json")).unwrap();
+        std::fs::remove_file(temp.0.join("plans/BETTER.json")).unwrap();
         rename(&mut b, "Again");
         assert_eq!(files(), ["Again.json", "Other.json"]);
         let again = Tonight::load(&b.tonight.settings(), Some(temp.0.clone()));

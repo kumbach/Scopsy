@@ -53,6 +53,24 @@ pub fn file_stem(name: &str) -> String {
     }
 }
 
+/// Where the plans are, in the app's folder.
+pub fn plans_folder(home: &Path) -> PathBuf {
+    home.join("plans")
+}
+
+/// Plans used to be in the app's folder itself. One that cannot be moved, or that
+/// would replace another, stays there.
+pub fn move_plans(home: &Path) {
+    let folder = plans_folder(home);
+    for (stem, content) in read_json(home) {
+        let name = format!("{stem}.json");
+        let new = folder.join(&name);
+        if content["blocks"].is_array() && !new.exists() && fs::create_dir_all(&folder).is_ok() {
+            let _ = fs::rename(home.join(&name), new);
+        }
+    }
+}
+
 pub fn plan_path(folder: &Path, name: &str) -> PathBuf {
     folder.join(format!("{}.json", file_stem(name)))
 }
@@ -187,6 +205,27 @@ pub mod tests {
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 3, "no partial file is left");
         fs::rename(plan_path(&folder, "A: b"), folder.join("Mine.json")).unwrap();
         assert_eq!(read_plans(&folder)[0].0, "Mine");
+    }
+
+    #[test]
+    fn earlier_plans_are_moved() {
+        let t = Temp::new("move");
+        move_plans(&t.0);
+        assert!(!plans_folder(&t.0).exists(), "nothing to move");
+        let plan = |notes: &str| json!({"blocks": [], "notes": notes});
+        write_plan(&t.0, "One", &plan("old")).unwrap();
+        write_plan(&t.0, "Two", &plan("old")).unwrap();
+        write_plan(&plans_folder(&t.0), "Two", &plan("new")).unwrap();
+        write_targets(&t.0, &[json!({"name": "M 31"})]).unwrap();
+        fs::write(t.0.join("other.json"), "{}").unwrap();
+        move_plans(&t.0);
+        let mut plans = read_plans(&plans_folder(&t.0));
+        plans.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(plans, [("One".into(), plan("old")), ("Two".into(), plan("new"))]);
+        assert!(!t.0.join("One.json").exists());
+        for left in ["Two.json", TARGETS, "other.json"] {
+            assert!(t.0.join(left).exists(), "{left}");
+        }
     }
 
     #[test]
