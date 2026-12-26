@@ -213,6 +213,20 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     response.on_hover_text(name)
 }
 
+/// The button with three lines that opens the main menu.
+pub fn hamburger(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    let button = egui::Button::new("").min_size(egui::vec2(34.0, 32.0));
+    let response = egui::menu::menu_custom_button(ui, button, contents).response;
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Menu")
+    });
+    let stroke = egui::Stroke::new(2.0_f32, ui.style().interact(&response).fg_stroke.color);
+    let c = response.rect.center();
+    for y in [-5.0, 0.0, 5.0] {
+        ui.painter().hline(c.x - 8.0..=c.x + 8.0, c.y + y, stroke);
+    }
+}
+
 /// The choice of the filter. Without the light pollution filter the telescope
 /// uses its IR-cut filter, so there is no "none".
 pub fn filter_list(ui: &mut egui::Ui, id: impl std::hash::Hash, lp_filter: &mut bool) {

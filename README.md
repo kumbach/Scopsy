@@ -22,7 +22,7 @@ cargo run --release
 2. Check the connection without moving anything:
    `cargo run --release -p seestar --example seestar -- probe`
    (this one looks for `seestar.pem` in the current directory)
-3. Choose **File / Connect...** and pick your telescope, or type its
+3. Choose **☰ / Telescope / Connect...** and pick your telescope, or type its
    address, and press **Connect**.
 
 To try it indoors, run `cargo run --release -p seestar --example simulator` in
@@ -67,7 +67,7 @@ asking; the images on the telescope are kept. A stack is added when it completes
 
 ## Watching from a phone
 
-Switch on **File / Preferences... / Let phones on this network watch and move the
+Switch on **☰ / Preferences... / Let phones on this network watch and move the
 mount**, open the address
 shown there in the phone's browser, and enter the PIN. The page has these tabs:
 
@@ -91,7 +91,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - The trend below the image in **Live View** shows how the size and number of the stars and the
   luminance develop during a stack, in percent of change since its start. After a stack it
   stays until the next one, or until you disconnect. They are measured
-  in a single exposure every 2 minutes, or as often as **File / Preferences...** says, which
+  in a single exposure every 2 minutes, or as often as **☰ / Preferences...** says, which
   can also switch it off. Scopsy takes the newest file that the telescope has saved, about
   16 MB over Wi-Fi, so the telescope must be set to save every frame. Luminance is the mean of all
   pixels: it rises with moonlight, dawn or lit clouds. The star size is the half-flux diameter in
@@ -107,18 +107,19 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - The arrow and star below the name of the target select another one to go to.
 - The lowest button on the image opens **Capture**: exposure, gain and **Start stacking**. It has
   a red border while the telescope is stacking; press it then to stop.
-- **File / Save image...** saves the last image, also after the camera is off.
-- While the camera is off, the button in the middle of the view turns it on.
+- **☰ / Camera / Save image...** saves the last image, also after the camera is off.
+- While the camera is off, the button in the middle of the view turns it on. **☰ / Camera** starts and stops
+  it too, but does not stop it while the telescope is stacking or busy.
 - A direction button moves the telescope for up to a second after release.
 - **Mount** at the top of **Live View** sets the mount mode.
   The telescope can change it only by folding its arm, so choosing a different mode moves it.
-- **File / Preferences...** sets how stacked images reach the live preview: **JPG** is
+- **☰ / Preferences...** sets how stacked images reach the live preview: **JPG** is
   quick and already stretched, **FIT (raw)** is unstretched 16-bit data, but about 50 MB an
   image. The telescope keeps this setting, and shares it with the phone app.
 - Slewing within 20 degrees of the Sun asks for confirmation. The direction
   buttons do not check.
 - Closing the app or losing Wi-Fi does not stop a running stack.
-- **File / Restart telescope...** restarts the telescope's computer, after asking. It ends whatever
+- **☰ / Telescope / Restart telescope...** restarts the telescope's computer, after asking. It ends whatever
   is running. Give the telescope a minute afterwards before starting a plan.
 - The outside temperature and dew point in **Live View** come from
   [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), so they need the internet. It is sent

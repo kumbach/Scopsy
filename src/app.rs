@@ -63,6 +63,7 @@ struct Preferences {
     raw_images: Option<bool>,
     star_minutes: Option<u64>,
     phone: Option<Phone>,
+    show_log: Option<bool>,
 }
 
 /// The web page, as in the dialog.
@@ -128,9 +129,9 @@ pub struct App {
     host: String,
     found: Option<Vec<Discovered>>,
     searching: bool,
-    /// Set while File / Connect... is open.
+    /// Set while Telescope / Connect... is open.
     connect_dialog: Option<ConnectDialog>,
-    /// Set while File / Preferences... is open.
+    /// Set while Preferences... is open.
     preferences: Option<Preferences>,
     /// Set by STOP, for operations of more than one step.
     stopped: Arc<AtomicBool>,
@@ -1334,6 +1335,7 @@ impl App {
                 _ => mode.into(),
             }
         });
+        let gain = s.gain.filter(|_| self.camera_on());
         let battery = s.battery_percent.map(|b| match s.charging {
             Some(true) => format!("{b:.0}%, charging"),
             _ => format!("{b:.0}%"),
@@ -1343,7 +1345,7 @@ impl App {
             ("Activity", self.activity(), PANEL_TEXT),
             ("Mount", mount, PANEL_TEXT),
             ("Tilt", s.balance_angle.map(|v| format!("{v:.2}°")), PANEL_TEXT),
-            ("Gain", s.gain.map(|v| format!("{v:.0}")), PANEL_TEXT),
+            ("Gain", gain.map(|v| format!("{v:.0}")), PANEL_TEXT),
             ("Scope temp", s.temperature_c.map(degrees), PANEL_TEXT),
             ("Sensor temp", s.sensor_temperature_c.map(degrees), PANEL_TEXT),
             (HEATER, self.heater.map(|on| if on { "On" } else { "Off" }.into()), PANEL_TEXT),
@@ -1872,72 +1874,96 @@ impl App {
         }
     }
 
+    fn main_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Telescope", |ui| self.telescope_menu(ui));
+        ui.menu_button("Camera", |ui| self.camera_menu(ui));
+        ui.separator();
+        if ui.button("Preferences...").clicked() {
+            ui.close_menu();
+            self.close_dialogs();
+            self.preferences = Some(Preferences::default());
+        }
+        ui.separator();
+        if ui.button("Exit").clicked() {
+            ui.close_menu();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Before opening another one.
+    fn close_dialogs(&mut self) {
+        self.target_dialog = false;
+        self.capture_dialog = false;
+        self.preferences = None;
+        self.confirm = None;
+    }
+
+    fn telescope_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Connect...").clicked() {
+            ui.close_menu();
+            self.target_dialog = false;
+            self.capture_dialog = false;
+            self.preferences = None;
+            self.open_connect_dialog();
+        }
+        // Stays available while connecting or reconnecting, as the way to
+        // give up.
+        let linked = !matches!(self.link, Link::Offline);
+        if ui.add_enabled(linked, egui::Button::new("Disconnect")).clicked() {
+            ui.close_menu();
+            self.disconnect();
+            self.say(style::PANEL_TEXT, "Disconnected");
+        }
+        ui.separator();
+        let online = self.session().is_some();
+        let tip = "Set the telescope's clock from this computer";
+        let set_clock = ui.add_enabled(online, egui::Button::new("Set telescope clock"));
+        if set_clock.on_hover_text(tip).clicked() {
+            ui.close_menu();
+            self.quick("Set clock", "set from this computer", |s| s.pi_set_time_now().map(drop));
+        }
+        for (name, confirm) in [
+            ("Restart telescope...", Confirm::Restart),
+            ("Power off telescope...", Confirm::PowerOff),
+        ] {
+            if ui.add_enabled(online, egui::Button::new(name)).clicked() {
+                ui.close_menu();
+                self.close_dialogs();
+                self.confirm = Some(confirm);
+            }
+        }
+    }
+
+    fn camera_menu(&mut self, ui: &mut egui::Ui) {
+        let usable = self.session().is_some() && !self.reconnecting && self.idle();
+        let on = self.camera_on();
+        let start = ui.add_enabled(usable && !on, egui::Button::new("Start camera"));
+        if start.on_hover_text(CAMERA_TIP).clicked() {
+            ui.close_menu();
+            self.start_camera();
+        }
+        // Not while stacking: that would end the stack without a question.
+        let stop = ui.add_enabled(usable && on, egui::Button::new("Stop camera"));
+        let tip = "Only while the camera is on and the telescope is not stacking or busy";
+        if stop.on_disabled_hover_text(tip).clicked() {
+            ui.close_menu();
+            self.camera_asked = None;
+            self.quick(CAMERA, "stopped", |s| s.iscope_stop_view(None).map(drop));
+        }
+        ui.separator();
+        // Also possible when the camera is off or the connection is gone.
+        let save = egui::Button::new("Save image...");
+        if ui.add_enabled(self.image.is_some(), save).clicked() {
+            ui.close_menu();
+            self.save_image();
+        }
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         // The whole height of the bar, so that everything is centred in it.
         ui.spacing_mut().interact_size.y = 34.0;
         egui::menu::bar(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("Connect...").clicked() {
-                    ui.close_menu();
-                    self.target_dialog = false;
-                    self.capture_dialog = false;
-                    self.preferences = None;
-                    self.open_connect_dialog();
-                }
-                // Stays available while connecting or reconnecting, as the way
-                // to give up.
-                let linked = !matches!(self.link, Link::Offline);
-                if ui.add_enabled(linked, egui::Button::new("Disconnect")).clicked() {
-                    ui.close_menu();
-                    self.disconnect();
-                    self.say(style::PANEL_TEXT, "Disconnected");
-                }
-                ui.separator();
-                // Also possible when the camera is off or the connection is gone.
-                let save = egui::Button::new("Save image...");
-                if ui.add_enabled(self.image.is_some(), save).clicked() {
-                    ui.close_menu();
-                    self.save_image();
-                }
-                ui.separator();
-                let online = self.session().is_some();
-                let tip = "Set the telescope's clock from this computer";
-                let set_clock = ui.add_enabled(online, egui::Button::new("Set telescope clock"));
-                if set_clock.on_hover_text(tip).clicked() {
-                    ui.close_menu();
-                    self.quick("Set clock", "set from this computer", |s| {
-                        s.pi_set_time_now().map(drop)
-                    });
-                }
-                for (name, confirm) in [
-                    ("Restart telescope...", Confirm::Restart),
-                    ("Power off telescope...", Confirm::PowerOff),
-                ] {
-                    if ui.add_enabled(online, egui::Button::new(name)).clicked() {
-                        ui.close_menu();
-                        self.target_dialog = false;
-                        self.capture_dialog = false;
-                        self.preferences = None;
-                        self.confirm = Some(confirm);
-                    }
-                }
-                ui.separator();
-                if ui.button("Preferences...").clicked() {
-                    ui.close_menu();
-                    self.target_dialog = false;
-                    self.capture_dialog = false;
-                    self.confirm = None;
-                    self.preferences = Some(Preferences::default());
-                }
-                if ui.checkbox(&mut self.show_log, "Show Log").clicked() {
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Exit").clicked() {
-                    ui.close_menu();
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
+            style::hamburger(ui, |ui| self.main_menu(ui));
             ui.separator();
             ui.spacing_mut().button_padding.x = 14.0;
             for (tab, name) in [
@@ -2059,13 +2085,14 @@ impl App {
         let current = self.session().and(self.status.raw_images);
         prefs.raw_images = prefs.raw_images.or(current);
         let star_minutes = prefs.star_minutes.get_or_insert(self.star_minutes);
+        let show_log = prefs.show_log.get_or_insert(self.show_log);
         let phone = prefs.phone.get_or_insert_with(|| Phone {
             on: self.web_on,
             access: self.access.clone(),
             address: self.web_address(self.web.as_ref().map_or(web::PORT, |w| w.port)),
         });
         let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, egui::vec2(420.0, 370.0), "Preferences", |ui| {
+        style::dialog(ctx, below_menu, egui::vec2(420.0, 404.0), "Preferences", |ui| {
             ui.add_enabled_ui(current.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Live Preview");
@@ -2125,6 +2152,8 @@ impl App {
             let text = "They also see past stacks, and can stop the telescope. The page is not \
                         encrypted: use it on your own network only.";
             ui.label(RichText::new(text).size(12.0).color(DIM));
+            ui.add_space(14.0);
+            ui.checkbox(show_log, "Show Log");
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 save = ui.add(primary("Save")).clicked();
@@ -2145,6 +2174,7 @@ impl App {
             self.quick("Live preview format", done, move |s| s.set_raw_images(raw));
         }
         self.star_minutes = prefs.star_minutes.unwrap_or(self.star_minutes);
+        self.show_log = prefs.show_log.unwrap_or(self.show_log);
         let Some(phone) = prefs.phone else { return };
         self.access = phone.access;
         self.web_on = phone.on;
@@ -2484,6 +2514,13 @@ mod tests {
             self.drag(pos, pos);
         }
 
+        /// Open the menu behind the icon, and go through it.
+        fn menu(&mut self, items: &[&str]) {
+            let pos = pos2(24.0, self.find("Plan").unwrap().y);
+            self.drag(pos, pos);
+            items.iter().for_each(|item| self.click(item));
+        }
+
         fn wait(&mut self, what: &str, done: impl Fn(&App) -> bool) {
             let started = Instant::now();
             while !done(&self.app) {
@@ -2505,8 +2542,9 @@ mod tests {
             assert!(b.find("something happened").is_some(), "{tab}");
         }
         for shown in [false, true] {
-            b.click("File");
+            b.menu(&["Preferences..."]);
             b.click("Show Log");
+            b.click("Save");
             for tab in ["Live View", "Plan", "Files"] {
                 b.click(tab);
                 assert_eq!(b.find("something happened").is_some(), shown, "{tab}");
@@ -2523,6 +2561,7 @@ mod tests {
             tracking: Some(true),
             balance_angle: Some(0.4),
             gain: Some(110.0),
+            stage: Some("ContinuousExposure".into()),
             temperature_c: Some(41.46),
             sensor_temperature_c: Some(21.19),
             battery_percent: Some(81.0),
@@ -2540,6 +2579,8 @@ mod tests {
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
         assert!(at[0].y < b.target_icon().y);
+        b.app.status.state = Some("cancel".into());
+        assert!(b.find("110").is_none(), "the camera is off");
         // The weather is on the image, in the top right corner.
         let shapes = b.frame(vec![]).shapes;
         let weather = ["Outside temp", "-3.2 °C", "Dew point", "-4.0 °C"].map(|text| {
@@ -2668,8 +2709,7 @@ mod tests {
     fn restarting_the_telescope_asks_first() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        b.click("File");
-        b.click("Restart telescope...");
+        b.menu(&["Telescope", "Restart telescope..."]);
         assert!(b.app.confirm.is_none(), "not without a telescope");
         b.app.confirm = Some(Confirm::Restart);
         b.frame(vec![]);
@@ -2679,12 +2719,16 @@ mod tests {
     }
 
     #[test]
-    fn the_image_is_saved_from_the_file_menu() {
+    fn the_camera_has_a_menu() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         assert!(b.find("Save image...").is_none());
-        b.click("File");
-        assert!(b.find("Save image...").is_some());
+        b.menu(&["Camera"]);
+        for text in ["Start camera", "Stop camera", "Save image..."] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        b.click("Start camera");
+        assert!(b.app.camera_asked.is_none(), "not without a telescope");
     }
 
     #[test]
@@ -2775,8 +2819,7 @@ mod tests {
         assert!(b.find("✖").is_none());
         b.app.target = "no such thing".into();
         assert!(b.find("Not in the catalog").is_some());
-        b.click("File");
-        b.click("Preferences...");
+        b.menu(&["Preferences..."]);
         assert!(!b.app.target_dialog && b.app.preferences.is_some(), "one at a time");
     }
 
@@ -2838,8 +2881,7 @@ mod tests {
         b.app.status.device.name = Some("Old".into());
         b.frame(vec![]);
         assert_eq!(b.app.title, "Scopsy");
-        b.click("File");
-        b.click("Preferences...");
+        b.menu(&["Preferences..."]);
         b.click("JPG");
         assert_eq!(b.app.preferences.as_ref().unwrap().raw_images, None);
         b.click("Plan"); // the menu bar stays in reach, with STOP
@@ -2896,8 +2938,7 @@ mod tests {
         for (choice, button, kept) in
             [("10 minutes", "Cancel", 2), ("1 minute", "Save", 1), ("15 minutes", "Save", 15)]
         {
-            b.click("File");
-            b.click("Preferences...");
+            b.menu(&["Preferences..."]);
             b.click(&shown);
             for m in ["Off", "1 minute", "2 minutes", "5 minutes", "10 minutes", "15 minutes"] {
                 assert!(b.find(m).is_some(), "{m}");
@@ -2924,8 +2965,7 @@ mod tests {
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         let allow = "Let phones on this network watch and move the mount";
         let set = |b: &mut Bench, button: &str| {
-            b.click("File");
-            b.click("Preferences...");
+            b.menu(&["Preferences..."]);
             b.click(allow);
             b.click(button);
         };
@@ -2963,8 +3003,7 @@ mod tests {
         assert!(b.app.operation.is_none());
         assert_eq!(b.app.web_state()["mount"]["ready"], false);
 
-        b.click("File");
-        b.click("Preferences...");
+        b.menu(&["Preferences..."]);
         assert!(b.find(&format!("PIN {}", old.pin)).is_some());
         b.click("New PIN");
         b.click("Save");
@@ -3028,6 +3067,10 @@ mod tests {
         b.wait("the end", |a| !a.camera_on());
         b.frame(vec![]);
         assert!(b.app.texture.is_none() && b.find("Turn on camera").is_some());
+        b.menu(&["Camera", "Start camera"]);
+        b.wait("the status", |a| a.status.running_stage() == Some("ContinuousExposure"));
+        b.menu(&["Camera", "Stop camera"]);
+        b.wait("the end", |a| !a.camera_on());
     }
 
     #[test]
@@ -3076,8 +3119,7 @@ mod tests {
         assert_eq!(b.app.status.filter, Some(Filter::Narrowband));
         // Works while stacking, and leaves the mount alone.
         for (name, raw) in [("FIT (raw)", true), ("JPG", false)] {
-            b.click("File");
-            b.click("Preferences...");
+            b.menu(&["Preferences..."]);
             b.click(name);
             b.click("Save");
             assert!(b.app.preferences.is_none() && b.app.operation.is_none());
@@ -3276,8 +3318,7 @@ mod tests {
         b.click("Plan");
         assert!(b.find("Where are you observing from?").is_some());
 
-        b.click("File");
-        b.click("Connect...");
+        b.menu(&["Telescope", "Connect..."]);
         b.click("192.168.1.55"); // the hint
         b.frame(vec![Input::Text("127.0.0.1".into())]);
         b.click("Connect");
