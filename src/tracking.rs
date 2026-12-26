@@ -1,5 +1,5 @@
-//! A trend, as below the live view: how the size of the stars and the luminance
-//! of the exposures develop during a stack.
+//! A trend, as below the live view: how the size and number of the stars and the
+//! luminance of the exposures develop during a stack.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -17,6 +17,9 @@ pub const DEFAULT_MINUTES: u64 = 2;
 /// Tell the lines apart also with a colour vision deficiency.
 const STARS: Color32 = Color32::from_rgb(0x33, 0x8c, 0xed);
 const LUMINANCE: Color32 = Color32::from_rgb(0xe7, 0x66, 0x24);
+const COUNT: Color32 = Color32::from_rgb(0x00, 0xa8, 0x88);
+/// With fewer stars than this at the start, later counts are not compared with them.
+const FEWEST: usize = 8;
 /// The chart covers at least this change to either side, in percent, so that
 /// it does not make a drama of tiny ones.
 const LEAST_CHANGE: f64 = 10.0;
@@ -76,6 +79,7 @@ impl Trend {
                 "at": at,
                 "star_size": m.stars.map(|s| round(s.pixels)),
                 "stars": m.stars.map(|s| s.stars),
+                "star_count": m.count,
                 "luminance": round(m.luminance),
             })
         };
@@ -86,7 +90,10 @@ impl Trend {
         let point = |p: &Value| {
             let stars = p["star_size"].as_f64().zip(p["stars"].as_u64());
             let stars = stars.map(|(pixels, n)| StarSize { pixels, stars: n as usize });
-            Some((p["at"].as_i64()?, Measurement { stars, luminance: p["luminance"].as_f64()? }))
+            // Older files only have "stars", which ends at 200.
+            let count = p["star_count"].as_u64().map(|n| n as usize);
+            let luminance = p["luminance"].as_f64()?;
+            Some((p["at"].as_i64()?, Measurement { stars, count, luminance }))
         };
         Trend { points: v.as_array().into_iter().flatten().filter_map(point).collect() }
     }
@@ -95,29 +102,38 @@ impl Trend {
         self.points.push((at, measurement));
     }
 
-    /// Both in percent of change since the first value: they have no scale in
-    /// common otherwise. Star sizes are missing where there were no stars.
-    fn changes(&self) -> [Vec<Option<f64>>; 2] {
+    /// Star size, luminance and star count, in percent of change since the first
+    /// value: they have no scale in common otherwise. Star sizes are missing where
+    /// there were no stars.
+    fn changes(&self) -> [Vec<Option<f64>>; 3] {
         let change = |value: fn(&Measurement) -> Option<f64>| {
             let first = self.points.iter().find_map(|p| value(&p.1)).unwrap_or(1.0).max(0.01);
             let values = self.points.iter().map(|p| value(&p.1));
             values.map(|v| v.map(|v| (v / first - 1.0) * 100.0)).collect()
         };
-        [change(|m| m.stars.map(|s| s.pixels)), change(|m| Some(m.luminance))]
+        // Under clouds at the start there is nothing to compare with yet.
+        let first = self.points.iter().filter_map(|p| p.1.count).find(|&n| n >= FEWEST);
+        let count = |n: usize| first.map(|first| (n as f64 / first as f64 - 1.0) * 100.0);
+        let counts = self.points.iter().map(|p| p.1.count.and_then(count)).collect();
+        [change(|m| m.stars.map(|s| s.pixels)), change(|m| Some(m.luminance)), counts]
     }
 
     /// What the web page needs to draw the chart: the range in percent, and for
-    /// each measurement the seconds since the first and both changes.
+    /// each measurement the seconds since the first and the changes. Also the latest
+    /// number of stars.
     pub fn for_web(&self) -> Option<Value> {
         let (first, last) = (self.points.first()?.0, self.points.last()?.0);
         let changes = self.changes();
         let range = scale(changes.iter().flatten().flatten().copied());
         let round = |c: Option<f64>| c.map(|c| (c * 10.0).round() / 10.0);
-        let points = self.points.iter().zip(changes[0].iter().zip(&changes[1]));
-        let points = points.map(|(p, (s, l))| json!([p.0 - first, round(*s), round(*l)]));
+        let [sizes, luminances, counts] = &changes;
+        let points = self.points.iter().enumerate().map(|(i, p)| {
+            json!([p.0 - first, round(sizes[i]), round(luminances[i]), round(counts[i])])
+        });
         Some(json!({
             "range": [range.start, range.end],
             "length": after(last - first),
+            "stars": self.points.last()?.1.count,
             "points": points.collect::<Vec<_>>(),
         }))
     }
@@ -208,8 +224,8 @@ impl Trend {
             painter.circle_filled(at, 6.0, PANEL_BG);
             painter.circle_filled(at, 4.0, color);
         };
-        // The stars last, on top.
-        let lines = changes.iter().zip([STARS, LUMINANCE]).rev();
+        // The star size last, on top.
+        let lines = changes.iter().zip([STARS, LUMINANCE, COUNT]).rev();
         for (line, color) in lines.clone() {
             let points = line.iter().enumerate().map(|(i, c)| c.map(|c| place(i, c)));
             let points: Vec<_> = points.collect();
@@ -233,13 +249,20 @@ impl Trend {
             let (at, m) = &self.points[i];
             let with = |change: Option<f64>| percent(change.unwrap_or(0.0));
             let stars = m.stars.map_or("no stars".into(), |s| {
-                format!("{:.1} px ({}), {} stars", s.pixels, with(changes[0][i]), s.stars)
+                format!("{:.1} px ({})", s.pixels, with(changes[0][i]))
+            });
+            let count = m.count.map(|n| match changes[2][i] {
+                Some(change) => format!("{n} ({})", percent(change)),
+                None => n.to_string(),
             });
             let luminance = format!("{:.0} ({})", m.luminance, with(changes[1][i]));
             response.on_hover_ui_at_pointer(|ui| {
                 let time = format!("{} after the start", after(*at - first.0));
                 ui.label(RichText::new(time).size(12.0).color(DIM));
                 ui.label(RichText::new(format!("Star size: {stars}")).color(PANEL_TEXT));
+                if let Some(count) = count {
+                    ui.label(RichText::new(format!("Star count: {count}")).color(PANEL_TEXT));
+                }
                 ui.label(RichText::new(format!("Luminance: {luminance}")).color(PANEL_TEXT));
             });
         }
@@ -256,7 +279,7 @@ pub fn nothing_yet(running: bool) -> &'static str {
 
 /// Which line is which.
 pub fn legend(ui: &mut egui::Ui) {
-    for (name, color) in [("Star size", STARS), ("Luminance", LUMINANCE)] {
+    for (name, color) in [("Star size", STARS), ("Star count", COUNT), ("Luminance", LUMINANCE)] {
         let (key, _) = ui.allocate_exact_size(egui::vec2(18.0, 14.0), egui::Sense::hover());
         ui.painter().hline(key.x_range(), key.center().y, Stroke::new(3.0_f32, color));
         ui.label(RichText::new(name).size(12.0).color(PANEL_TEXT));
@@ -295,15 +318,15 @@ pub mod tests {
             self.points.len()
         }
 
-        /// The latest changes of star size and luminance.
-        pub fn latest(&self) -> [Option<f64>; 2] {
+        /// The latest changes of star size, luminance and star count.
+        pub fn latest(&self) -> [Option<f64>; 3] {
             self.changes().map(|c| c.last().copied().flatten())
         }
     }
 
     pub fn measured(pixels: Option<f64>, luminance: f64) -> Measurement {
         let stars = pixels.map(|pixels| StarSize { pixels, stars: 50 });
-        Measurement { stars, luminance }
+        Measurement { stars, count: Some(stars.map_or(0, |s| s.stars)), luminance }
     }
 
     #[test]
@@ -334,11 +357,24 @@ pub mod tests {
             t.add(0, measured(pixels, luminance));
         }
         let round = |c: Vec<Option<f64>>| c.iter().map(|c| c.map(f64::round)).collect::<Vec<_>>();
-        let [stars, luminance] = t.changes().map(round);
+        let [stars, luminance, counts] = t.changes().map(round);
+        assert_eq!(counts, [Some(-100.0), Some(0.0), Some(0.0)], "not compared with clouds");
         assert_eq!(stars, [None, Some(0.0), Some(25.0)]);
         assert_eq!(luminance, [Some(0.0), Some(50.0), Some(-10.0)]);
         assert_eq!(scale([1.0, -2.0].into_iter()), -10.0..10.0);
         assert_eq!(scale([100.0].into_iter()), -10.0..108.0);
+    }
+
+    #[test]
+    fn old_files_have_no_star_count() {
+        let mut t = Trend::default();
+        t.add(5, measured(Some(4.0), 1000.0));
+        let mut v = t.to_json();
+        assert_eq!(Trend::from_json(&v), t);
+        v[0].as_object_mut().unwrap().remove("star_count");
+        let old = Trend::from_json(&v);
+        assert_eq!(old.latest(), [Some(0.0), Some(0.0), None]);
+        assert!(old.for_web().unwrap()["stars"].is_null());
     }
 
     #[test]

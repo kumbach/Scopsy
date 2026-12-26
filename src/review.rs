@@ -257,7 +257,8 @@ impl Stacks {
         let layout = egui::Layout::left_to_right(egui::Align::Center);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rest).layout(layout), |ui| {
             legend(ui);
-            ui.add(egui::Label::new(RichText::new("Change since the start").size(12.0).color(DIM)));
+            let note = RichText::new("Change since the start").size(12.0).color(DIM);
+            ui.add(egui::Label::new(note).truncate());
         });
         ui.separator();
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -512,7 +513,7 @@ pub mod tests {
         let all = s.completed(None);
         assert_eq!(all["titles"].as_array().unwrap().len(), COLUMNS.len());
         assert!(all["stacks"][0]["trend"].is_null());
-        assert_eq!(all["stacks"][1]["trend"]["points"], json!([[0, 0.0, 0.0]]));
+        assert_eq!(all["stacks"][1]["trend"]["points"], json!([[0, 0.0, 0.0, 0.0]]));
     }
 
     #[test]

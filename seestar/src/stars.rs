@@ -1,4 +1,5 @@
-//! How large the stars in an exposure are, to notice poor tracking or focus.
+//! How large the stars in an exposure are and how many there are, to notice poor
+//! tracking or focus, and clouds.
 //! Not part of seestarpy.
 
 use crate::stream::{Image, Pixels};
@@ -8,7 +9,7 @@ pub struct StarSize {
     /// Half-flux diameter in sensor pixels, the median of the stars measured:
     /// twice the mean distance of a star's light from its centre.
     pub pixels: f64,
-    /// Number of stars measured.
+    /// Number of stars measured, at most the brightest 200.
     pub stars: usize,
 }
 
@@ -17,6 +18,9 @@ pub struct StarSize {
 pub struct Measurement {
     /// `None` with too few stars, as under clouds.
     pub stars: Option<StarSize>,
+    /// All stars that stand out from the noise, also if too few for their size.
+    /// `None` if they were not counted.
+    pub count: Option<usize>,
     /// The mean value of all pixels, mostly the brightness of the sky.
     pub luminance: f64,
 }
@@ -26,7 +30,9 @@ pub fn measure_exposure(image: &Image) -> Option<Measurement> {
     let Pixels::Bayer16(raw) = &image.pixels else { return None };
     let sum: u64 = raw.iter().map(|&v| v as u64).sum();
     let luminance = sum as f64 / raw.len().max(1) as f64;
-    Some(Measurement { stars: star_size(image), luminance })
+    let sizes = star_sizes(image);
+    let count = sizes.as_ref().map(Vec::len);
+    Some(Measurement { stars: sizes.and_then(typical), count, luminance })
 }
 
 /// Light is added up within this distance, and the sky taken from around it.
@@ -40,6 +46,19 @@ const MOST: usize = 200;
 /// Measure a raw exposure. `None` for other images and with too few stars, as
 /// under clouds. A stretched image would not do: it swells the stars.
 pub fn star_size(image: &Image) -> Option<StarSize> {
+    star_sizes(image).and_then(typical)
+}
+
+/// The size of the brightest stars: faint ones are measured less well.
+fn typical(mut sizes: Vec<f32>) -> Option<StarSize> {
+    sizes.truncate(MOST);
+    let stars = sizes.len();
+    let pixels = median(&mut sizes).filter(|_| stars >= FEWEST)? as f64;
+    Some(StarSize { pixels, stars })
+}
+
+/// The size of every star, the brightest first.
+fn star_sizes(image: &Image) -> Option<Vec<f32>> {
     let Pixels::Bayer16(raw) = &image.pixels else { return None };
     let (w, h) = (image.width, image.height);
     if w < 4 * SKY || h < 4 * SKY || raw.len() < w * h {
@@ -93,10 +112,7 @@ pub fn star_size(image: &Image) -> Option<StarSize> {
     }
     peaks.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     let measured = peaks.iter().filter_map(|&(_, x, y)| measure(raw, &sums, w, x, y, clipped));
-    let mut sizes: Vec<f32> = measured.take(MOST).collect();
-    let stars = sizes.len();
-    let pixels = median(&mut sizes).filter(|_| stars >= FEWEST)? as f64;
-    Some(StarSize { pixels, stars })
+    Some(measured.collect())
 }
 
 fn measure(raw: &[u16], sums: &[f32], w: usize, x: usize, y: usize, clipped: f32) -> Option<f32> {
@@ -208,6 +224,23 @@ mod tests {
     }
 
     #[test]
+    fn counts_all_stars() {
+        // Four exposures next to one another have more stars than the size needs.
+        let one = exposure(77, 1.5, 1.0);
+        let Pixels::Bayer16(raw) = &one.pixels else { unreachable!() };
+        let wide = raw.chunks(one.width).flat_map(|row| row.repeat(4)).collect();
+        let four =
+            Image { width: 4 * one.width, height: one.height, pixels: Pixels::Bayer16(wide) };
+        let [one, four] = [one, four].map(|i| measure_exposure(&i).unwrap());
+        let count = one.count.unwrap();
+        assert!((60..=77).contains(&count), "{one:?}");
+        assert!(four.count.unwrap().abs_diff(4 * count) < 12, "{four:?}");
+        assert_eq!(four.stars.unwrap().stars, MOST);
+        let few = measure_exposure(&exposure(5, 1.5, 1.0)).unwrap();
+        assert!(few.stars.is_none() && (3..=5).contains(&few.count.unwrap()), "{few:?}");
+    }
+
+    #[test]
     fn says_nothing_without_enough_stars() {
         assert_eq!(star_size(&exposure(0, 1.5, 1.0)), None);
         assert_eq!(star_size(&exposure(5, 1.5, 1.0)), None);
@@ -215,7 +248,7 @@ mod tests {
         assert_eq!(star_size(&blank(Pixels::Bayer16(vec![0; 10_000]))), None);
         assert_eq!(star_size(&blank(Pixels::Rgb8(vec![9; 30_000]))), None);
         let cloudy = measure_exposure(&blank(Pixels::Bayer16([100, 300].repeat(5000))));
-        assert_eq!(cloudy, Some(Measurement { stars: None, luminance: 200.0 }));
+        assert_eq!(cloudy, Some(Measurement { stars: None, count: Some(0), luminance: 200.0 }));
         assert_eq!(measure_exposure(&blank(Pixels::Rgb8(vec![9; 30_000]))), None);
     }
 }

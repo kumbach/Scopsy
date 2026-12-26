@@ -129,7 +129,7 @@
     <div id="trend" hidden>
       <div id="chart"></div>
       <p id="trendnote" class="dim"></p>
-      <p class="legend dim"><span><i style="background:#338ced"></i>Star size</span><span><i style="background:#e76624"></i>Luminance</span>Change since the start</p>
+      <p class="legend dim"><span><i style="background:#338ced"></i>Star size</span><span><i style="background:#00a888"></i>Star count<b id="starcount"></b></span><span><i style="background:#e76624"></i>Luminance</span>Change since the start</p>
     </div>
     </section>
     <section id="status" hidden>
@@ -140,7 +140,7 @@
     <p><small>Weather data by <a href="https://open-meteo.com/">Open-Meteo.com</a></small></p>
     </section>
     <section id="review" hidden>
-      <p id="legend" class="legend dim" hidden><span><i style="background:#338ced"></i>Star size</span><span><i style="background:#e76624"></i>Luminance</span>Change since the start</p>
+      <p id="legend" class="legend dim" hidden><span><i style="background:#338ced"></i>Star size</span><span><i style="background:#00a888"></i>Star count</span><span><i style="background:#e76624"></i>Luminance</span>Change since the start</p>
       <p id="note" class="dim" role="status"></p>
       <div id="stacks"></div>
     </section>
@@ -286,7 +286,7 @@ function chart({ range: [low, high], length, points }) {
   const x = t => left + t / total * (right - left);
   const y = c => bottom - (c - low) / (high - low) * (bottom - top);
   const percent = c => (Math.round(c) > 0 ? "+" : "") + (Math.round(c) || 0) + "%";
-  const root = svg("svg", { viewBox: "0 0 320 110", role: "img", "aria-label": "Change of star size and luminance" });
+  const root = svg("svg", { viewBox: "0 0 320 110", role: "img", "aria-label": "Change of star size, star count and luminance" });
   for (const c of [low, 0, high]) {
     root.append(svg("line", { x1: left, x2: right, y1: y(c), y2: y(c), stroke: c ? "#3e3e3e" : "#6e6e6e",
       "stroke-dasharray": c ? "none" : "4 4" }));
@@ -295,8 +295,8 @@ function chart({ range: [low, high], length, points }) {
   }
   root.append(svg("text", { x: left, y: 106 }, "Start"));
   if (points.length > 1) root.append(svg("text", { x: right, y: 106, "text-anchor": "end" }, length));
-  // The stars last, on top. A line has gaps where there were none.
-  for (const [i, color] of [[2, "#e76624"], [1, "#338ced"]]) {
+  // The star size last, on top. A line has gaps where there were none.
+  for (const [i, color] of [[3, "#00a888"], [2, "#e76624"], [1, "#338ced"]]) {
     let part = [];
     const draw = () => {
       if (part.length === 1) root.append(svg("circle", { cx: part[0][0], cy: part[0][1], r: 2, fill: color }));
@@ -312,6 +312,7 @@ function showTrend(trend) {
   $("trend").hidden = !trend;
   if (!trend) return;
   $("chart").replaceChildren(...(trend.chart ? [chart(trend.chart)] : []));
+  $("starcount").textContent = trend.chart?.stars == null ? "" : " " + trend.chart.stars;
   $("trendnote").textContent = trend.problem ?? (!trend.chart ? trend.empty : trend.running ? "" : "Last stack");
   $("trendnote").className = trend.problem ? "problem dim" : "dim";
 }

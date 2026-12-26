@@ -2977,10 +2977,12 @@ mod tests {
         b.wait("star sizes", |a| a.stacks.trend().is_some_and(|t| t.count() > 2));
         assert!(shows(&b.app, false), "the stack stays on screen");
         b.frame(vec![]);
-        for text in ["Star size", "Luminance", "Start", "0%"] {
+        for text in ["Star size", "Star count", "Luminance", "Start", "0%"] {
             assert!(b.find(text).is_some(), "{text}");
         }
-        let [stars, luminance] = b.app.stacks.trend().unwrap().latest().map(Option::unwrap);
+        let latest = b.app.stacks.trend().unwrap().latest();
+        assert!(latest[2].is_some(), "the stars are counted");
+        let [stars, luminance, _] = latest.map(Option::unwrap);
         assert!(stars > 0.0 && stars < 40.0 && luminance > 0.0, "{stars} {luminance}");
         assert_eq!(b.app.status.filter, Some(Filter::Narrowband));
         // Works while stacking, and leaves the mount alone.
@@ -3107,7 +3109,7 @@ mod tests {
             b.app.status.stage = stage.map(str::to_owned);
             b.frame(vec![]);
             b.frame(vec![]);
-            for text in ["Star size", "Luminance"] {
+            for text in ["Star size", "Star count", "Luminance"] {
                 let at = b.find(text);
                 assert_eq!(at.is_some(), shown);
                 let bar = b.find("Filter").unwrap();

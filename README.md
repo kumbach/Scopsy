@@ -58,7 +58,7 @@ The pencil renames the current one.
 ## Review your stacks
 
 **Review** lists every stack that ran while Scopsy was connected, the newest first, with
-its frames, exposure, gain and filter, and the trend of star size and luminance. Each is a
+its frames, exposure, gain and filter, and the trend of star size, star count and luminance. Each is a
 JSON file in `Scopsy/Stacks` in your home folder. **✖** deletes a stack from the list, after
 asking; the images on the telescope are kept. A stack is added when it completes or is stopped.
 
@@ -85,7 +85,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 
 ## Good to know
 
-- The trend below the image in **Live View** shows how the size of the stars and the
+- The trend below the image in **Live View** shows how the size and number of the stars and the
   luminance develop during a stack, in percent of change since its start. After a stack it
   stays until the next one, or until you disconnect. They are measured
   in a single exposure every 2 minutes, or as often as **File / Preferences...** says, which
@@ -93,6 +93,8 @@ with the PIN can stop the telescope and move its mount, but nothing else.
   16 MB over Wi-Fi, so the telescope must be set to save every frame. Luminance is the mean of all
   pixels: it rises with moonlight, dawn or lit clouds. The star size is the half-flux diameter in
   pixels of the sensor. Growing stars mean that focus, tracking or the air got worse.
+  The star count is the number of stars that stand out from the noise in that exposure: it
+  drops with clouds, haze, dew or worse focus. Stacks from before it was added do not have it.
 - **STOP** ends a plan, slewing, focusing, alignment and stacking. Whether the firmware
   lets it interrupt opening or parking the arm is not known.
 - Moving and focusing are locked while stacking. Stop stacking first.
