@@ -1,6 +1,9 @@
 //! The Fitsy look: dark panels, light grey headers, blue accents.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Color32, RichText};
+use eframe::epaint::shape_transform::adjust_colors;
 
 pub const PANEL_BG: Color32 = Color32::from_gray(40);
 pub const PANEL_TEXT: Color32 = Color32::from_gray(210);
@@ -30,6 +33,86 @@ pub const DIM: Color32 = Color32::from_gray(150);
 
 pub fn panel_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::side_top_panel(&ctx.style()).fill(PANEL_BG)
+}
+
+/// The colours of the whole window.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum View {
+    #[default]
+    Normal,
+    /// These two spare eyes that are used to the dark.
+    Red,
+    Green,
+}
+
+impl View {
+    pub const ALL: [View; 3] = [View::Normal, View::Red, View::Green];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            View::Normal => "Normal",
+            View::Red => "Red",
+            View::Green => "Green",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        Self::ALL.into_iter().find(|v| v.name() == name).unwrap_or_default()
+    }
+
+    /// The same brightness in one colour. Eyes are far more sensitive to green,
+    /// so that is dimmed.
+    fn tint(self, c: Color32) -> Color32 {
+        // egui replaces this one later, by a colour that is adjusted too.
+        if c == Color32::PLACEHOLDER {
+            return c;
+        }
+        let v = brightness(c);
+        match self {
+            View::Normal => c,
+            View::Red => Color32::from_rgba_premultiplied(v, 0, 0, c.a()),
+            View::Green => Color32::from_rgba_premultiplied(0, (v as u32 * 7 / 10) as u8, 0, c.a()),
+        }
+    }
+
+    /// Prepare a picture for being drawn in this view. The colour comes with
+    /// the drawing; without this, only that part of the picture would be left.
+    pub fn picture(self, picture: Arc<egui::ColorImage>) -> Arc<egui::ColorImage> {
+        if self == View::Normal {
+            return picture;
+        }
+        let grey = |&c: &Color32| Color32::from_gray(brightness(c));
+        let pixels = picture.pixels.iter().map(grey).collect();
+        Arc::new(egui::ColorImage { size: picture.size, pixels })
+    }
+
+    /// Recolour all that has been drawn in this frame, on the usual layers and
+    /// on the `extra` one.
+    pub fn apply(self, ctx: &egui::Context, extra: egui::LayerId) {
+        if self == View::Normal {
+            return;
+        }
+        let mut layers: Vec<_> = ctx.memory(|m| m.layer_ids().collect());
+        for layer in [egui::LayerId::background(), extra] {
+            if !layers.contains(&layer) {
+                layers.push(layer);
+            }
+        }
+        ctx.graphics_mut(|graphics| {
+            for layer in layers {
+                let Some(list) = graphics.get_mut(layer) else { continue };
+                for i in 0..list.next_idx().0 {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                        adjust_colors(&mut s.shape, move |c| *c = self.tint(*c));
+                    });
+                }
+            }
+        });
+    }
+}
+
+fn brightness(c: Color32) -> u8 {
+    ((c.r() as u32 * 299 + c.g() as u32 * 587 + c.b() as u32 * 114) / 1000) as u8
 }
 
 /// Dark everywhere, whatever the system theme.

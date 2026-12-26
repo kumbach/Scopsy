@@ -152,6 +152,11 @@ pub struct Tonight {
     drop_area: Rect,
 }
 
+/// Where a target is drawn while it is dragged to the chart.
+pub fn drag_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_target"))
+}
+
 /// A button with a pencil, drawn because the fonts have no good one.
 fn pencil_button(ui: &mut egui::Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
@@ -1047,7 +1052,7 @@ impl Tonight {
         if r.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             if let Some(p) = r.interact_pointer_pos() {
-                let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_target"));
+                let layer = drag_layer();
                 let paint = ui.ctx().layer_painter(layer);
                 let tag = Rect::from_min_size(p + vec2(10.0, -12.0), vec2(110.0, 24.0));
                 paint.rect_filled(tag, 3.0, color);

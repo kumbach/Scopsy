@@ -23,7 +23,9 @@ use crate::search::{self, Search};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::store;
-use crate::style::{self, header, primary, Icon, BLUE, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED};
+use crate::style::{
+    self, header, primary, Icon, View, BLUE, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED,
+};
 use crate::tonight::{self, Tonight};
 use crate::tracking::{self, Trend};
 use crate::weather::Reports;
@@ -38,6 +40,7 @@ const IR_CUT_TIP: &str = "Best for galaxies, reflection & dark nebulae, star clu
 const LP_TIP: &str = "Best for emission & planetary nebulae, supernova remnants.";
 const HEATER: &str = "Dew heater";
 const CAMERA: &str = "Camera";
+const MOVE: &str = "Move";
 const CAMERA_TIP: &str = "Live view of wherever the telescope is pointing now";
 const STACKING: &str = "Stacking";
 /// The signing key, looked for next to the exe.
@@ -156,6 +159,7 @@ pub struct App {
     log: VecDeque<(String, Color32, String)>,
     message: Option<(Color32, String)>,
     show_log: bool,
+    view: View,
 
     target: String,
     ra: String,
@@ -185,6 +189,10 @@ pub struct App {
     /// The direction button held in this frame.
     held: Option<i64>,
     last_nudge: Option<Instant>,
+    /// Since when it is held.
+    held_since: Option<Instant>,
+    /// A move did not work, so the button has to be pressed again.
+    move_failed: bool,
     /// When STOP was last pressed, here or on a phone.
     stop_pressed: Option<Instant>,
 
@@ -252,6 +260,7 @@ impl App {
             log: VecDeque::new(),
             message: None,
             show_log: saved("show_log").is_none_or(|v| v != "false"),
+            view: View::from_name(&saved("view").unwrap_or_default()),
             target: String::new(),
             ra: String::new(),
             dec: String::new(),
@@ -275,6 +284,8 @@ impl App {
             speed: 1,
             held: None,
             last_nudge: None,
+            held_since: None,
+            move_failed: false,
             stop_pressed: None,
             tab: Tab::Live,
             stacks: Stacks::load(folder.as_deref()),
@@ -640,6 +651,9 @@ impl App {
                             if name == STACKING {
                                 self.stack_asked = None;
                             }
+                            if name == MOVE {
+                                self.move_failed = true;
+                            }
                             if name == CAMERA {
                                 self.camera_asked = None;
                             }
@@ -867,9 +881,12 @@ impl App {
 
     /// Move while a direction button is held. Each command lasts one second,
     /// so the telescope stops by itself soon after the button is released.
+    /// After STOP, here or on a phone, or a problem it has to be pressed again.
     fn nudge(&mut self, angle: i64) {
+        let since = *self.held_since.get_or_insert_with(Instant::now);
+        let over = self.move_failed || self.stop_pressed.is_some_and(|t| t > since);
         let due = self.last_nudge.is_none_or(|t| t.elapsed() > Duration::from_millis(700));
-        if due {
+        if due && !over {
             self.last_nudge = Some(Instant::now());
             self.mount(Mount::Move { angle, speed: self.speed });
         }
@@ -891,7 +908,7 @@ impl App {
             Mount::Move { angle, speed } => {
                 let speed = SPEEDS[speed].1;
                 if let Some(s) = self.session() {
-                    s.run(None, "Move", move |scope, _| {
+                    s.run(None, MOVE, move |scope, _| {
                         scope.scope_speed_move(angle, speed, 1).map(|_| String::new())
                     });
                 }
@@ -1186,12 +1203,16 @@ impl App {
                 }
             });
             let mut held = None;
+            // As on the web page, also over when the window is left.
+            let down = ui.is_enabled() && ui.input(|i| i.focused && i.pointer.primary_down());
             ui.horizontal(|ui| {
                 egui::Grid::new("pad").spacing([4.0, 4.0]).show(ui, |ui| {
                     style::move_buttons(ui);
                     let mut pad = |ui: &mut egui::Ui, text: &str, angle: i64| {
-                        let b = egui::Button::new(text).min_size(egui::vec2(34.0, 28.0));
-                        if ui.add(b).is_pointer_button_down_on() {
+                        // Not for clicks: those are over after 0.8 seconds.
+                        let b = egui::Button::new(text).sense(egui::Sense::drag());
+                        let b = b.min_size(egui::vec2(34.0, 28.0));
+                        if ui.add(b).is_pointer_button_down_on() && down {
                             held = Some(angle);
                         }
                     };
@@ -1675,22 +1696,11 @@ impl App {
     }
 
     fn live_tab(&mut self, ui: &mut egui::Ui) {
-        if let Some(live) = self.live.as_ref().filter(|_| self.camera_on()) {
-            let new: Option<Picture> = lock(&live.shared.picture).take();
-            if let Some(p) = new {
-                let resized = self.texture.as_ref().is_some_and(|t| t.size() != p.view.size);
-                match &mut self.texture {
-                    Some(t) if !resized => {
-                        t.set(egui::ImageData::Color(p.view), egui::TextureOptions::LINEAR)
-                    }
-                    _ => {
-                        let options = egui::TextureOptions::LINEAR;
-                        let view = egui::ImageData::Color(p.view);
-                        self.texture = Some(ui.ctx().load_texture("live", view, options));
-                    }
-                }
-                self.image = Some((p.image, p.stacked));
-            }
+        let live = self.live.as_ref().filter(|_| self.camera_on());
+        let new: Option<Picture> = live.and_then(|l| lock(&l.shared.picture).take());
+        if let Some(p) = new {
+            self.show_image(p.view);
+            self.image = Some((p.image, p.stacked));
         }
 
         let rect = ui.available_rect_before_wrap();
@@ -1875,6 +1885,14 @@ impl App {
     fn main_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Seestar", |ui| self.telescope_menu(ui));
         ui.menu_button("Tele Camera", |ui| self.camera_menu(ui));
+        ui.menu_button("View", |ui| {
+            for view in View::ALL {
+                if ui.radio(self.view == view, view.name()).clicked() {
+                    ui.close_menu();
+                    self.set_view(view);
+                }
+            }
+        });
         ui.separator();
         if ui.button("Preferences...").clicked() {
             ui.close_menu();
@@ -1894,6 +1912,28 @@ impl App {
         self.capture_dialog = false;
         self.preferences = None;
         self.confirm = None;
+    }
+
+    fn set_view(&mut self, view: View) {
+        self.view = view;
+        // The image on screen was prepared for the previous view.
+        let latest = self.live.as_ref().and_then(|l| {
+            let latest = lock(&l.shared.latest);
+            latest.as_ref().map(|l| l.view.clone())
+        });
+        if let (Some(image), true) = (latest, self.texture.is_some()) {
+            self.show_image(image);
+        }
+    }
+
+    /// Hand an image to the graphics card.
+    fn show_image(&mut self, image: Arc<egui::ColorImage>) {
+        let image = egui::ImageData::Color(self.view.picture(image));
+        let options = egui::TextureOptions::LINEAR;
+        match &mut self.texture {
+            Some(t) if t.size() == image.size() => t.set(image, options),
+            _ => self.texture = Some(self.out.ctx.load_texture("live", image, options)),
+        }
     }
 
     fn telescope_menu(&mut self, ui: &mut egui::Ui) {
@@ -2339,6 +2379,7 @@ impl eframe::App for App {
         storage.set_string("serial", self.serial.clone().unwrap_or_default());
         storage.set_string("auto_connect", self.auto_connect.to_string());
         storage.set_string("save_dir", save_dir.unwrap_or_default());
+        storage.set_string("view", self.view.name().into());
         storage.set_string("show_log", self.show_log.to_string());
         storage.set_string("star_minutes", self.star_minutes.to_string());
         storage.set_string("web", self.web_on.to_string());
@@ -2411,7 +2452,7 @@ impl App {
         }
         match self.held.take() {
             Some(angle) => self.nudge(angle),
-            None => self.last_nudge = None,
+            None => (self.last_nudge, self.held_since, self.move_failed) = (None, None, false),
         }
         self.confirm_dialog(ctx);
         self.show_connect_dialog(ctx);
@@ -2421,6 +2462,8 @@ impl App {
         if let Err(e) = self.stacks.removing_dialog(ctx, below_menu) {
             self.say(RED, e);
         }
+        // After everything has been drawn.
+        self.view.apply(ctx, tonight::drag_layer());
     }
 
     /// Live view, Review or Files.
@@ -2757,6 +2800,73 @@ mod tests {
         saved.set_string("auto_connect", "true".into());
         saved.set_string("host", String::new());
         assert!(matches!(start(&saved).app.link, Link::Offline), "no telescope yet");
+    }
+
+    #[test]
+    fn the_view_colours_everything() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.tonight = Tonight::load(r#"{"lat": "51.5", "lon": "0"}"#, None);
+        b.app.tonight.add("M 31".into(), 0.7123, 41.269, false);
+        b.app.note(RED, "something happened");
+        // Whether any red, green and blue is on the screen.
+        let colours = |b: &mut Bench, events| {
+            let out = b.frame(events);
+            let mut seen = [false; 3];
+            for p in b.ctx.tessellate(out.shapes, out.pixels_per_point) {
+                let egui::epaint::Primitive::Mesh(mesh) = p.primitive else { panic!() };
+                for v in mesh.vertices {
+                    let c = v.color;
+                    seen = [seen[0] | (c.r() > 0), seen[1] | (c.g() > 0), seen[2] | (c.b() > 0)];
+                }
+            }
+            seen
+        };
+        for (name, expected) in
+            [("Red", [true, false, false]), ("Green", [false, true, false]), ("Normal", [true; 3])]
+        {
+            b.menu(&["View", name]);
+            assert_eq!(b.app.view.name(), name);
+            for tab in ["Live View", "Plan", "Review", "Files"] {
+                b.click(tab);
+                assert_eq!(colours(&mut b, vec![]), expected, "{name}, {tab}");
+            }
+            // Menus, dialogs, and a target on its way to the chart.
+            b.menu(&["Seestar"]);
+            assert_eq!(colours(&mut b, vec![]), expected, "{name}, menu");
+            b.menu(&[]);
+            b.app.preferences = Some(Preferences::default());
+            assert_eq!(colours(&mut b, vec![]), expected, "{name}, dialog");
+            b.app.preferences = None;
+            b.click("Plan");
+            // The names are on the chart too; the list is on the left.
+            let shapes = b.frame(vec![]).shapes;
+            let row = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "M 31" && t.pos.x < 270.0 => {
+                    Some(t.pos + egui::vec2(5.0, 5.0))
+                }
+                _ => None,
+            });
+            let row = row.unwrap();
+            let button = |pos, pressed| Input::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            b.frame(vec![Input::PointerMoved(row)]);
+            b.frame(vec![button(row, true)]);
+            let to = pos2(700.0, 300.0);
+            b.frame(vec![Input::PointerMoved(to)]);
+            assert_eq!(colours(&mut b, vec![]), expected, "{name}, dragging");
+            let drawn = b.ctx.graphics(|g| g.get(tonight::drag_layer()).is_some());
+            assert!(drawn, "dragging");
+            b.frame(vec![button(pos2(700.0, 5.0), false)]);
+        }
+        // All of a picture is used, not only its red.
+        let blue = egui::ColorImage::new([1, 1], Color32::from_rgb(0, 0, 200));
+        let shown = View::Red.picture(Arc::new(blue)).pixels[0];
+        assert!(shown.r() > 0 && shown.r() == shown.b(), "{shown:?}");
     }
 
     #[test]
@@ -3410,6 +3520,21 @@ mod tests {
         let first = b.app.last_nudge.expect("a move");
         b.frame(vec![]);
         assert_eq!(b.app.last_nudge, Some(first), "not again in every frame");
+        // It goes on for as long as the button is held, until STOP.
+        let hold = |b: &mut Bench| {
+            let mut moves = std::collections::HashSet::new();
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(20));
+                b.frame(vec![]);
+                moves.extend(b.app.last_nudge);
+            }
+            moves.len()
+        };
+        let before = b.app.session().unwrap().scope.coords().unwrap().alt;
+        assert!(hold(&mut b) >= 3);
+        assert!(b.app.session().unwrap().scope.coords().unwrap().alt > before);
+        b.app.stop_pressed = Some(Instant::now());
+        assert_eq!(hold(&mut b), 1, "only the last one before");
         b.frame(vec![press(false)]);
         b.frame(vec![]);
         assert!(b.app.last_nudge.is_none());
