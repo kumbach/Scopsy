@@ -34,7 +34,7 @@ seestar = { path = "../seestar" }
 
 ```rust
 let scope = seestar::Seestar::connect("192.168.1.55")?;
-let (ra, dec) = seestar::plan::resolve_name("M 31")?;       // RA in hours
+let (ra, dec) = (0.7123, 41.269);                          // RA in hours, Dec in degrees
 let outcome = scope.goto_target("M 31", ra, dec, false, |event| {
     println!("{} {:?}", event.name, event.state());
 })?;

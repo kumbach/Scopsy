@@ -132,8 +132,7 @@ impl Seestar {
 
     /// Slew to a target, plate solve until centred, and start the live view.
     ///
-    /// `name` becomes the folder name for saved frames. Use
-    /// [`crate::plan::resolve_name`] to look up coordinates.
+    /// `name` becomes the folder name for saved frames.
     pub fn goto_target(
         &self,
         name: &str,

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use seestar::{discover, plan, stream, Camera, Event, Notice, Outcome, Result, Seestar};
+use seestar::{discover, stream, Camera, Event, Notice, Outcome, Result, Seestar};
 use serde_json::Value;
 
 #[derive(Parser)]
@@ -33,14 +33,15 @@ enum Command {
     Open,
     /// Fold the arm.
     Park,
-    /// Slew to a named target and centre it.
+    /// Slew to a target and centre it. The name is for the folder of its images.
     Goto {
         name: String,
-        /// RA in decimal hours. Looked up online if left out.
-        #[arg(long, requires = "dec")]
-        ra: Option<f64>,
-        #[arg(long, requires = "ra", allow_negative_numbers = true)]
-        dec: Option<f64>,
+        /// RA in decimal hours.
+        #[arg(long)]
+        ra: f64,
+        /// Dec in degrees.
+        #[arg(long, allow_negative_numbers = true)]
+        dec: f64,
         /// Use the light pollution filter.
         #[arg(long)]
         lp: bool,
@@ -116,10 +117,6 @@ fn run(cli: Cli) -> Result<()> {
         Command::Open => finish(scope.open_arm(progress)?),
         Command::Park => finish(scope.park(progress)?),
         Command::Goto { name, ra, dec, lp } => {
-            let (ra, dec) = match ra.zip(dec) {
-                Some(coords) => coords,
-                None => plan::resolve_name(&name)?,
-            };
             println!("{name}: RA {ra:.4} h, Dec {dec:.4} deg");
             finish(scope.goto_target(&name, ra, dec, lp, progress)?)
         }

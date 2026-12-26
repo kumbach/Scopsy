@@ -25,9 +25,6 @@ pub enum Msg {
     Found(Result<Vec<Discovered>, String>),
     Connected(u64, Box<Ready>),
     ConnectFailed(u64, seestar::Error),
-    Resolved(String, Result<(f64, f64), String>),
-    /// Coordinates of a target to add to the night's list.
-    FoundTarget(String, Result<(f64, f64), String>),
     /// Latitude and longitude, if the telescope knows them.
     Location(u64, Option<(f64, f64)>),
     Status(u64, Box<Status>),
@@ -97,17 +94,6 @@ pub fn find(out: &Outbox) {
 pub fn load_weather(site: Site, out: &Outbox) {
     let out = out.clone();
     thread::spawn(move || out.send(Msg::Weather(site, weather::fetch(site))));
-}
-
-/// What [`Msg::Resolved`] and [`Msg::FoundTarget`] have in common.
-type Answer = fn(String, Result<(f64, f64), String>) -> Msg;
-
-pub fn resolve(name: String, out: &Outbox, answer: Answer) {
-    let out = out.clone();
-    thread::spawn(move || {
-        let result = seestar::plan::resolve_name(&name).map_err(|e| e.to_string());
-        out.send(answer(name, result));
-    });
 }
 
 pub fn connect(id: u64, host: String, key: PathBuf, out: &Outbox) {

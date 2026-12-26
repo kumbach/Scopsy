@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window
 
 mod app;
+mod catalog;
 mod connect;
 mod live;
 mod night;
 mod review;
+mod search;
 mod session;
 mod sky;
 mod store;

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -14,10 +14,12 @@ use seestar::{Filter, OutcomeState, RemoteFile, Status};
 
 use serde_json::json;
 
+use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
 use crate::live::{lock, Live, Picture};
 use crate::review::{self, Stacks};
+use crate::search::Search;
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::store;
@@ -145,7 +147,9 @@ pub struct App {
     ra: String,
     dec: String,
     lp_filter: bool,
-    resolving: bool,
+    /// Knows the coordinates of targets.
+    catalog: Catalog,
+    search: Search,
     target_dialog: bool,
     capture_dialog: bool,
     /// When stacking was asked for, until the telescope reports it.
@@ -175,8 +179,6 @@ pub struct App {
     home: Option<PathBuf>,
     /// Why plans cannot be saved, once the user has been told.
     save_problem: Option<String>,
-    /// Looking up a target for the Tonight list.
-    finding: bool,
     live: Option<Live>,
     stacks: Stacks,
     measuring: tracking::Schedule,
@@ -238,7 +240,12 @@ impl App {
             ra: saved("ra").unwrap_or_default(),
             dec: saved("dec").unwrap_or_default(),
             lp_filter: false,
-            resolving: false,
+            // Tests have no exe with a catalog next to it.
+            catalog: Catalog::open(&match cfg!(test) {
+                true => Path::new(env!("CARGO_MANIFEST_DIR")).join(catalog::FILE),
+                false => exe_dir_file(catalog::FILE),
+            }),
+            search: Search::default(),
             target_dialog: false,
             capture_dialog: false,
             stack_asked: None,
@@ -258,7 +265,6 @@ impl App {
             tonight: Tonight::load(&saved("tonight").unwrap_or_default(), folder.clone()),
             home: folder,
             save_problem: None,
-            finding: false,
             live: None,
             measuring: Default::default(),
             star_minutes: saved("star_minutes")
@@ -553,25 +559,6 @@ impl App {
                             e => e.to_string(),
                         };
                         self.say(RED, format!("Could not connect: {reason}"));
-                    }
-                }
-                Msg::Resolved(name, result) => {
-                    self.resolving = false;
-                    match result {
-                        // Ignore the answer if the name was edited meanwhile.
-                        Ok((ra, dec)) if name == self.target.trim() => {
-                            self.ra = sky::format_ra(ra);
-                            self.dec = sky::format_dec(dec);
-                        }
-                        Ok(_) => {}
-                        Err(e) => self.say(RED, format!("Look up {name}: {e}")),
-                    }
-                }
-                Msg::FoundTarget(name, result) => {
-                    self.finding = false;
-                    match result {
-                        Ok((ra, dec)) => self.tonight.add(name, ra, dec),
-                        Err(e) => self.say(RED, format!("Look up {name}: {e}")),
                     }
                 }
                 Msg::Location(id, Some((lat, lon))) if current == Some(id) => {
@@ -1012,7 +999,7 @@ impl App {
             return;
         }
         let (mut go, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, egui::vec2(340.0, 252.0), "Select Target", |ui| {
+        style::dialog(ctx, below_menu, egui::vec2(400.0, 388.0), "Select Target", |ui| {
             self.target_fields(ui);
             ui.add_space(6.0);
             let filled = !self.ra.trim().is_empty() && !self.dec.trim().is_empty();
@@ -1038,28 +1025,31 @@ impl App {
     }
 
     fn target_fields(&mut self, ui: &mut egui::Ui) {
-        let mut look_up = false;
+        let mut chosen = None;
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.target)
+                .desired_width(f32::INFINITY)
+                .hint_text("Designation or name"),
+        );
+        if r.changed() {
+            // Never slew to the previous target's position.
+            self.ra.clear();
+            self.dec.clear();
+        }
+        self.search.update(&self.catalog, &self.target);
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            chosen = self.search.only();
+        }
+        ui.add_space(4.0);
+        chosen = self.search.list(ui, 132.0).or(chosen);
+        ui.add_space(6.0);
+        if let Some(o) = chosen {
+            self.target = o.designation;
+            self.ra = sky::format_ra(o.ra);
+            self.dec = sky::format_dec(o.dec);
+            self.lp_filter = o.lp_filter;
+        }
         egui::Grid::new("target").num_columns(2).show(ui, |ui| {
-            ui.label("Name");
-            ui.horizontal(|ui| {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.target)
-                        .desired_width(150.0)
-                        .hint_text("M 42"),
-                );
-                if r.changed() {
-                    // Never slew to the previous target's position.
-                    self.ra.clear();
-                    self.dec.clear();
-                }
-                look_up = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if self.resolving {
-                    ui.spinner();
-                } else {
-                    look_up |= ui.button("Look up").clicked();
-                }
-            });
-            ui.end_row();
             ui.label("RA");
             ui.add(
                 egui::TextEdit::singleline(&mut self.ra).desired_width(150.0).hint_text("hours"),
@@ -1074,10 +1064,6 @@ impl App {
             style::filter_list(ui, "target_filter", &mut self.lp_filter);
             ui.end_row();
         });
-        if look_up && !self.resolving && !self.target.trim().is_empty() {
-            self.resolving = true;
-            session::resolve(self.target.trim().to_owned(), &self.out, Msg::Resolved);
-        }
         let tip = if self.lp_filter { LP_TIP } else { IR_CUT_TIP };
         ui.scope(|ui| {
             // Room for two lines, so that the buttons do not jump.
@@ -1940,13 +1926,9 @@ impl App {
             old_firmware: firmware.is_some_and(|v| v < 2900),
             exposure_s: exposure,
             camera: exposure.map(|s| format!("{s} s exposures, gain {}", self.gain)),
-            resolving: self.finding,
+            catalog: &self.catalog,
         };
         match self.tonight.show(ctx, &context, enabled) {
-            Some(tonight::Action::Find(name)) => {
-                self.finding = true;
-                session::resolve(name, &self.out, Msg::FoundTarget);
-            }
             Some(tonight::Action::Start(plan, sun)) if sun < SUN_LIMIT_DEG => {
                 self.confirm = Some(Confirm::PlanNearSun(sun, plan));
             }
@@ -2696,11 +2678,11 @@ mod tests {
         let icon = b.target_icon();
         b.drag(icon, icon);
         assert!(!b.app.target_dialog, "not without a telescope");
-        assert!(b.find("Look up").is_none() && b.find("Go to target").is_none());
+        assert!(b.find("Go to target").is_none());
         b.app.target_dialog = true;
         b.frame(vec![]);
         let problem = sky::parse_target("5.5", "-95").unwrap_err();
-        for text in ["Name", "RA", "Dec", "Look up", "Filter", "IR-cut", IR_CUT_TIP, problem] {
+        for text in ["RA", "Dec", "Filter", "IR-cut", IR_CUT_TIP, problem] {
             assert!(b.find(text).is_some(), "{text}");
         }
         b.app.lp_filter = true;
@@ -2713,9 +2695,18 @@ mod tests {
         b.frame(vec![]);
         assert!(b.find(problem).is_none());
         b.click("Close");
-        assert!(!b.app.target_dialog && b.find("Look up").is_none());
+        assert!(!b.app.target_dialog && b.find("Go to target").is_none());
         assert_eq!(b.app.ra, "5.5", "kept for the next time");
         b.app.target_dialog = true;
+        // Found by name, with the position and the filter.
+        b.app.lp_filter = false;
+        b.app.target = "eagle neb".into();
+        b.click("M 16Eagle Nebula");
+        assert_eq!((b.app.target.as_str(), b.app.lp_filter), ("M 16", true));
+        let (ra, dec) = sky::parse_target(&b.app.ra, &b.app.dec).unwrap();
+        assert!((ra - 18.31).abs() < 0.02 && (dec + 13.8).abs() < 0.1, "{ra} {dec}");
+        b.app.target = "no such thing".into();
+        assert!(b.find("Not in the catalog").is_some());
         b.click("File");
         b.click("Preferences...");
         assert!(!b.app.target_dialog && b.app.preferences.is_some(), "one at a time");
@@ -3155,8 +3146,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         // Two coordinates typed in, so that the test does not need the internet.
-        b.app.tonight.add("M 31".into(), 0.7123, 41.269);
-        b.app.tonight.add("M 81".into(), 9.926, 69.07);
+        b.app.tonight.add("M 31".into(), 0.7123, 41.269, false);
+        b.app.tonight.add("M 81".into(), 9.926, 69.07, false);
         b.click("Plan");
         assert!(b.find("Where are you observing from?").is_some());
 

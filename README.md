@@ -28,6 +28,19 @@ cargo run --release
 To try it indoors, run `cargo run --release -p seestar --example simulator` in
 another terminal and connect to `127.0.0.1`.
 
+## Find a target
+
+**Select Target** and **Add a target** in **Plan** search as you type, by designation
+(`M 42`, `NGC 7000`, `Sh2-155`) or by name (`Orion Nebula`). Choose one from the list, or
+press Enter if there is only one it can be. That also sets the filter that is usually best:
+**LP** for emission and planetary nebulae and supernova remnants, **IR-cut** for the rest.
+
+This works without the internet. The almost 95,000 objects are in `catalog.sqlite`, which
+has to be in the same folder as `scopsy.exe`: the build puts it there, and if you move the
+exe, move both. Stars, planets and comets are not in it. For those, type RA and Dec in
+**Select Target**, or in **Plan** add any target, then right-click it to edit its name and
+position.
+
 ## Plan a night
 
 **Plan** shows how high your targets get between sunset and sunrise. Add targets,
@@ -103,6 +116,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
   [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), so they need the internet. It is sent
   the coordinates of your observing site, rounded to about a kilometre.
 - Downloads skip files you already have, so an interrupted one can be resumed.
+- Only the weather uses the internet. Everything else works without it.
 - Settings, targets and plans are kept in the folder `Scopsy` in your home folder:
   `settings.cfg`, `My Targets.json`, and one `.json` file for each plan, named after it.
 
@@ -113,6 +127,11 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 
 ## Licence
 
-GPL-3.0-only, because the library is derived from
+Scopsy is free software under the GNU General Public License, version 3 only
+([LICENSE](LICENSE)), because the library is derived from
 [seestarpy](https://github.com/astronomyk/seestarpy) by Kieran Leschinski.
+
+`catalog.sqlite` is made from the deep-sky catalogue of
+[Stellarium](https://github.com/Stellarium/stellarium) (version 3.23, commit 630fa82,
+GPL-2.0-or-later) by `examples/catalog.rs`, which adds the best filter.
 Not affiliated with ZWO.

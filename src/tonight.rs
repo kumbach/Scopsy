@@ -7,7 +7,9 @@ use seestar::plan::Plan;
 use serde_json::{json, Value};
 
 use crate::app::EXPOSURES;
+use crate::catalog::Catalog;
 use crate::night::{self, clock, duration, Block, Grip, Night, Target, Track};
+use crate::search::Search;
 use crate::sky::{self, Site};
 use crate::store;
 use crate::style::{self, primary, AMBER, DIM};
@@ -36,7 +38,7 @@ const MOON_VERY_CLOSE_DEG: f64 = 20.0;
 const EDGE: f32 = 7.0;
 
 /// What the rest of the app knows that matters here.
-pub struct Context {
+pub struct Context<'a> {
     pub now: i64,
     /// Why a plan cannot start now, if so.
     pub blocked: Option<&'static str>,
@@ -49,14 +51,11 @@ pub struct Context {
     pub exposure_s: Option<u32>,
     /// Exposure and gain in use, which a plan does not carry.
     pub camera: Option<String>,
-    /// Looking up a target's coordinates.
-    pub resolving: bool,
+    pub catalog: &'a Catalog,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
-    /// Look up a target to add.
-    Find(String),
     /// Start this plan. The number is the smallest distance of a target from
     /// the Sun, in degrees.
     Start(Box<Plan>, f64),
@@ -141,6 +140,7 @@ pub struct Tonight {
     /// What the telescope last reported.
     scope_site: Option<Site>,
     name: String,
+    search: Search,
     selected: Option<usize>,
     /// Scroll the list to the selected target.
     reveal: bool,
@@ -183,6 +183,15 @@ fn saved_target(v: &Value) -> Option<(&str, f64, f64)> {
 
 /// The properties of a target that have a place of their own in [`Target`].
 const PROPERTIES: [&str; 7] = ["name", "ra", "dec", "notes", "color", "lp_filter", "exposure_s"];
+
+/// Only for targets that are best with the LP filter. Plans start with it.
+const BEST_FILTER: &str = "best_filter";
+
+impl Target {
+    fn best_with_lp(&self) -> bool {
+        self.other.get(BEST_FILTER).is_some_and(|f| f == "LP")
+    }
+}
 
 /// Is this the saved target? Reading a number back can change its last digit.
 fn is_target(t: &Target, (name, ra, dec): (&str, f64, f64)) -> bool {
@@ -244,6 +253,7 @@ impl Default for Tonight {
             lon: String::new(),
             scope_site: None,
             name: String::new(),
+            search: Search::default(),
             selected: None,
             reveal: false,
             noon: 0,
@@ -494,7 +504,7 @@ impl Tonight {
         self.park = body["park"].as_bool().unwrap_or(true);
         self.notes = body["notes"].as_str().unwrap_or_default().to_owned();
         for t in &mut self.targets {
-            (t.lp_filter, t.exposure_s) = (false, None);
+            (t.lp_filter, t.exposure_s) = (t.best_with_lp(), None);
         }
         for b in body["blocks"].as_array().into_iter().flatten() {
             let (Some(name), Some(ra), Some(dec), Some(start), Some(end)) = (
@@ -629,12 +639,13 @@ impl Tonight {
         }
     }
 
-    pub fn add(&mut self, name: String, ra: f64, dec: f64) {
+    pub fn add(&mut self, name: String, ra: f64, dec: f64, lp_filter: bool) {
         let color = self.free_color();
-        if self.name.trim() == name {
-            self.name.clear();
+        let mut other = serde_json::Map::new();
+        if lp_filter {
+            other.insert(BEST_FILTER.into(), json!("LP"));
         }
-        self.targets.push(Target { name, ra, dec, color, ..Default::default() });
+        self.targets.push(Target { name, ra, dec, lp_filter, color, other, ..Default::default() });
         self.selected = Some(self.targets.len() - 1);
         let _ = self.write_targets(); // a problem is reported by the next save
     }
@@ -720,7 +731,7 @@ impl Tonight {
                 if !enabled {
                     ui.disable();
                 }
-                action = self.target_panel(ui, app);
+                self.target_panel(ui, app);
             });
         self.refresh(app.now); // the panel may have changed the site or list
         egui::CentralPanel::default()
@@ -934,30 +945,37 @@ impl Tonight {
         self.select_plan(chosen);
     }
 
-    fn target_panel(&mut self, ui: &mut egui::Ui, app: &Context) -> Option<Action> {
-        let mut action = None;
+    fn target_panel(&mut self, ui: &mut egui::Ui, app: &Context) {
+        let mut chosen = None;
         ui.label(RichText::new("Add a target").strong());
         ui.horizontal(|ui| {
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.name)
                     .desired_width(170.0)
                     .margin(vec2(8.0, 7.0))
-                    .hint_text("Name, such as M 42"),
+                    .hint_text("Designation or name"),
             );
-            let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if app.resolving {
-                ui.spinner();
-            } else {
-                go |= ui.add(egui::Button::new("Add").min_size(vec2(46.0, 30.0))).clicked();
-                let name = self.name.trim();
-                if go && !name.is_empty() {
-                    match self.targets.iter().position(|t| t.name.eq_ignore_ascii_case(name)) {
-                        Some(i) => self.selected = Some(i),
-                        None => action = Some(Action::Find(name.to_owned())),
-                    }
-                }
+            self.search.update(app.catalog, &self.name);
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let only = self.search.only();
+            let add = egui::Button::new("Add").min_size(vec2(46.0, 30.0));
+            let add = ui.add_enabled(only.is_some(), add);
+            if add.on_disabled_hover_text("Choose one from the list").clicked() || enter {
+                chosen = only;
             }
         });
+        if !self.name.trim().is_empty() {
+            ui.add_space(4.0);
+            chosen = self.search.list(ui, 154.0).or(chosen);
+        }
+        if let Some(o) = chosen {
+            self.name.clear();
+            let same = |t: &Target| t.name.eq_ignore_ascii_case(&o.designation);
+            match self.targets.iter().position(same) {
+                Some(i) => self.selected = Some(i),
+                None => self.add(o.designation, o.ra, o.dec, o.lp_filter),
+            }
+        }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("My targets").strong());
@@ -979,7 +997,6 @@ impl Tonight {
                 ui.label(RichText::new("Nothing here yet. Add a target above.").color(DIM));
             }
         });
-        action
     }
 
     /// One entry of the list.
@@ -1462,6 +1479,7 @@ mod tests {
         tonight: Tonight,
         now: i64,
         blocked: Option<&'static str>,
+        catalog: Catalog,
     }
 
     impl Bench {
@@ -1473,10 +1491,11 @@ mod tests {
                 tonight: Tonight::default(),
                 now: 1_798_075_800,
                 blocked: None,
+                catalog: crate::catalog::tests::catalog(),
             };
             b.tonight.telescope_at(53.5, 246.5);
-            b.tonight.add("M 31".into(), 0.7123, 41.269);
-            b.tonight.add("M 81".into(), 9.926, 69.07);
+            b.tonight.add("M 31".into(), 0.7123, 41.269, false);
+            b.tonight.add("M 81".into(), 9.926, 69.07, false);
             b.tonight.selected = None;
             b.frame(vec![]);
             b.frame(vec![]);
@@ -1493,7 +1512,7 @@ mod tests {
                 old_firmware: false,
                 exposure_s: Some(20),
                 camera: None,
-                resolving: false,
+                catalog: &self.catalog,
             };
             let mut action = None;
             let out = self.ctx.clone().run(input, |ctx| {
@@ -1767,7 +1786,7 @@ mod tests {
                     "color": 2}])
         );
         assert!(t.settings().contains("\"targets\":[]"));
-        t.add("M 81".into(), 9.926, 69.07);
+        t.add("M 81".into(), 9.926, 69.07, false);
         assert_eq!(read().as_array().unwrap().len(), 2, "saved at once");
 
         // The file had another name at first.
@@ -1795,13 +1814,32 @@ mod tests {
         // A typing mistake must not cost the user the file or new targets.
         std::fs::write(&path, "[{\"name\": ").unwrap();
         let mut t = Tonight::load(&t.settings(), folder.clone());
-        t.add("M 13".into(), 16.695, 36.46);
+        t.add("M 13".into(), 16.695, 36.46, false);
         assert!(t.write_files().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{\"name\": ");
         std::fs::write(&path, now.to_string()).unwrap();
         let mut t = Tonight::load(&t.settings(), folder);
         t.write_files().unwrap();
         assert_eq!((t.targets.len(), read().as_array().unwrap().len()), (3, 4));
+    }
+
+    #[test]
+    fn targets_are_found_by_designation_or_name() {
+        let mut b = Bench::new();
+        b.tonight.name = "rosette".into();
+        b.click("Add");
+        assert_eq!(b.tonight.targets.len(), 2, "there is more than one");
+        b.tonight.name = "Crab Nebula".into();
+        b.click("Add");
+        b.tonight.name = "bode".into();
+        b.click("M 81Bode's Galaxy");
+        let names: Vec<_> = b.tonight.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["M 31", "M 81", "M 1"], "M 81 was there already");
+        assert_eq!((b.tonight.selected, b.tonight.name.as_str()), (Some(1), ""));
+        // Its best filter is where every plan starts.
+        assert!(b.tonight.targets[2].lp_filter && !b.tonight.targets[1].lp_filter);
+        b.tonight.new_plan("Second".into());
+        assert!(b.tonight.targets[2].lp_filter && !b.tonight.targets[1].lp_filter);
     }
 
     #[test]
@@ -1956,7 +1994,7 @@ mod tests {
     fn clicking_a_block_selects_its_target_in_the_list() {
         let mut b = Bench::new();
         for i in 0..30 {
-            b.tonight.add(format!("T {i}"), 1.0, 60.0);
+            b.tonight.add(format!("T {i}"), 1.0, 60.0, false);
         }
         b.tonight.selected = None;
         let row = b.find("M 31");

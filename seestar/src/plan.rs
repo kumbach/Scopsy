@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::f64::consts::TAU;
-use std::time::Duration;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -10,8 +9,7 @@ use serde_json::{json, Value};
 
 use crate::commands::check_ra_dec;
 use crate::error::invalid;
-use crate::files::url_quote;
-use crate::{Error, Result, Seestar};
+use crate::{Result, Seestar};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -333,73 +331,6 @@ fn minutes(text: &str) -> Result<u32> {
         .ok_or_else(|| invalid(format!("time must be hh:mm, got {text:?}")))
 }
 
-/// Look up a target's coordinates (RA hours, Dec degrees) online: first in
-/// NED, which is quick, then through the CDS Sesame service (SIMBAD, NED,
-/// VizieR), which knows more names.
-pub fn resolve_name(name: &str) -> Result<(f64, f64)> {
-    let ned = ask_ned(name);
-    if let Ok(Some(found)) = ned {
-        return Ok(found);
-    }
-    let cds = ask_sesame(name);
-    if let Ok(Some(found)) = cds {
-        return Ok(found);
-    }
-    match (ned, cds) {
-        (Err(ned), Err(cds)) => {
-            Err(Error::Http(format!("could not reach NED ({ned}) or CDS Sesame ({cds})")))
-        }
-        (Ok(_), Err(_)) => Err(Error::NotFound(format!(
-            "NED does not know {name:?}, and CDS Sesame is not answering; try a catalogue \
-             number such as NGC 2237"
-        ))),
-        _ => Err(Error::NotFound(format!("no coordinates for {name:?}"))),
-    }
-}
-
-fn agent(seconds: u64) -> ureq::Agent {
-    let timeout = Some(Duration::from_secs(seconds));
-    ureq::Agent::config_builder().timeout_global(timeout).build().into()
-}
-
-fn ask_ned(name: &str) -> std::result::Result<Option<(f64, f64)>, ureq::Error> {
-    let query = json!({"name": {"v": name}}).to_string();
-    let text = agent(8)
-        .post("https://ned.ipac.caltech.edu/srs/ObjectLookup")
-        .send_form([("json", query.as_str())])?
-        .body_mut()
-        .read_to_string()?;
-    Ok(parse_ned(&text))
-}
-
-fn parse_ned(text: &str) -> Option<(f64, f64)> {
-    let reply: Value = serde_json::from_str(text).ok()?;
-    // 3 means one known object; lower codes are unknown or ambiguous names.
-    if reply["ResultCode"] != 3 {
-        return None;
-    }
-    let position = &reply["Preferred"]["Position"];
-    Some((position["RA"].as_f64()? / 15.0, position["Dec"].as_f64()?))
-}
-
-fn ask_sesame(name: &str) -> std::result::Result<Option<(f64, f64)>, ureq::Error> {
-    let url = format!(
-        "https://cdsweb.u-strasbg.fr/cgi-bin/nph-sesame/-ox/SNV?{}",
-        url_quote(name, false)
-    );
-    let xml = agent(8).get(&url).call()?.body_mut().read_to_string()?;
-    Ok(parse_sesame(&xml))
-}
-
-fn parse_sesame(xml: &str) -> Option<(f64, f64)> {
-    let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(xml, options).ok()?;
-    let number = |tag: &str| {
-        doc.descendants().find(|n| n.has_tag_name(tag))?.text()?.trim().parse::<f64>().ok()
-    };
-    Some((number("jradeg")? / 15.0, number("jdedeg")?))
-}
-
 impl Seestar {
     /// Send a plan to the telescope, which starts running it.
     pub fn set_view_plan(&self, plan: &Plan) -> Result<Value> {
@@ -433,37 +364,5 @@ mod tests {
         let times: Vec<_> = plan.targets.iter().map(|t| (t.start_min, t.duration_min)).collect();
         assert_eq!(times, [(1320, 210), (1530, 150)]);
         assert!(schedule("n", &[slot("a", "25:00")], "04:00").is_err());
-    }
-
-    #[test]
-    fn ned_reply() {
-        let known = r#"{"ResultCode": 3, "Preferred": {"Name": "Messier 031",
-            "Position": {"RA": 10.68479292, "Dec": 41.269065}}}"#;
-        let (ra, dec) = parse_ned(known).unwrap();
-        assert!((ra - 0.71232).abs() < 1e-4 && dec == 41.269065);
-        assert!(parse_ned(r#"{"StatusCode": 100, "ResultCode": 0}"#).is_none());
-        assert!(parse_ned("<html>").is_none());
-    }
-
-    #[test]
-    #[ignore = "needs the internet"]
-    fn looks_up_names_online() {
-        for (name, ra, dec) in
-            [("M 31", 0.712, 41.27), ("M 42", 5.588, -5.39), ("NGC 2237", 6.52, 5.0)]
-        {
-            let got = resolve_name(name).unwrap();
-            assert!((got.0 - ra).abs() < 0.04 && (got.1 - dec).abs() < 0.2, "{name}: {got:?}");
-        }
-        println!("Rosette: {:?}", resolve_name("Rosette").map_err(|e| e.to_string()));
-    }
-
-    #[test]
-    fn sesame_reply() {
-        let xml = r#"<?xml version="1.0"?><!DOCTYPE Sesame SYSTEM "x.dtd">
-            <Sesame><Target><Resolver><jradeg>10.6847</jradeg><jdedeg>+41.269</jdedeg>
-            </Resolver></Target></Sesame>"#;
-        let (ra, dec) = parse_sesame(xml).unwrap();
-        assert!((ra - 0.71231).abs() < 1e-4 && dec == 41.269);
-        assert!(parse_sesame("<Sesame><Target/></Sesame>").is_none());
     }
 }

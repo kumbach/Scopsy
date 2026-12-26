@@ -9,6 +9,8 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
   `review.rs` the Review tab and the record of stacks, `tracking.rs` the trend of star size and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
   `web.rs` and `web.html` the page for phones (it can watch, stop and control the mount; behind a PIN, off by default)
+- `src/catalog.rs` finds objects in `catalog.sqlite` (made from Stellarium's catalogue by
+  `examples/catalog.rs`, copied next to the exe by `build.rs`), `search.rs` the list of matches
 - `seestar/` control library, a port of seestarpy (GPL-3.0-only, so the app is too;
   don't copy this code into MIT-licensed Fitsy)
 
@@ -22,10 +24,12 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 
 ## Rules
 - Everything the app saves by itself goes into `Scopsy` in the user's home folder
-  (`src/store.rs`), never next to the exe. Plans are JSON files named after the plan, stacks are in `Stacks`;
+  (`src/store.rs`), never next to the exe. (`catalog.sqlite` is next to the exe, but only read.) Plans are JSON files named after the plan, stacks are in `Stacks`;
   the target list is `My Targets.json`, whose unknown properties are kept.
   Tests must use a temporary folder instead.
 - `seestar.pem` is looked for in that folder first, then next to the exe.
+- Scopsy has to work in both ALT/AZ and EQ mode.
+- Scopsy has to work offline: no online lookups of targets. Only the weather uses the internet.
 - Never block the UI thread. Requests go through `Session::run` and come back as `Msg`.
 - Never resend a command that may move the telescope after a lost connection.
 - Moving and focusing stay locked while stacking. STOP is always visible.
