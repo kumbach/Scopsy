@@ -237,6 +237,9 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         "get_control_value" if p[0] == "Temperature" => {
             json!({"name": "Temperature", "type": "number", "value": 18.4, "value_wide": 0.0})
         }
+        "get_control_value" if p[0] == "gain" => {
+            json!({"name": "gain", "type": "number", "value": s.gain})
+        }
         "set_control_value" => {
             s.gain = p[1].as_i64().unwrap_or(80);
             json!(0)

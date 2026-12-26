@@ -51,7 +51,8 @@ drag them onto the chart, adjust the blocks underneath, and press **Start this
 plan**. The telescope then works through the plan by itself, even if the app closes.
 It has its own copy: changes that you make while it runs, also to **Park when finished**, only
 count when you start the plan again.
-Set the gain in **Live View** first. The telescope uses one exposure for the whole plan: choose
+**Gain** applies to the whole plan and is set when the plan starts. Until you change it there, the
+plan uses the gain set in **Live View**; **Reset** goes back to that. The telescope uses one exposure for the whole plan: choose
 the same one for every target, or Scopsy asks whether to use the first one for all.
 Right-click a target to edit its name, position and notes, or to remove it.
 **New Plan** starts another one; earlier plans stay in the **Select Plan** list.
@@ -106,8 +107,8 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - The arrow and star below the name of the target select another one to go to.
 - The lowest button on the image opens **Capture**: exposure, gain and **Start stacking**. It has
   a red border while the telescope is stacking; press it then to stop.
-- Right-click the image to save it. The wide camera and turning the live view off are in that
-  menu too, but disabled for now.
+- **File / Save image...** saves the last image, also after the camera is off.
+- While the camera is off, the button in the middle of the view turns it on.
 - A direction button moves the telescope for up to a second after release.
 - **Mount** at the top of **Live View** sets the mount mode.
   The telescope can change it only by folding its arm, so choosing a different mode moves it.

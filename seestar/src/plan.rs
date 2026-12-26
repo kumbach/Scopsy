@@ -24,6 +24,10 @@ pub struct Plan {
     /// Park when the plan ends (firmware 9+).
     #[serde(rename = "viewplan_gohome", skip_serializing_if = "Option::is_none", default)]
     pub park_at_end: Option<bool>,
+    /// Wanted for all targets. The telescope's plans have no gain, so this is
+    /// not sent: call [`crate::Seestar::set_gain`] before starting the plan.
+    #[serde(skip)]
+    pub gain: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +120,7 @@ fn finish(name: &str, mut targets: Vec<Target>) -> Plan {
         targets,
         refocus: None,
         park_at_end: None,
+        gain: None,
     }
 }
 

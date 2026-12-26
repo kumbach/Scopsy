@@ -158,7 +158,7 @@ impl Seestar {
         }
     }
 
-    /// Everything a status display needs. Makes six requests; use
+    /// Everything a status display needs. Makes six or seven requests; use
     /// [`Seestar::subscribe`] for live updates in between.
     pub fn status(&self) -> Result<Status> {
         let dev = self.get_device_state(&[
@@ -177,6 +177,13 @@ impl Seestar {
         // Not every firmware may know this one.
         let sensor = optional(self.get_control_value("Temperature"))?;
         let wheel = optional(self.get_wheel_position())?;
+        // A negative isp_gain means "automatic", not a value.
+        let setting = dev["setting"]["isp_gain"].as_f64().filter(|g| *g >= 0.0);
+        let mut gain = app["View"]["gain"].as_f64().or(setting);
+        if gain.is_none() {
+            let control = optional(self.get_control_value("gain"))?;
+            gain = control["value"].as_f64().filter(|g| *g >= 0.0);
+        }
         let (ra, dec) = pair(&equ, "ra", "dec");
         let (alt, az) = pair(&horiz, "alt", "az");
 
@@ -211,10 +218,7 @@ impl Seestar {
                 _ => None,
             },
             exposure_ms: stack["Exposure"]["exp_ms"].as_f64(),
-            // A negative isp_gain means "automatic", not a value.
-            gain: view["gain"]
-                .as_f64()
-                .or_else(|| dev["setting"]["isp_gain"].as_f64().filter(|g| *g >= 0.0)),
+            gain,
             stacked_frames: stack["stacked_frame"].as_i64(),
             dropped_frames: stack["dropped_frame"].as_i64(),
             focus_position: app["FocuserMove"]["position"].as_i64(),

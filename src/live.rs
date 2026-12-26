@@ -38,7 +38,6 @@ pub struct Picture {
 /// A running live view. Stops when dropped.
 pub struct Live {
     pub shared: Arc<Shared>,
-    pub camera: Camera,
     stop: Arc<AtomicBool>,
 }
 
@@ -97,7 +96,7 @@ impl Live {
                 }
             }
         });
-        Live { shared, camera, stop }
+        Live { shared, stop }
     }
 
     /// Show single exposures again, for a new target.

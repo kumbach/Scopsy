@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
-use crate::live::{lock, Live, Picture};
+use crate::live::{lock, Latest, Live, Picture};
 use crate::review::{self, Stacks};
 use crate::search::{self, Search};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
@@ -37,6 +37,8 @@ const LOG_LINES: usize = 300;
 const IR_CUT_TIP: &str = "Best for galaxies, reflection & dark nebulae, star clusters, and comets.";
 const LP_TIP: &str = "Best for emission & planetary nebulae, supernova remnants.";
 const HEATER: &str = "Dew heater";
+const CAMERA: &str = "Camera";
+const CAMERA_TIP: &str = "Live view of wherever the telescope is pointing now";
 const STACKING: &str = "Stacking";
 /// The signing key, looked for next to the exe.
 /// Housekeeping events that would drown out the interesting ones.
@@ -77,6 +79,13 @@ enum Tab {
     Tonight,
     Review,
     Files,
+}
+
+/// What is shown, its value if known, and the colour.
+type Reading = (&'static str, Option<String>, Color32);
+
+fn degrees(celsius: f64) -> String {
+    format!("{celsius:.1} °C")
 }
 
 enum Link {
@@ -154,6 +163,8 @@ pub struct App {
     capture_dialog: bool,
     /// When stacking was asked for, until the telescope reports it.
     stack_asked: Option<Instant>,
+    /// The same for the camera.
+    camera_asked: Option<Instant>,
     /// The window to focus by hand is open.
     focus_window: bool,
     /// The window with the controls of the mount is open.
@@ -184,7 +195,6 @@ pub struct App {
     measuring: tracking::Schedule,
     /// Minutes between two measurements of the stars.
     star_minutes: u64,
-    live_on: bool,
     pattern: String,
     texture: Option<egui::TextureHandle>,
     image: Option<(Image, bool)>,
@@ -249,6 +259,7 @@ impl App {
             target_dialog: false,
             capture_dialog: false,
             stack_asked: None,
+            camera_asked: None,
             focus_window: false,
             mount_window: false,
             exposure_s: None,
@@ -271,7 +282,6 @@ impl App {
                 .and_then(|v| v.parse().ok())
                 .filter(|m| tracking::MINUTES.contains(m))
                 .unwrap_or(tracking::DEFAULT_MINUTES),
-            live_on: true,
             pattern: "GR".into(),
             texture: None,
             image: None,
@@ -367,7 +377,9 @@ impl App {
             _ if !online => Some("Not connected to a telescope"),
             _ => None,
         };
-        let readings = self.readings().map(|(label, value, c)| json!([label, value, color(c)]));
+        let readings = self.readings().into_iter().chain(self.weather_readings());
+        let readings: Vec<_> =
+            readings.map(|(label, value, c)| json!([label, value, color(c)])).collect();
         let log = self.log.iter().rev().take(50);
         let trend = (self.star_minutes > 0).then(|| {
             let running = self.stacking();
@@ -411,6 +423,15 @@ impl App {
     /// Stacking, or about to: the telescope reports it only every few seconds.
     fn capturing(&self) -> bool {
         self.stacking() || self.stack_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(8))
+    }
+
+    /// The camera is in use, so there are images or there will be soon.
+    fn camera_on(&self) -> bool {
+        let views = ["Autofocus", "Polar alignment"];
+        self.status.running_stage().is_some()
+            || self.plan_running()
+            || self.camera_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(8))
+            || self.operation.as_ref().is_some_and(|o| views.contains(&o.name.as_str()))
     }
 
     /// Nothing is running that a slew or focus change would spoil.
@@ -489,6 +510,7 @@ impl App {
         self.download = None;
         self.exposure_s = None;
         self.stack_asked = None;
+        self.camera_asked = None;
         self.measuring.restart();
         self.heater = None;
     }
@@ -507,18 +529,18 @@ impl App {
         let model = self.status.device.model.clone().unwrap_or("telescope".into());
         let firmware = self.status.device.firmware.clone().unwrap_or("unknown".into());
         self.say(GREEN, format!("Connected to {model} at {ip}, firmware {firmware}"));
-        self.start_live(Camera::Tele);
+        self.start_live();
         if let Some(s) = self.session() {
             s.load_location();
         }
         self.tab = Tab::Live;
     }
 
-    fn start_live(&mut self, camera: Camera) {
+    fn start_live(&mut self) {
         self.live = None;
-        if let (true, Some(s)) = (self.live_on, self.session()) {
-            let ip = s.scope.ip();
-            self.live = Some(Live::start(ip, camera, self.pattern.clone(), self.out.ctx.clone()));
+        if let Some(s) = self.session() {
+            let (ip, pattern) = (s.scope.ip(), self.pattern.clone());
+            self.live = Some(Live::start(ip, Camera::Tele, pattern, self.out.ctx.clone()));
         }
     }
 
@@ -565,6 +587,11 @@ impl App {
                     self.tonight.telescope_at(lat, lon);
                 }
                 Msg::Status(id, status) if current == Some(id) => {
+                    // Also changed by a plan or the phone app. Only a change
+                    // counts, or it would undo what is being entered here.
+                    if let Some(gain) = status.gain.filter(|_| status.gain != self.status.gain) {
+                        self.gain = gain as i64;
+                    }
                     self.status = *status;
                     if self.stacking() {
                         self.stack_asked = None;
@@ -602,6 +629,9 @@ impl App {
                         Err(text) => {
                             if name == STACKING {
                                 self.stack_asked = None;
+                            }
+                            if name == CAMERA {
+                                self.camera_asked = None;
                             }
                             if name == HEATER {
                                 self.heater_set = None;
@@ -779,6 +809,7 @@ impl App {
         self.stop_pressed = Some(Instant::now());
         self.stopped.store(true, Ordering::Release);
         self.stack_asked = None;
+        self.camera_asked = None;
         let was = self.operation.take().map(|o| o.name);
         let plan = self.plan_running();
         self.reset_live();
@@ -960,40 +991,6 @@ fn floating(
 // ── the window ──────────────────────────────────────────────────────────
 
 impl App {
-    /// The menu of the image: saving it, and which camera to watch.
-    fn image_menu(&mut self, ui: &mut egui::Ui) {
-        // A picture can still be saved when the connection is gone.
-        let save = egui::Button::new("Save image...");
-        if ui.add_enabled(self.image.is_some(), save).clicked() {
-            ui.close_menu();
-            self.save_image();
-        }
-        ui.separator();
-        let online = self.session().is_some();
-        let now = self.live.as_ref().map(|l| l.camera);
-        ui.add_enabled_ui(online, |ui| {
-            for (camera, name) in
-                [(Camera::Tele, "Telescope camera"), (Camera::Wide, "Wide camera")]
-            {
-                // The wide camera is switched off for now, like the last item.
-                let radio = egui::RadioButton::new(now == Some(camera), name);
-                if ui.add_enabled(camera == Camera::Tele, radio).clicked() {
-                    ui.close_menu();
-                    self.live_on = true;
-                    self.texture = None;
-                    self.image = None;
-                    self.start_live(camera);
-                }
-            }
-            let off = egui::RadioButton::new(online && !self.live_on, "Live view off");
-            if ui.add_enabled(false, off).clicked() {
-                ui.close_menu();
-                self.live_on = false;
-                self.live = None;
-            }
-        });
-    }
-
     fn show_target_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
         if !self.target_dialog {
             return;
@@ -1114,17 +1111,12 @@ impl App {
                     .add_enabled(viewing && idle, primary("Start stacking"))
                     .on_disabled_hover_text("Go to a target or start the camera first")
                     .clicked();
-                let tip = "Live view of wherever the telescope is pointing now";
                 if ui
                     .add_enabled(!viewing && idle, egui::Button::new("Start camera"))
-                    .on_hover_text(tip)
+                    .on_hover_text(CAMERA_TIP)
                     .clicked()
                 {
-                    let lp = self.lp_filter;
-                    self.reset_live();
-                    self.quick("Camera", "started", move |s| {
-                        s.iscope_start_view(None, "Unknown", lp, "star", None).map(drop)
-                    });
+                    self.start_camera();
                 }
                 close |= ui.button("Close").clicked();
             });
@@ -1136,6 +1128,16 @@ impl App {
         if start || close {
             self.capture_dialog = false;
         }
+    }
+
+    /// Start the live view without going anywhere.
+    fn start_camera(&mut self) {
+        let lp = self.lp_filter;
+        self.reset_live();
+        self.camera_asked = Some(Instant::now());
+        self.quick(CAMERA, "started", move |s| {
+            s.iscope_start_view(None, "Unknown", lp, "star", None).map(drop)
+        });
     }
 
     fn capture_fields(&mut self, ui: &mut egui::Ui) {
@@ -1157,7 +1159,7 @@ impl App {
             );
             ui.add_space(12.0);
             ui.label("Gain");
-            let r = ui.add(egui::DragValue::new(&mut self.gain).range(0..=400));
+            let r = ui.add(egui::DragValue::new(&mut self.gain).range(0..=tonight::MAX_GAIN));
             if r.drag_stopped() || r.lost_focus() {
                 let gain = self.gain;
                 self.quick("Gain", "changed", move |scope| scope.set_gain(gain).map(drop));
@@ -1322,7 +1324,7 @@ impl App {
     }
 
     /// The state of the telescope at a glance.
-    fn readings(&self) -> [(&'static str, Option<String>, Color32); 10] {
+    fn readings(&self) -> [Reading; 9] {
         let s = &self.status;
         let mount = s.eq_mode.map(|eq| {
             let mode = mode_name(eq);
@@ -1337,31 +1339,67 @@ impl App {
             _ => format!("{b:.0}%"),
         });
         let low = s.battery_percent.is_some_and(|b| b < 20.0) && s.charging != Some(true);
-        let weather = self.tonight.site().and_then(|s| self.weather.current(s, Instant::now()));
-        let dew = weather.is_some_and(|w| w.dew_is_near());
-        let degrees = |t: f64| format!("{t:.1} °C");
         [
             ("Activity", self.activity(), PANEL_TEXT),
             ("Mount", mount, PANEL_TEXT),
             ("Tilt", s.balance_angle.map(|v| format!("{v:.2}°")), PANEL_TEXT),
+            ("Gain", s.gain.map(|v| format!("{v:.0}")), PANEL_TEXT),
             ("Scope temp", s.temperature_c.map(degrees), PANEL_TEXT),
             ("Sensor temp", s.sensor_temperature_c.map(degrees), PANEL_TEXT),
-            ("Outside temp", weather.map(|w| degrees(w.temperature)), PANEL_TEXT),
-            (
-                "Dew point",
-                weather.map(|w| degrees(w.dew_point)),
-                if dew { style::AMBER } else { PANEL_TEXT },
-            ),
             (HEATER, self.heater.map(|on| if on { "On" } else { "Off" }.into()), PANEL_TEXT),
             ("Battery", battery, if low { RED } else { PANEL_TEXT }),
             ("Free space", s.free_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0)), PANEL_TEXT),
         ]
     }
 
+    /// The weather at the observing site.
+    fn weather_readings(&self) -> [Reading; 2] {
+        let weather = self.tonight.site().and_then(|s| self.weather.current(s, Instant::now()));
+        let dew = weather.is_some_and(|w| w.dew_is_near());
+        [
+            ("Outside temp", weather.map(|w| degrees(w.temperature)), PANEL_TEXT),
+            (
+                "Dew point",
+                weather.map(|w| degrees(w.dew_point)),
+                if dew { style::AMBER } else { PANEL_TEXT },
+            ),
+        ]
+    }
+
+    /// The weather, in the top right corner of the image. Nothing if unknown.
+    /// Returns the width it takes.
+    fn show_weather(&self, ui: &mut egui::Ui, view: egui::Rect) -> f32 {
+        let readings = self.weather_readings();
+        if readings.iter().all(|r| r.1.is_none()) {
+            return 0.0;
+        }
+        let dew = readings[1].2 == style::AMBER;
+        let source = "Weather data by Open-Meteo.com, for your observing site";
+        let layout = egui::Layout::top_down(egui::Align::Max);
+        let area = egui::UiBuilder::new().max_rect(view.shrink(8.0)).layout(layout);
+        let shown = ui.allocate_new_ui(area, |ui| {
+            let frame = egui::Frame::none()
+                .fill(Color32::from_black_alpha(150))
+                .rounding(4.0)
+                .inner_margin(egui::Margin::symmetric(10.0, 6.0));
+            let r = frame.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (label, value, color) in readings {
+                    let title = RichText::new(label).size(12.0).color(DIM);
+                    ui.add(egui::Label::new(title).selectable(false));
+                    let value = RichText::new(value.unwrap_or("-".into())).size(15.0).color(color);
+                    ui.add(egui::Label::new(value).selectable(false));
+                }
+            });
+            let tip = "Close to the outside temperature: dew is likely";
+            r.response.on_hover_text(if dew { format!("{tip}\n{source}") } else { source.into() });
+        });
+        shown.response.rect.width()
+    }
+
     /// The readings across the window. Some can be changed there.
     fn summary(&mut self, ui: &mut egui::Ui) {
         let items = self.readings();
-        let source = "Weather data by Open-Meteo.com, for your observing site";
         let online = matches!(self.link, Link::Online(_));
         let heater = self.heater;
         let mut switched = false;
@@ -1406,11 +1444,7 @@ impl App {
                 }
                 let r = ui.add(egui::Label::new(value).truncate());
                 match label {
-                    "Dew point" if color == style::AMBER => {
-                        let tip = "Close to the outside temperature: dew is likely";
-                        r.on_hover_text(format!("{tip}\n{source}"));
-                    }
-                    "Dew point" | "Outside temp" => drop(r.on_hover_text(source)),
+                    "Gain" => drop(r.on_hover_text("Of the camera, as the telescope reports it")),
                     "Scope temp" => drop(r.on_hover_text("Inside the telescope")),
                     "Sensor temp" => drop(r.on_hover_text("The main camera's sensor")),
                     _ => {}
@@ -1621,8 +1655,27 @@ impl App {
         });
     }
 
-    fn live_tab(&mut self, ui: &mut egui::Ui) {
+    /// Once the camera is off, its last image is no longer shown. It can still
+    /// be saved.
+    fn forget_old_images(&mut self) {
+        if self.camera_on() {
+            return;
+        }
+        self.texture = None;
+        // The first image can be here before the status says that the camera is
+        // on, so a new one waits. The others are from before it went off.
         if let Some(live) = &self.live {
+            let old = |l: &Latest| l.at.elapsed() > Duration::from_secs(10);
+            if lock(&live.shared.latest).as_ref().is_some_and(old) {
+                if let Some(p) = lock(&live.shared.picture).take() {
+                    self.image = Some((p.image, p.stacked));
+                }
+            }
+        }
+    }
+
+    fn live_tab(&mut self, ui: &mut egui::Ui) {
+        if let Some(live) = self.live.as_ref().filter(|_| self.camera_on()) {
             let new: Option<Picture> = lock(&live.shared.picture).take();
             if let Some(p) = new {
                 let resized = self.texture.as_ref().is_some_and(|t| t.size() != p.view.size);
@@ -1667,19 +1720,30 @@ impl App {
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             ui.painter_at(rect).image(tex, area, uv, Color32::WHITE);
         } else {
-            let text = match (&self.link, self.live_on) {
-                (Link::Online(_), true) => "No image yet. Go to a target or start the camera.",
-                (Link::Online(_), false) => "Live view is off",
+            let text = match self.link {
+                Link::Online(_) if self.camera_on() => "Waiting for an image",
+                Link::Online(_) => "The camera is off",
                 _ => "Not connected",
             };
             let font = egui::FontId::proportional(18.0);
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, DIM);
+            if self.session().is_some() && !self.camera_on() {
+                let usable = !self.reconnecting && self.idle();
+                let at = rect.center() + egui::vec2(0.0, 42.0);
+                let place = egui::Rect::from_center_size(at, egui::vec2(150.0, 34.0));
+                let button =
+                    ui.add_enabled_ui(usable, |ui| ui.put(place, primary("Turn on camera")));
+                let button = button.inner.on_hover_text(CAMERA_TIP);
+                if button.on_disabled_hover_text("The telescope is busy").clicked() {
+                    self.start_camera();
+                }
+            }
         }
 
-        resp.context_menu(|ui| self.image_menu(ui));
+        let taken = self.show_weather(ui, rect);
         let bar = egui::Rect::from_min_size(
             rect.min + egui::vec2(8.0, 8.0),
-            egui::vec2(rect.width() - 16.0, 214.0),
+            egui::vec2(rect.width() - 24.0 - taken, 214.0),
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1829,6 +1893,13 @@ impl App {
                     self.say(style::PANEL_TEXT, "Disconnected");
                 }
                 ui.separator();
+                // Also possible when the camera is off or the connection is gone.
+                let save = egui::Button::new("Save image...");
+                if ui.add_enabled(self.image.is_some(), save).clicked() {
+                    ui.close_menu();
+                    self.save_image();
+                }
+                ui.separator();
                 let online = self.session().is_some();
                 let tip = "Set the telescope's clock from this computer";
                 let set_clock = ui.add_enabled(online, egui::Button::new("Set telescope clock"));
@@ -1921,7 +1992,7 @@ impl App {
             plan_options: firmware.is_some_and(|v| v >= 2900),
             old_firmware: firmware.is_some_and(|v| v < 2900),
             exposure_s: exposure,
-            camera: exposure.map(|s| format!("{s} s exposures, gain {}", self.gain)),
+            gain: self.gain,
             catalog: &self.catalog,
         };
         match self.tonight.show(ctx, &context, enabled) {
@@ -2244,6 +2315,7 @@ impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         self.receive();
         self.track();
+        self.forget_old_images();
         self.update_title(ctx);
         self.answer_phones();
         if let Some(web) = &self.web {
@@ -2450,6 +2522,7 @@ mod tests {
             eq_mode: Some(true),
             tracking: Some(true),
             balance_angle: Some(0.4),
+            gain: Some(110.0),
             temperature_c: Some(41.46),
             sensor_temperature_c: Some(21.19),
             battery_percent: Some(81.0),
@@ -2463,19 +2536,23 @@ mod tests {
         let weather = Weather { temperature: -3.2, dew_point: -4.0 };
         b.app.out.send(Msg::Weather(site, Ok(weather)));
         b.frame(vec![]);
-        let shown = [
-            "EQ, tracking",
-            "0.40°",
-            "41.5 °C",
-            "21.2 °C",
-            "-3.2 °C",
-            "-4.0 °C",
-            "On",
-            "81%, charging",
-        ];
+        let shown = ["EQ, tracking", "0.40°", "110", "41.5 °C", "21.2 °C", "On", "81%, charging"];
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
         assert!(at[0].y < b.target_icon().y);
+        // The weather is on the image, in the top right corner.
+        let shapes = b.frame(vec![]).shapes;
+        let weather = ["Outside temp", "-3.2 °C", "Dew point", "-4.0 °C"].map(|text| {
+            let found = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("{text}"))
+        });
+        for pair in weather.windows(2) {
+            assert!(pair[0].max.y <= pair[1].min.y + 1.0, "{weather:?}");
+        }
+        assert!(weather.iter().all(|r| r.min.y > at[0].y && (1370.0..1390.0).contains(&r.max.x)));
         b.click("Files");
         assert!(b.find("Scope temp").is_none());
         for panel in ["No target", "AF", "Mount"] {
@@ -2490,6 +2567,7 @@ mod tests {
         let image = egui::ColorImage::new([108, 192], Color32::WHITE);
         b.app.texture = Some(b.ctx.load_texture("test", image, Default::default()));
         let texture = b.app.texture.as_ref().unwrap().id();
+        b.app.status.stage = Some("ContinuousExposure".into());
         b.app.star_minutes = 0; // no trend
                                 // Where the image is, and the part of the window it may be drawn in.
         let area = |b: &mut Bench| {
@@ -2521,6 +2599,10 @@ mod tests {
         press(&mut b, 20.0);
         let (image, view) = area(&mut b);
         assert!((image.height() - view.height()).abs() < 1.0 && image.width() < view.width());
+        // Stopped: `stage` stays, and the image goes.
+        b.app.status.state = Some("cancel".into());
+        b.frame(vec![]);
+        assert!(b.app.texture.is_none());
     }
 
     #[test]
@@ -2597,27 +2679,12 @@ mod tests {
     }
 
     #[test]
-    fn the_image_has_a_menu() {
+    fn the_image_is_saved_from_the_file_menu() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        let menu = ["Save image...", "Telescope camera", "Wide camera", "Live view off"];
-        assert!(menu.iter().all(|text| b.find(text).is_none()));
-        let pos = pos2(700.0, 450.0);
-        let button = |pressed| Input::PointerButton {
-            pos,
-            button: PointerButton::Secondary,
-            pressed,
-            modifiers: Default::default(),
-        };
-        b.frame(vec![Input::PointerMoved(pos)]);
-        b.frame(vec![button(true)]);
-        b.frame(vec![button(false)]);
-        b.frame(vec![]);
-        for text in menu {
-            assert!(b.find(text).is_some(), "{text}");
-        }
-        b.click("Live view off");
-        assert!(b.app.live_on, "not without a telescope");
+        assert!(b.find("Save image...").is_none());
+        b.click("File");
+        assert!(b.find("Save image...").is_some());
     }
 
     #[test]
@@ -2874,7 +2941,7 @@ mod tests {
         let state = &state["state"];
         assert_eq!(status, 200);
         assert_eq!(state["problem"], "Not connected to a telescope");
-        assert_eq!(state["readings"][8], json!(["Battery", "12%", "#ff6e6e"]));
+        assert_eq!(state["readings"][7], json!(["Battery", "12%", "#ff6e6e"]));
         assert_eq!(state["details"][0], json!(["Target", null]));
         assert!(!state.to_string().contains(&old.pin), "the PIN stays in the app");
         assert_eq!(state["online"], false);
@@ -2941,6 +3008,28 @@ mod tests {
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn turns_on_the_camera_from_the_preview() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        assert!(b.find("Turn on camera").is_none(), "not without a telescope");
+        b.app.connect("127.0.0.1".into());
+        b.wait("the connection", |a| a.session().is_some());
+        b.click("STOP"); // whatever another test has left on
+        b.wait("the camera to be off", |a| !a.camera_on());
+        b.frame(vec![]);
+        b.click("Turn on camera");
+        b.frame(vec![]);
+        assert!(b.find("Turn on camera").is_none() && b.find("Waiting for an image").is_some());
+        b.wait("an image", |a| a.texture.is_some());
+        b.wait("the status", |a| a.status.running_stage() == Some("ContinuousExposure"));
+        b.click("STOP");
+        b.wait("the end", |a| !a.camera_on());
+        b.frame(vec![]);
+        assert!(b.app.texture.is_none() && b.find("Turn on camera").is_some());
+    }
+
     #[test]
     #[ignore = "needs the simulator, started with --fast"]
     fn changes_the_format_of_the_live_preview() {
@@ -3266,6 +3355,7 @@ mod tests {
         }
 
         b.app.tonight.targets[0].exposure_s = Some(5);
+        b.app.tonight.gain = Some(120);
         b.click("Park when finished");
         assert!(!b.app.tonight.park);
         // The other target has the general exposure, and there can be only one.
@@ -3280,6 +3370,7 @@ mod tests {
         b.wait("stacking", |a| a.stacking());
         assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
         assert_eq!(b.app.status.exposure_ms, Some(5000.0));
+        assert_eq!((b.app.status.gain, b.app.gain), (Some(120.0), 120));
         let setting = b.app.session().unwrap().scope.get_setting().unwrap();
         assert_eq!(
             (&setting["viewplan_gohome"], &setting["plan_target_af"]),

@@ -36,6 +36,8 @@ const MOON_CLOSE_DEG: f64 = 30.0;
 const MOON_VERY_CLOSE_DEG: f64 = 20.0;
 /// How near a block's edge counts as grabbing the edge.
 const EDGE: f32 = 7.0;
+/// The highest gain that can be chosen.
+pub const MAX_GAIN: i64 = 400;
 
 /// What the rest of the app knows that matters here.
 pub struct Context<'a> {
@@ -49,8 +51,8 @@ pub struct Context<'a> {
     pub old_firmware: bool,
     /// The telescope's general exposure setting, in seconds.
     pub exposure_s: Option<u32>,
-    /// Exposure and gain in use, which a plan does not carry.
-    pub camera: Option<String>,
+    /// The gain in use, for plans that have none of their own.
+    pub gain: i64,
     pub catalog: &'a Catalog,
 }
 
@@ -118,6 +120,8 @@ pub struct Tonight {
     pub min_altitude: f64,
     pub refocus: bool,
     pub park: bool,
+    /// For the whole plan. `None` leaves the telescope's gain as it is.
+    pub gain: Option<i64>,
     pub notes: String,
     /// Every plan. The entry of the current one is brought up to date when
     /// saving or changing to another.
@@ -244,6 +248,7 @@ impl Default for Tonight {
             min_altitude: 20.0,
             refocus: true,
             park: true,
+            gain: None,
             notes: String::new(),
             plans: vec![SavedPlan::new(UNTITLED, 0)],
             current: 0,
@@ -497,7 +502,8 @@ impl Tonight {
                        "end": time_of_day(b.end - self.noon)})
             })
             .collect();
-        json!({"refocus": self.refocus, "park": self.park, "notes": self.notes, "blocks": blocks})
+        json!({"refocus": self.refocus, "park": self.park, "gain": self.gain,
+               "notes": self.notes, "blocks": blocks})
     }
 
     /// Show the current plan as it was saved, at the same hours of this night.
@@ -507,6 +513,7 @@ impl Tonight {
         (self.selected, self.dragging, self.dropped) = (None, None, None);
         self.refocus = body["refocus"].as_bool().unwrap_or(true);
         self.park = body["park"].as_bool().unwrap_or(true);
+        self.gain = body["gain"].as_i64().map(|g| g.clamp(0, MAX_GAIN));
         self.notes = body["notes"].as_str().unwrap_or_default().to_owned();
         for t in &mut self.targets {
             (t.lp_filter, t.exposure_s) = (t.best_with_lp(), None);
@@ -696,6 +703,7 @@ impl Tonight {
         match night::to_plan(&self.targets, &self.blocks, now) {
             Ok(mut plan) => {
                 plan.plan_name = self.plans[self.current].name.clone();
+                plan.gain = self.gain;
                 if plan_options {
                     plan.refocus = Some(self.refocus);
                     plan.park_at_end = Some(self.park);
@@ -1441,7 +1449,13 @@ impl Tonight {
         let size = vec2(ui.available_width(), 36.0);
         let row = egui::Layout::left_to_right(egui::Align::Center);
         ui.allocate_ui_with_layout(size, row, |ui| {
-            ui.add_enabled_ui(app.plan_options, |ui| {
+            // One above the other, or the smallest window has no room for the rest.
+            ui.allocate_ui_with_layout(vec2(170.0, 36.0), egui::Layout::default(), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.spacing_mut().interact_size.y = 18.0;
+                if !app.plan_options {
+                    ui.disable();
+                }
                 let why = "Needs a connected telescope with firmware 9 or later";
                 ui.checkbox(&mut self.refocus, "Refocus on each target")
                     .on_disabled_hover_text(why);
@@ -1451,6 +1465,23 @@ impl Tonight {
             ui.label("Minimum altitude");
             ui.add(egui::DragValue::new(&mut self.min_altitude).range(0.0..=80.0).suffix("°"))
                 .on_hover_text("Targets lower than this are marked");
+            ui.add_space(12.0);
+            ui.label("Gain");
+            let mut gain = self.gain.unwrap_or(app.gain);
+            let tip = match self.gain {
+                Some(_) => "For all targets of this plan. It is set when the plan starts.",
+                None => "The gain set in Live View. Change it to give this plan its own.",
+            };
+            let r = ui.add(egui::DragValue::new(&mut gain).range(0..=MAX_GAIN)).on_hover_text(tip);
+            if r.changed() {
+                self.gain = Some(gain);
+            }
+            if self.gain.is_some() {
+                let r = ui.small_button("Reset").on_hover_text("Use the gain set in Live View");
+                if r.clicked() {
+                    self.gain = None;
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if app.running {
                     let text = "The telescope is running a plan.\nChanges here do not reach it.";
@@ -1470,9 +1501,10 @@ impl Tonight {
                 if r.on_disabled_hover_text(blocked.unwrap_or_default()).clicked() {
                     action = Some(self.start(app.now, app.plan_options));
                 }
-                if let Some(camera) = &app.camera {
-                    ui.label(RichText::new(camera).color(DIM)).on_hover_text(
-                        "Set these under Capture in Live View. An exposure chosen in the table is used \
+                if let Some(s) = app.exposure_s {
+                    let text = RichText::new(format!("{s} s exposures")).color(DIM);
+                    ui.add(egui::Label::new(text).truncate()).on_hover_text(
+                        "Set this under Capture in Live View. An exposure chosen in the table is used \
                          instead, but the telescope uses one for the whole plan.",
                     );
                 }
@@ -1526,7 +1558,7 @@ mod tests {
                 plan_options: true,
                 old_firmware: false,
                 exposure_s: Some(20),
-                camera: None,
+                gain: 90,
                 catalog: &self.catalog,
             };
             let mut action = None;
@@ -1655,6 +1687,62 @@ mod tests {
         let cross = b.find("✖"); // the first row
         b.drag(cross, cross);
         assert_eq!(b.tonight.blocks.iter().map(|b| b.target).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn a_plan_has_one_gain() {
+        let mut b = Bench::new();
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.4));
+        let gain = |b: &Bench| match b.tonight.start(b.now, true) {
+            Action::Start(plan, _) => plan.gain,
+            other => panic!("{other:?}"),
+        };
+        let field = b.find("90"); // the one in use
+        assert_eq!(gain(&b), None);
+        b.drag(field, field + vec2(30.0, 0.0));
+        let chosen = b.tonight.gain.expect("a gain");
+        assert!(chosen > 90, "{chosen}");
+        assert_eq!(gain(&b), Some(chosen));
+        assert_eq!(Tonight::load(&b.tonight.settings(), None).gain, Some(chosen));
+
+        // Each plan has its own.
+        b.tonight.new_plan("Other".into());
+        assert_eq!(b.tonight.gain, None);
+        b.tonight.select_plan(0);
+        assert_eq!(b.tonight.gain, Some(chosen));
+        b.click("Reset");
+        assert_eq!(b.tonight.gain, None);
+    }
+
+    #[test]
+    fn the_footer_fits_the_smallest_window() {
+        let mut b = Bench::new();
+        b.tonight.gain = Some(120);
+        let app = Context {
+            now: b.now,
+            blocked: None,
+            running: false,
+            plan_options: true,
+            old_firmware: false,
+            exposure_s: Some(20),
+            gain: 90,
+            catalog: &b.catalog,
+        };
+        let size = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
+        let input = || RawInput { screen_rect: Some(size), ..Default::default() };
+        let mut frame = || b.ctx.clone().run(input(), |ctx| drop(b.tonight.show(ctx, &app, true)));
+        frame();
+        let shapes = frame().shapes;
+        let place = |text: &str| {
+            let found = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("{text}"))
+        };
+        let (reset, start) = (place("Reset"), place("Start this plan"));
+        assert!(reset.max.x + 20.0 < start.min.x && start.max.x < 984.0, "{reset:?} {start:?}");
     }
 
     #[test]

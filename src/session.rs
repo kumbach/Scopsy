@@ -189,7 +189,7 @@ impl Session {
     }
 
     /// Start a plan with one `exposure` for all its targets, or with the one
-    /// that is set.
+    /// that is set. The same goes for the plan's gain.
     pub fn start_plan(&self, plan: Plan, exposure: Option<u32>) {
         let (out, session) = (self.out.clone(), self.id);
         self.run(None, "Plan", move |scope, _| {
@@ -204,6 +204,9 @@ impl Session {
                     out.send(Msg::ExposureRejected { session, wanted, actual });
                     return Err(e);
                 }
+            }
+            if let Some(gain) = plan.gain {
+                scope.set_gain(gain)?;
             }
             if let (Some(refocus), Some(park)) = (plan.refocus, plan.park_at_end) {
                 scope.set_plan_options(refocus, park)?;
