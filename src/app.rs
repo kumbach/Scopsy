@@ -10,22 +10,21 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 use seestar::stars::Measurement;
 use seestar::stream::Image;
 use seestar::{azimuth_to_compass, Camera, Discovered, Error, Event, Notice, Outcome};
-use seestar::{Filter, OutcomeState, RemoteFile, Status};
+use seestar::{Filter, OutcomeState, Status};
 
 use serde_json::json;
 
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
+use crate::files::{self, Files};
 use crate::live::{lock, Latest, Live, Picture};
 use crate::review::{self, Stacks};
 use crate::search::{self, Search};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::store;
-use crate::style::{
-    self, header, primary, Icon, View, BLUE, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED,
-};
+use crate::style::{self, header, primary, Icon, View, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED};
 use crate::tonight::{self, Tonight};
 use crate::tracking::{self, Trend};
 use crate::weather::Reports;
@@ -216,10 +215,7 @@ pub struct App {
     fill: bool,
     offset: Vec2,
 
-    folders: Option<Vec<(String, u64)>>,
-    folder: Option<String>,
-    files: Option<Vec<RemoteFile>>,
-    fits_only: bool,
+    files: Files,
     save_dir: Option<PathBuf>,
     download: Option<DownloadState>,
 }
@@ -304,10 +300,7 @@ impl App {
             zoom: 1.0,
             fill: false,
             offset: Vec2::ZERO,
-            folders: None,
-            folder: None,
-            files: None,
-            fits_only: true,
+            files: Files::default(),
             save_dir: saved("save_dir").map(PathBuf::from).filter(|p| p.is_dir()),
             download: None,
         };
@@ -531,9 +524,7 @@ impl App {
         self.status = Status::default();
         self.reconnecting = false;
         self.operation = None;
-        self.folders = None;
-        self.folder = None;
-        self.files = None;
+        self.files = Files::default();
         self.download = None;
         self.exposure_s = None;
         self.stack_asked = None;
@@ -672,22 +663,38 @@ impl App {
                     }
                 }
                 Msg::Folders(id, result) if current == Some(id) => match result {
-                    Ok(folders) => self.folders = Some(folders),
+                    Ok(folders) => {
+                        let actions = self.files.folders_loaded(folders);
+                        self.files_actions(actions);
+                    }
                     Err(e) => {
-                        self.folders = Some(Vec::new());
+                        self.files.folders_loaded(Vec::new());
                         self.say(RED, format!("Folders: {e}"));
                     }
                 },
                 Msg::Files(id, folder, result) if current == Some(id) => {
-                    if self.folder.as_ref() == Some(&folder) {
-                        match result {
-                            Ok(files) => self.files = Some(files),
-                            Err(e) => {
-                                self.files = Some(Vec::new());
-                                self.say(RED, format!("{folder}: {e}"));
-                            }
-                        }
+                    let files = result.unwrap_or_else(|e| {
+                        self.say(RED, format!("{folder}: {e}"));
+                        Vec::new()
+                    });
+                    self.files.files_loaded(&folder, files);
+                }
+                Msg::Deleted(id, folder, result) if current == Some(id) => {
+                    let ok = result.is_ok();
+                    match result {
+                        Ok(n) => self.say(GREEN, format!("{folder}: {} deleted", files::images(n))),
+                        Err(e) => self.say(RED, format!("Could not delete from {folder}: {e}")),
                     }
+                    // Some may be gone even after an error.
+                    let actions = self.files.deleted(&folder, ok);
+                    self.files_actions(actions);
+                }
+                Msg::Picture(id, path, picture) if current == Some(id) => {
+                    let texture = picture.map(|p| {
+                        let picture = egui::ImageData::Color(self.view.picture(p));
+                        self.out.ctx.load_texture(&path, picture, Default::default())
+                    });
+                    self.files.picture_loaded(path, texture);
                 }
                 Msg::Download(id, state) if current == Some(id) => {
                     match &state.finished {
@@ -1786,97 +1793,46 @@ impl App {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Not connected").color(DIM)));
             return;
         }
-        let mut open = None;
-        let mut refresh = false;
-        egui::SidePanel::left("folders").default_width(260.0).show_inside(ui, |ui| {
-            header(ui, "Folders", |ui| refresh = ui.small_button("Refresh").clicked());
-            let Some(folders) = &self.folders else {
-                ui.spinner();
-                return;
-            };
-            if folders.is_empty() {
-                ui.label(RichText::new("No images on the telescope").color(DIM));
-            }
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for (name, count) in folders {
-                    let text = format!("{name}  ({count})");
-                    if ui.selectable_label(self.folder.as_ref() == Some(name), text).clicked() {
-                        open = Some(name.clone());
+        // It tells its free space only while it can use the storage.
+        let storage = self.status.free_mb.is_some();
+        // Files may be in use while it takes images.
+        let busy = self.capturing() || self.plan_running();
+        let actions = self.files.show(ui, self.download.as_ref(), storage, busy);
+        self.files_actions(actions);
+    }
+
+    fn show_subs(&mut self, target: String) {
+        self.tab = Tab::Files;
+        let actions = self.files.seek(target);
+        self.files_actions(actions);
+    }
+
+    fn files_actions(&mut self, actions: Vec<files::Action>) {
+        for action in actions {
+            let Link::Online(s) = &mut self.link else { return };
+            match action {
+                files::Action::LoadFolders => s.load_folders(),
+                files::Action::LoadFiles(folder) => s.load_files(folder),
+                files::Action::LoadPicture(path) => s.load_picture(path),
+                files::Action::Delete(folder, names) => s.delete_files(folder, names),
+                files::Action::Cancel => s.cancel_download(),
+                files::Action::Explore(folder) => {
+                    // It looks for the share itself, so this does not wait for the network.
+                    let share = files::share(s.scope.ip(), folder.as_deref());
+                    if let Err(e) = std::process::Command::new("explorer").arg(&share).spawn() {
+                        self.say(RED, format!("Could not open {share}: {e}"));
                     }
                 }
-            });
-        });
-        if refresh {
-            self.folders = None;
-            self.folder = None;
-            self.files = None;
-            if let Some(s) = self.session() {
-                s.load_folders();
-            }
-        }
-        if let Some(name) = open {
-            self.folder = Some(name.clone());
-            self.files = None;
-            if let Some(s) = self.session() {
-                s.load_files(name);
-            }
-        }
-
-        let Some(folder) = self.folder.clone() else {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Pick a folder").color(DIM)));
-            return;
-        };
-        let mut start = false;
-        let mut cancel = false;
-        let names: Option<Vec<String>> = self.files.as_ref().map(|files| {
-            let fits = |n: &str| n.to_ascii_lowercase().ends_with(".fit");
-            let shown = files.iter().filter(|f| !self.fits_only || fits(&f.name));
-            shown.map(|f| f.name.clone()).collect()
-        });
-        header(ui, &folder, |_| {});
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.fits_only, "FITS only");
-            let running = self.download.as_ref().is_some_and(|d| d.finished.is_none());
-            if let (true, Some(d)) = (running, &self.download) {
-                let done = d.done as f32 / d.total.max(1) as f32;
-                let text = format!("{} of {}", d.done, d.total);
-                ui.add(egui::ProgressBar::new(done).desired_width(260.0).fill(BLUE).text(text));
-                cancel = ui.button("Cancel").clicked();
-            } else if let Some(names) = names.as_ref().filter(|n| !n.is_empty()) {
-                start = ui.add(primary(&format!("Download {} files...", names.len()))).clicked();
-            }
-        });
-        match &names {
-            None => drop(ui.spinner()),
-            Some(names) => {
-                let height = ui.text_style_height(&egui::TextStyle::Body);
-                egui::ScrollArea::vertical().auto_shrink(false).show_rows(
-                    ui,
-                    height,
-                    names.len(),
-                    |ui, rows| {
-                        for name in &names[rows] {
-                            ui.label(name);
-                        }
-                    },
-                );
-            }
-        }
-        if cancel {
-            if let Some(s) = self.session() {
-                s.cancel_download();
-            }
-        }
-        if let (true, Some(names)) = (start, names) {
-            let mut dialog = rfd::FileDialog::new()
-                .set_title(format!("Where should the \"{folder}\" folder go?"));
-            if let Some(dir) = &self.save_dir {
-                dialog = dialog.set_directory(dir);
-            }
-            if let Some(dest) = dialog.pick_folder() {
-                self.save_dir = Some(dest.clone());
-                if let Link::Online(s) = &mut self.link {
-                    s.download(folder, names, &dest);
+                files::Action::Download(folder, names) => {
+                    let mut dialog = rfd::FileDialog::new()
+                        .set_title(format!("Where should the \"{folder}\" folder go?"));
+                    if let Some(dir) = &self.save_dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(dest) = dialog.pick_folder() {
+                        self.save_dir = Some(dest.clone());
+                        s.download(folder, names, &dest);
+                    }
                 }
             }
         }
@@ -1916,6 +1872,7 @@ impl App {
 
     fn set_view(&mut self, view: View) {
         self.view = view;
+        self.files.forget_pictures();
         // The image on screen was prepared for the previous view.
         let latest = self.live.as_ref().and_then(|l| {
             let latest = lock(&l.shared.latest);
@@ -2019,14 +1976,16 @@ impl App {
                 (Tab::Live, "Live View"),
                 (Tab::Tonight, "Plan"),
                 (Tab::Review, "Review"),
-                (Tab::Files, "Files"),
+                (Tab::Files, "Captures"),
             ] {
                 let on = self.tab == tab;
                 let b = egui::Button::new(name).min_size(egui::vec2(0.0, 32.0));
                 let b = b.fill(if on { style::TAB } else { Color32::TRANSPARENT });
                 if ui.add(b).clicked() {
                     self.tab = tab;
-                    if let (Tab::Files, None, Some(s)) = (tab, &self.folders, self.session()) {
+                    if let (Tab::Files, true, Some(s)) =
+                        (tab, self.files.is_empty(), self.session())
+                    {
                         s.load_folders();
                     }
                 }
@@ -2411,12 +2370,20 @@ impl App {
         {
             self.stacks.stop_asking();
         }
+        if self.tab != Tab::Files
+            || self.connect_dialog.is_some()
+            || self.preferences.is_some()
+            || self.confirm.is_some()
+        {
+            self.files.stop_asking();
+        }
         // Keeps the keyboard, too, away from what is behind the dialog.
         let modal = self.connect_dialog.is_some()
             || self.preferences.is_some()
             || self.target_dialog
             || self.capture_dialog
-            || self.stacks.asking();
+            || self.stacks.asking()
+            || self.files.is_asking();
         let block = |ui: &mut egui::Ui| {
             if modal {
                 ui.disable();
@@ -2462,11 +2429,14 @@ impl App {
         if let Err(e) = self.stacks.removing_dialog(ctx, below_menu) {
             self.say(RED, e);
         }
+        let busy = self.capturing() || self.plan_running();
+        let actions = self.files.delete_dialog(ctx, below_menu, busy);
+        self.files_actions(actions);
         // After everything has been drawn.
         self.view.apply(ctx, tonight::drag_layer());
     }
 
-    /// Live view, Review or Files.
+    /// Live view, Review or Captures.
     fn telescope_screen(&mut self, ctx: &egui::Context, modal: bool) {
         let block = |ui: &mut egui::Ui| {
             if modal {
@@ -2501,7 +2471,10 @@ impl App {
                     Tab::Files => self.files_tab(ui),
                     Tab::Review => {
                         let planned = self.planned_target();
-                        self.stacks.show(ui, planned.as_deref())
+                        let online = self.session().is_some();
+                        if let Some(target) = self.stacks.show(ui, planned.as_deref(), online) {
+                            self.show_subs(target);
+                        }
                     }
                     _ => self.live_tab(ui),
                 }
@@ -2587,7 +2560,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.app.note(DIM, "something happened");
-        for tab in ["Live View", "Plan", "Files"] {
+        for tab in ["Live View", "Plan", "Captures"] {
             b.click(tab);
             assert!(b.find("something happened").is_some(), "{tab}");
         }
@@ -2595,7 +2568,7 @@ mod tests {
             b.menu(&["Preferences..."]);
             b.click("Show Log");
             b.click("Save");
-            for tab in ["Live View", "Plan", "Files"] {
+            for tab in ["Live View", "Plan", "Captures"] {
                 b.click(tab);
                 assert_eq!(b.find("something happened").is_some(), shown, "{tab}");
             }
@@ -2640,7 +2613,7 @@ mod tests {
             assert!(pair[0].max.y <= pair[1].min.y + 1.0, "{weather:?}");
         }
         assert!(weather.iter().all(|r| r.min.y > at[0].y && (1370.0..1390.0).contains(&r.max.x)));
-        b.click("Files");
+        b.click("Captures");
         assert!(b.find("Scope temp").is_none());
         for panel in ["No target", "AF", "Mount"] {
             assert!(b.find(panel).is_none(), "{panel}");
@@ -2827,7 +2800,7 @@ mod tests {
         {
             b.menu(&["View", name]);
             assert_eq!(b.app.view.name(), name);
-            for tab in ["Live View", "Plan", "Review", "Files"] {
+            for tab in ["Live View", "Plan", "Review", "Captures"] {
                 b.click(tab);
                 assert_eq!(colours(&mut b, vec![]), expected, "{name}, {tab}");
             }
@@ -2982,7 +2955,7 @@ mod tests {
         let mut b = Bench { app: App::new(&ctx, None, Some(temp.0.clone())), ctx };
         b.click("Review");
         assert!(b.app.tab == Tab::Review && b.find("Integration").is_none());
-        let (plan, files) = (b.find("Plan").unwrap(), b.find("Files").unwrap());
+        let (plan, files) = (b.find("Plan").unwrap(), b.find("Captures").unwrap());
         assert!((plan.x..files.x).contains(&b.find("Review").unwrap().x));
         for (target, frames) in [("M 42", 90), ("M 31", 12)] {
             for n in [0, frames] {
@@ -3011,7 +2984,8 @@ mod tests {
         assert_eq!(saved, [("M 31", 12), ("M 42", 90)]);
 
         b.click("✖"); // the lowest row
-        assert!(b.find("The images on the telescope are kept.").is_some());
+        let kept = "Only the summary is deleted. The images on the telescope are kept.";
+        assert!(b.find("Delete summary").is_some() && b.find(kept).is_some());
         b.click("Cancel");
         assert_eq!(b.app.stacks.summary().len(), 2);
         b.click("✖");
@@ -3223,6 +3197,51 @@ mod tests {
         b.wait("the status", |a| a.status.running_stage() == Some("ContinuousExposure"));
         b.menu(&["Tele Camera", "Turn off"]);
         b.wait("the end", |a| !a.camera_on());
+        // The folders as a tree and as tiles, and the images in one.
+        b.click("Captures");
+        b.wait("the folders", |a| !a.files.is_empty());
+        b.frame(vec![]);
+        for text in ["All folders", "Deep sky", "M 42  (2)", "Single exposures  (12)"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        // As from the Review tab.
+        b.click("Review");
+        b.app.show_subs("M 42".into());
+        b.wait("the folder", |a| a.files.count() == Some(12));
+        assert!(b.find("M 42_sub").is_some());
+        assert!(b.find("Select all").is_some());
+        b.click("Single exposures  (12)");
+        b.wait("thumbnails", |a| a.files.ready() == 12);
+        assert!(b.find("Download 0 files...").is_some());
+        b.click("Not stacked");
+        b.frame(vec![]);
+        assert!(b.find("Download 0 files...").is_some(), "one click only highlights");
+        b.click("Not stacked");
+        b.wait("the large image", |a| a.files.large_ready());
+        assert!(b.find("12 of 12").is_some() && b.find("Download 0 files...").is_none());
+        b.click("Select");
+        b.click("Back");
+        b.frame(vec![]);
+        assert!(b.find("Download 1 file...").is_some());
+        // Only after asking.
+        b.click("Delete 1 image...");
+        b.click("Cancel");
+        b.frame(vec![]);
+        assert!(b.find("Not stacked").is_some());
+        b.click("Delete 1 image...");
+        b.click("Delete");
+        b.wait("the end of deleting", |a| a.files.count() == Some(11));
+        b.wait("the new number", |a| !a.files.is_empty());
+        b.frame(vec![]);
+        assert!(b.find("Not stacked").is_none());
+        assert!(b.find("Download 0 files...").is_some());
+        b.click("Download 0 files..."); // would open a dialog if it were enabled
+        b.click("Select none");
+        b.click("Delete 0 images...");
+        assert!(!b.app.files.is_asking(), "there is nothing to delete");
+        b.click("Select all");
+        b.frame(vec![]);
+        assert!(b.find("Download 11 files...").is_some());
     }
 
     #[test]

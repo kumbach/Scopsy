@@ -55,6 +55,12 @@ struct Stack {
     dirty: bool,
 }
 
+/// What was clicked in a row.
+enum Click {
+    Subs,
+    Remove,
+}
+
 #[derive(Default)]
 pub struct Stacks {
     folder: Option<PathBuf>,
@@ -194,7 +200,7 @@ impl Stacks {
         if let Some(folder) = &self.folder {
             match fs::remove_file(folder.join(format!("{file}.json"))) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!("Could not delete the stack {file}: {e}"));
+                    return Err(format!("Could not delete the summary {file}: {e}"));
                 }
                 _ => {}
             }
@@ -211,11 +217,11 @@ impl Stacks {
             return Ok(());
         };
         let (mut remove, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, vec2(380.0, 150.0), "Delete stack", |ui| {
+        style::dialog(ctx, below_menu, vec2(380.0, 150.0), "Delete summary", |ui| {
             let start = night::local(s.started).format("%d %b %Y, %H:%M");
             let target = if s.target.is_empty() { "the stack" } else { &s.target };
-            ui.label(format!("Delete {target} of {start} from this list?"));
-            let text = "The images on the telescope are kept.";
+            ui.label(format!("Delete the summary of {target} from {start}?"));
+            let text = "Only the summary is deleted. The images on the telescope are kept.";
             ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -233,8 +239,14 @@ impl Stacks {
     }
 
     /// A stack gets its row when it has ended. `planned` is the target of the plan
-    /// that is running.
-    pub fn show(&mut self, ui: &mut egui::Ui, planned: Option<&str>) {
+    /// that is running. Returns the target whose single exposures to show, which needs a
+    /// telescope that is `online`.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        planned: Option<&str>,
+        online: bool,
+    ) -> Option<String> {
         let shown = self.ended(planned);
         if shown.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -242,7 +254,7 @@ impl Stacks {
                             connected is added here when it ends.";
                 ui.label(RichText::new(text).color(DIM));
             });
-            return;
+            return None;
         }
 
         let (titles, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
@@ -262,20 +274,24 @@ impl Stacks {
         });
         ui.separator();
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut remove = None;
+        let (mut remove, mut subs) = (None, None);
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             ROW,
             shown.len(),
             |ui, rows| {
                 for &i in &shown[rows] {
-                    if self.list[i].row(ui) {
-                        remove = Some(self.list[i].file.clone());
+                    let stack = &self.list[i];
+                    match stack.row(ui, online) {
+                        Some(Click::Remove) => remove = Some(stack.file.clone()),
+                        Some(Click::Subs) => subs = Some(stack.target.clone()),
+                        None => {}
                     }
                 }
             },
         );
         self.removing = remove.or(self.removing.take());
+        subs
     }
 }
 
@@ -305,12 +321,18 @@ impl Stack {
         ]
     }
 
-    /// Returns whether to delete it.
-    fn row(&self, ui: &mut egui::Ui) -> bool {
+    fn row(&self, ui: &mut egui::Ui, online: bool) -> Option<Click> {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let mut x = rect.left() + 8.0;
+        let mut link = Rect::NOTHING;
+        let mut clicked = None;
         let top = rect.top() + 30.0;
-        for ((text, more), (_, width)) in self.cells().into_iter().zip(COLUMNS) {
+        for ((text, more), (title, width)) in self.cells().into_iter().zip(COLUMNS) {
+            if title == "Frames" {
+                // Right below the text, which may have one line or two.
+                let y = top + if more.is_empty() { 19.0 } else { 38.0 };
+                link = Rect::from_min_size(pos2(x, y), vec2(width - 8.0, 18.0));
+            }
             for (text, y, size, color) in
                 [(text, top, 14.0, PANEL_TEXT), (more, top + 19.0, 12.0, DIM)]
             {
@@ -324,24 +346,35 @@ impl Stack {
             }
             x += width;
         }
-        let button = Rect::from_center_size(
-            pos2(rect.right() - BUTTON / 2.0, rect.center().y),
-            egui::Vec2::splat(26.0),
-        );
-        let remove = ui
-            .allocate_new_ui(egui::UiBuilder::new().max_rect(button), |ui| {
-                ui.add(egui::Button::new("✖").min_size(button.size()))
-                    .on_hover_text("Delete this stack from the list")
-                    .clicked()
-            })
-            .inner;
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(link).layout(layout), |ui| {
+            let why_not = match () {
+                _ if !online => Some("Connect to the telescope to see the single exposures"),
+                _ if self.target.is_empty() => Some("The target of this stack is not known"),
+                _ => None,
+            };
+            let link = egui::Link::new(RichText::new("View Subs").size(12.0));
+            let link = ui.add_enabled(why_not.is_none(), link);
+            let link = link.on_hover_text("Show the single exposures in Captures");
+            if link.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
+                clicked = Some(Click::Subs);
+            }
+        });
+        let at = pos2(rect.right() - BUTTON / 2.0, rect.center().y);
+        let button = Rect::from_center_size(at, vec2(28.0, 26.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(button), |ui| {
+            let cross = ui.add(egui::Button::new("✖").min_size(vec2(28.0, 26.0)));
+            if cross.on_hover_text("Delete this summary").clicked() {
+                clicked = Some(Click::Remove);
+            }
+        });
         let chart = rect.with_min_x(x).with_max_x(rect.right() - BUTTON).shrink2(vec2(0.0, 4.0));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(chart), |ui| {
             self.trend.chart(ui, chart.height(), "No trend was measured");
         });
         let line = egui::Stroke::new(1.0_f32, Color32::from_gray(62));
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, line);
-        remove
+        clicked
     }
 
     fn to_json(&self) -> Value {
@@ -437,6 +470,50 @@ pub mod tests {
         s.see(T + 800, &status("M 2", Some(0)), None);
         assert_eq!(s.summary().len(), 4);
         assert_eq!(s.summary()[3], ("M 2", 0));
+    }
+
+    #[test]
+    fn a_row_leads_to_its_subs() {
+        let mut s = Stacks::default();
+        s.see(T, &status("M 42", Some(3)), None);
+        s.disconnect();
+        let clicked = |s: &mut Stacks, online| {
+            let ctx = egui::Context::default();
+            let mut asked = None;
+            let mut pos = pos2(0.0, 0.0);
+            for step in 0..5 {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                let events = match step {
+                    2 => vec![egui::Event::PointerMoved(pos)],
+                    3 => vec![button(true)],
+                    4 => vec![button(false)],
+                    _ => vec![],
+                };
+                let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 600.0)));
+                let input = egui::RawInput { screen_rect, events, ..Default::default() };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        asked = s.show(ui, None, online).or(asked.take());
+                    });
+                });
+                for shape in &out.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        if t.galley.text() == "View Subs" {
+                            pos = t.visual_bounding_rect().center();
+                        }
+                    }
+                }
+            }
+            asked
+        };
+        assert_eq!(clicked(&mut s, true).as_deref(), Some("M 42"));
+        assert_eq!(clicked(&mut s, false), None, "not without a telescope");
+        assert!(!s.asking());
     }
 
     #[test]

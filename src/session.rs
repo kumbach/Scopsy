@@ -11,13 +11,16 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
-use seestar::{Discovered, Notice, Options, RemoteFile, Seestar, SigningKey, Status};
+use seestar::{Discovered, Folder, Notice, Options, RemoteFile, Seestar, SigningKey, Status};
 
 use seestar::plan::Plan;
 use seestar::stars::{measure_exposure, Measurement};
 
 use crate::sky::Site;
 use crate::weather::{self, Weather};
+
+/// Of a picture to show, in pixels.
+const LARGEST_SIDE: u32 = 8192;
 
 /// Answers from background threads. `u64` is the session they belong to, so
 /// that late answers from a previous connection can be ignored.
@@ -47,7 +50,11 @@ pub enum Msg {
         wanted: u32,
         actual: Option<u32>,
     },
-    Folders(u64, Result<Vec<(String, u64)>, String>),
+    Folders(u64, Result<Vec<Folder>, String>),
+    /// The folder from which images were deleted, and how many.
+    Deleted(u64, String, Result<usize, String>),
+    /// The path of a JPEG on the telescope, and the picture if there is one.
+    Picture(u64, String, Option<Arc<egui::ColorImage>>),
     Files(u64, String, Result<Vec<RemoteFile>, String>),
     Download(u64, DownloadState),
 }
@@ -274,7 +281,7 @@ impl Session {
     pub fn load_folders(&self) {
         let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
         thread::spawn(move || {
-            out.send(Msg::Folders(id, scope.list_folders().map_err(|e| e.to_string())))
+            out.send(Msg::Folders(id, scope.folders().map_err(|e| e.to_string())))
         });
     }
 
@@ -283,6 +290,32 @@ impl Session {
         thread::spawn(move || {
             let files = scope.list_files(&folder).map_err(|e| e.to_string());
             out.send(Msg::Files(id, folder, files));
+        });
+    }
+
+    /// Permanent.
+    pub fn delete_files(&self, folder: String, names: Vec<String>) {
+        let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
+        thread::spawn(move || {
+            let result = scope.delete_files(&folder, &names).map(|()| names.len());
+            out.send(Msg::Deleted(id, folder, result.map_err(|e| e.to_string())));
+        });
+    }
+
+    pub fn load_picture(&self, path: String) {
+        let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
+        thread::spawn(move || {
+            let file = scope.picture(&path).ok();
+            let picture = file.and_then(|f| image::load_from_memory(&f).ok()).map(|i| {
+                // A mosaic could be too much for the graphics card.
+                let i = match i.width().max(i.height()) > LARGEST_SIDE {
+                    true => i.thumbnail(LARGEST_SIDE, LARGEST_SIDE),
+                    false => i,
+                };
+                let size = [i.width() as usize, i.height() as usize];
+                Arc::new(egui::ColorImage::from_rgb(size, &i.to_rgb8()))
+            });
+            out.send(Msg::Picture(id, path, picture));
         });
     }
 

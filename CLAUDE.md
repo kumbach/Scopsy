@@ -8,6 +8,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   `live.rs` image stream, `sky.rs` coordinates, Sun and Moon, `style.rs` look,
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
   `review.rs` the Review tab and the record of stacks, `tracking.rs` the trend of star size, star count and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
+  `files.rs` the Captures tab (tree and thumbnails, it returns what the app has to do),
   `web.rs` and `web.html` the page for phones (it can watch, stop and control the mount; behind a PIN, off by default)
 - `src/catalog.rs` finds objects in `catalog.sqlite` (made from Stellarium's catalogue by
   `examples/catalog.rs`, copied next to the exe by `build.rs`), `search.rs` the list of matches

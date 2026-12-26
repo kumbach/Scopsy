@@ -45,6 +45,10 @@ struct Scope {
     /// The loaded plan, and a number bumped to cancel it.
     plan: Option<Value>,
     plan_job: u64,
+    /// Paths of deleted images. The folders all hold the same ones.
+    deleted: Vec<String>,
+    /// The one whose files are listed.
+    listed: String,
 }
 
 type Shared = Arc<Mutex<Scope>>;
@@ -363,7 +367,7 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         "get_albums" => {
             let mut folders = vec![
                 json!({"name": "M 42", "count": 2}),
-                json!({"name": "M 42_sub", "count": FILES}),
+                json!({"name": "M 42_sub", "count": FILES - s.deleted.len()}),
             ];
             // The real one saves every exposure of a stack.
             if s.stage == Some("Stack") && s.stacked > 0 {
@@ -371,17 +375,31 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
                 let thn = format!("{NOW}/Light_{now}_thn.jpg");
                 folders.push(json!({"name": NOW, "count": s.stacked, "thn": thn}));
             }
-            json!({"list": [{"files": folders}]})
+            json!({"list": [{"group_name": "DeepSky", "files": folders}]})
         }
         "pi_get_time" => {
             let t = chrono::Local::now();
             json!({"year": t.year(), "mon": t.month(), "day": t.day(),
                    "hour": t.hour(), "min": t.minute(), "sec": t.second()})
         }
-        "get_img_file_page_number" => json!(1),
+        "get_img_file_page_number" => {
+            s.listed = p["dir"].as_str().unwrap_or_default().to_owned();
+            json!(1)
+        }
+        "delete_image" => {
+            for path in p["name"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+                s.deleted.push(path.to_owned());
+            }
+            json!(0)
+        }
         "get_img_file_page_name" => json!((0..FILES)
-            .map(|i| json!({"name": format!("Light_M 42_20.0s_LP_20261220-0{:05}.fit", 10_000 + i * 21),
+            .map(|i| json!({"name": format!("Light_M 42_20.0s_LP{}_20261220-01{:02}{:02}.fit",
+                            if i == FILES - 1 { "_failed" } else { "" }, i * 21 / 60, i * 21 % 60),
                             "size_k": 2048, "is_dir": false}))
+            .filter(|f| {
+                let path = format!("{}/{}", s.listed, f["name"].as_str().unwrap_or_default());
+                !s.deleted.contains(&path)
+            })
             .collect::<Vec<_>>()),
         "pi_output_set2" => {
             s.heater = p["heater"]["state"] == true;
@@ -457,7 +475,15 @@ fn run_plan(job: u64, list: Vec<Value>, park: bool, scope: &Shared, clients: &Cl
 fn files(mut s: TcpStream, scope: &Shared) {
     let mut request = [0u8; 4096];
     let n = s.read(&mut request).unwrap_or(0);
-    if String::from_utf8_lossy(&request[..n]).contains(NOW) {
+    let request = String::from_utf8_lossy(&request[..n]);
+    if request.contains(".jpg") {
+        let file = jpeg(&stars(1.0, 1.0, true));
+        let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+        let _ = s.write_all(format!("{head} {}\r\n\r\n", file.len()).as_bytes());
+        let _ = s.write_all(&file);
+        return;
+    }
+    if request.contains(NOW) {
         // The stars swell slowly, as if the focus drifted, and the sky gets
         // brighter.
         let depth = scope.lock().unwrap().stacked.min(60) as f64;

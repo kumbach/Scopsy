@@ -230,8 +230,13 @@ impl Seestar {
         self.call("start_polar_align", params)
     }
 
-    /// Delete images on the telescope (firmware 9+). **Permanent.**
+    /// Delete images on the telescope (firmware 9+). **Permanent.** The names are
+    /// paths from the storage root, e.g. `"MyWorks/M 27/a.fit"`. An empty name would
+    /// clear the whole storage, so it is refused.
     pub fn delete_image(&self, names: &[&str]) -> Result<Value> {
+        if names.is_empty() || names.iter().any(|n| n.trim().is_empty()) {
+            return Err(crate::error::invalid("an image to delete has no name"));
+        }
         self.call("delete_image", json!({"name": names}))
     }
 

@@ -49,6 +49,6 @@ pub use control::{Dither, Filter, Outcome, OutcomeState};
 pub use discovery::{discover, Discovered, DISCOVERY_PORT, HOTSPOT_IP};
 pub use error::{Error, Result};
 pub use event::{Event, Notice};
-pub use files::RemoteFile;
+pub use files::{picture_path, thumbnail_path, Folder, RemoteFile};
 pub use status::{azimuth_to_compass, Coords, DeviceInfo, Status};
 pub use stream::Camera;

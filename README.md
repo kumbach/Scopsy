@@ -63,7 +63,8 @@ The pencil renames the current one.
 
 **Review** lists every stack that ran while Scopsy was connected, the newest first, with
 its frames, exposure and filter, and the trend of star size, star count and luminance. Each is a
-JSON file in `Scopsy/Stacks` in your home folder. **✖** deletes a stack from the list, after
+JSON file in `Scopsy/Stacks` in your home folder. **View Subs**
+opens the single exposures of its target in **Captures**. **✖** deletes this summary of a stack, after
 asking; the images on the telescope are kept. A stack is added when it completes or is stopped.
 
 ## Watching from a phone
@@ -127,6 +128,16 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - The outside temperature and dew point in **Live View** come from
   [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), so they need the internet. It is sent
   the coordinates of your observing site, rounded to about a kilometre.
+- **Captures** shows the folders on the telescope as a tree, and thumbnails of the images in them, oldest first. Only
+  the thumbnails in sight are fetched, a few at a time. Double-click one for the full size: the wheel
+  zooms, dragging moves the image, a double-click fits it, the arrow keys step to the next, Space
+  selects it and Esc goes back. Tick images to download them, or to delete them from the
+  telescope for good. To tick several at once, highlight them with a click, Ctrl or Shift, and press Space
+  or click the box of one of them.
+- **Open in Explorer** in **Captures** opens the selected folder in Windows Explorer, or
+  without one the telescope's shared folder, `\\<its address>\EMMC Images`.
+- While the telescope is plugged into a computer with USB, its images are a drive on that computer, and
+  **Captures** cannot show them. Eject the drive and unplug the cable, then press **Refresh**.
 - Downloads skip files you already have, so an interrupted one can be resumed.
 - Only the weather uses the internet. Everything else works without it.
 - Settings, targets and plans are kept in the folder `Scopsy` in your home folder:

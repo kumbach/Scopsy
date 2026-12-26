@@ -3,6 +3,7 @@
 mod app;
 mod catalog;
 mod connect;
+mod files;
 mod live;
 mod night;
 mod review;

@@ -13,6 +13,8 @@ use crate::{Error, Result, Seestar};
 const ROOT: &str = "MyWorks";
 /// No single exposure is nearly this large.
 const LARGEST: u64 = 100 << 20;
+/// Images in one request to delete them.
+const DELETED_AT_ONCE: usize = 20;
 
 /// A file on the telescope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,31 @@ pub struct RemoteFile {
     pub name: String,
     /// Approximate; the firmware reports whole kilobytes.
     pub size: u64,
+}
+
+/// A folder with images on the telescope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// The kind of target, such as `"DeepSky"`. Empty if not known.
+    pub group: String,
+    pub name: String,
+    /// How many images it holds.
+    pub count: u64,
+    /// Of its newest image, for [`Seestar::picture`].
+    pub thumbnail: Option<String>,
+}
+
+/// Where the thumbnail of an image is, for [`Seestar::picture`].
+pub fn thumbnail_path(folder: &str, name: &str) -> String {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    format!("{folder}/{stem}_thn.jpg")
+}
+
+/// Where the JPEG of an image in its full size is, for [`Seestar::picture`]. The
+/// telescope saves one next to every FITS file.
+pub fn picture_path(folder: &str, name: &str) -> String {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    format!("{folder}/{stem}.jpg")
 }
 
 pub(crate) fn url_quote(s: &str, keep_slash: bool) -> String {
@@ -47,16 +74,22 @@ impl Seestar {
     /// Image folders and how many files each holds. Raw sub-exposures are in
     /// the folders ending in `_sub`.
     pub fn list_folders(&self) -> Result<Vec<(String, u64)>> {
-        let albums = self.get_albums()?;
-        Ok(albums["list"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|group| group["files"].as_array().into_iter().flatten())
-            .filter_map(|f| {
-                Some((f["name"].as_str()?.to_owned(), f["count"].as_u64().unwrap_or(0)))
-            })
-            .collect())
+        Ok(self.folders()?.into_iter().map(|f| (f.name, f.count)).collect())
+    }
+
+    /// The same with more about each.
+    pub fn folders(&self) -> Result<Vec<Folder>> {
+        Ok(folders(&self.get_albums()?))
+    }
+
+    /// A JPEG, from its path as in [`Folder::thumbnail`], [`thumbnail_path`] or
+    /// [`picture_path`].
+    pub fn picture(&self, path: &str) -> Result<Vec<u8>> {
+        let url = format!("http://{}/{}", self.ip(), url_quote(&format!("{ROOT}/{path}"), true));
+        let mut file = Vec::new();
+        let mut response = get(&url, path)?;
+        response.body_mut().as_reader().take(LARGEST).read_to_end(&mut file)?;
+        Ok(file)
     }
 
     /// Files in one folder. Filter by extension with [`Iterator::filter`].
@@ -77,6 +110,28 @@ impl Seestar {
             }
         }
         Ok(files)
+    }
+
+    /// Delete images from one folder. **Permanent.** Fails if some of them are
+    /// still there afterwards.
+    pub fn delete_files(&self, folder: &str, names: &[String]) -> Result<()> {
+        let paths = paths_to_delete(folder, names)?;
+        for some in paths.chunks(DELETED_AT_ONCE) {
+            self.delete_image(&some.iter().map(String::as_str).collect::<Vec<_>>())?;
+        }
+        let mut left = 0;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            // There may be no folder any more after the last image.
+            let Ok(files) = self.list_files(folder) else { return Ok(()) };
+            left = files.iter().filter(|f| names.contains(&f.name)).count();
+            if left == 0 {
+                return Ok(());
+            }
+        }
+        Err(Error::Protocol(format!("the telescope still has {left} of {}", names.len())))
     }
 
     /// Download one file into the directory `dest` and return its path.
@@ -104,6 +159,33 @@ impl Seestar {
         get(&url, &path)?.body_mut().as_reader().take(LARGEST).read_to_end(&mut file)?;
         Image::from_fits(&file).map(Some)
     }
+}
+
+/// Nothing but images inside one folder: a wrong path could delete much more.
+fn paths_to_delete(folder: &str, names: &[String]) -> Result<Vec<String>> {
+    let plain = |n: &str| !n.trim().is_empty() && !n.contains(['/', '\\']) && n != "." && n != "..";
+    let image = |n: &String| plain(n) && n.contains('.');
+    if !plain(folder) || names.is_empty() || !names.iter().all(image) {
+        return Err(crate::error::invalid("not the names of images in a folder"));
+    }
+    Ok(names.iter().map(|n| format!("{ROOT}/{folder}/{n}")).collect())
+}
+
+/// From the answer to `get_albums`.
+fn folders(albums: &Value) -> Vec<Folder> {
+    let mut folders = Vec::new();
+    for group in albums["list"].as_array().into_iter().flatten() {
+        for f in group["files"].as_array().into_iter().flatten() {
+            let Some(name) = f["name"].as_str() else { continue };
+            folders.push(Folder {
+                group: group["group_name"].as_str().unwrap_or_default().to_owned(),
+                name: name.to_owned(),
+                count: f["count"].as_u64().unwrap_or(0),
+                thumbnail: f["thn"].as_str().filter(|t| !t.is_empty()).map(str::to_owned),
+            });
+        }
+    }
+    folders
 }
 
 /// Path of the newest single exposure and when it was saved. The list of
@@ -193,6 +275,19 @@ mod tests {
     }
 
     #[test]
+    fn deletes_only_images_inside_a_folder() {
+        let paths = |folder, name: &str| paths_to_delete(folder, &["a.fit".into(), name.into()]);
+        assert_eq!(paths("M 42", "b.fit").unwrap(), ["MyWorks/M 42/a.fit", "MyWorks/M 42/b.fit"]);
+        for name in ["", " ", ".", "..", "x/b.fit", "..\\b.fit", "M 42"] {
+            assert!(paths("M 42", name).is_err(), "{name:?}");
+        }
+        for folder in ["", " ", ".", "..", "M 42/x"] {
+            assert!(paths(folder, "b.fit").is_err(), "{folder:?}");
+        }
+        assert!(paths_to_delete("M 42", &[]).is_err());
+    }
+
+    #[test]
     fn finds_the_newest_exposure() {
         // As firmware 10.03 answers.
         let folder = |name: &str, thn: &str| serde_json::json!({"name": name, "thn": thn});
@@ -202,6 +297,11 @@ mod tests {
             folder("LBN 777", "LBN 777/Stacked_9_LBN 777_2.0s_IRCUT_20261225-010101_thn.jpg"),
             folder("odd_sub", ""),
         ]}]});
+        let all = folders(&albums);
+        assert_eq!((all[2].group.as_str(), all[2].name.as_str()), ("DeepSky", "LBN 777"));
+        assert_eq!(all[3].thumbnail, None);
+        let name = "Stacked_9_LBN 777_2.0s_IRCUT_20261225-010101.fit";
+        assert_eq!(all[2].thumbnail, Some(thumbnail_path("LBN 777", name)));
         let (path, saved) = newest(&albums).unwrap();
         assert_eq!(path, "LBN 777_sub/Light_LBN 777_2.0s_IRCUT_20261224-234058.fit");
         let time = serde_json::json!({"year": 2026, "mon": 12, "day": 24, "hour": 23, "min": 41, "sec": 8});
