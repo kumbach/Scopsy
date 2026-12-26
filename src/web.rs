@@ -1,5 +1,5 @@
-//! A web page for watching from a phone on the same network. The only thing it
-//! can do to the telescope is to stop it, as the STOP button does.
+//! A web page for watching from a phone on the same network. What it can do to
+//! the telescope is to stop it and to control the mount, as the window does.
 
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -35,6 +35,52 @@ pub enum Ask {
     Stop,
     /// The stacks that have ended.
     Review,
+    Mount(Mount),
+}
+
+impl Ask {
+    fn patience(self) -> Duration {
+        match self {
+            // The button is likely to be released by then.
+            Ask::Mount(Mount::Move { .. }) => Duration::from_millis(700),
+            _ => PATIENCE,
+        }
+    }
+}
+
+/// The controls of the mount.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mount {
+    OpenArm,
+    Park,
+    Track(bool),
+    /// From the beginning, or else only measure again.
+    PolarAlign {
+        restart: bool,
+    },
+    /// For a second. `speed` is the number of one of the speeds in the window.
+    Move {
+        angle: i64,
+        speed: usize,
+    },
+}
+
+impl Mount {
+    fn parse(text: &str) -> Option<Self> {
+        let words: Vec<_> = text.split(' ').collect();
+        Some(match words[..] {
+            ["open"] => Mount::OpenArm,
+            ["park"] => Mount::Park,
+            ["track", "on"] => Mount::Track(true),
+            ["track", "off"] => Mount::Track(false),
+            ["align"] => Mount::PolarAlign { restart: true },
+            ["measure"] => Mount::PolarAlign { restart: false },
+            ["move", angle @ ("0" | "90" | "180" | "270"), speed @ ("0" | "1" | "2")] => {
+                Mount::Move { angle: angle.parse().ok()?, speed: speed.parse().ok()? }
+            }
+            _ => return None,
+        })
+    }
 }
 
 /// Something only the window can answer, with a status and a body.
@@ -145,7 +191,7 @@ impl Server {
     /// What phones have asked since the last time, without what is too old.
     pub fn questions(&self) -> Vec<Question> {
         let mut questions = std::mem::take(&mut *lock(&self.board.questions));
-        questions.retain(|q| q.at.elapsed() < PATIENCE);
+        questions.retain(|q| q.at.elapsed() < q.ask.patience());
         questions
     }
 
@@ -192,13 +238,13 @@ impl Board {
                 let read = request.as_reader().take(64).read_to_string(&mut pin);
                 self.login(read.map_or("", |_| pin.trim()))
             }
-            (Method::Get, "/state" | "/image" | "/review") | (Method::Post, "/stop")
+            (Method::Get, "/state" | "/image" | "/review") | (Method::Post, "/stop" | "/mount")
                 if !self.knows(&request) =>
             {
                 text(401, "PIN needed")
             }
             // Pages from elsewhere cannot send this header.
-            (Method::Post, "/stop")
+            (Method::Post, "/stop" | "/mount")
                 if !request.headers().iter().any(|h| h.field.equiv("X-Scopsy")) =>
             {
                 text(403, "not from this page")
@@ -207,6 +253,17 @@ impl Board {
                 Some((status, body)) => text(status, &body),
                 None => text(503, "no answer"),
             },
+            (Method::Post, "/mount") => {
+                let mut body = String::new();
+                let read = request.as_reader().take(64).read_to_string(&mut body);
+                match read.ok().and_then(|_| Mount::parse(&body)) {
+                    Some(mount) => match self.ask(Ask::Mount(mount)) {
+                        Some((status, body)) => text(status, &body),
+                        None => text(503, "Scopsy did not respond"),
+                    },
+                    None => text(400, "unknown command"),
+                }
+            }
             (Method::Get, "/review") => match self.ask(Ask::Review) {
                 Some((status, body)) => reply(status, "application/json", body),
                 None => text(503, "no answer"),
@@ -227,7 +284,7 @@ impl Board {
         lock(&self.questions).push(Question { ask, at: Instant::now(), answer });
         self.ctx.request_repaint();
         // A little longer, for an answer that has just been started.
-        answered.recv_timeout(PATIENCE + Duration::from_millis(1500)).ok()
+        answered.recv_timeout(ask.patience() + Duration::from_millis(1500)).ok()
     }
 
     fn login(&self, pin: &str) -> Reply {
@@ -327,13 +384,17 @@ pub mod tests {
 
     /// Press Stop. `own` is whether the request comes from the page itself.
     pub fn stop(port: u16, access: Option<&Access>, own: bool) -> u16 {
+        post(port, "/stop", "", access, own)
+    }
+
+    pub fn post(port: u16, path: &str, body: &str, access: Option<&Access>, own: bool) -> u16 {
         let agent: ureq::Agent =
             ureq::Agent::config_builder().http_status_as_error(false).build().into();
         let token = access.map_or("", |a| &a.token);
-        let r = agent.post(format!("http://127.0.0.1:{port}/stop"));
+        let r = agent.post(format!("http://127.0.0.1:{port}{path}"));
         let r = r.header("Cookie", format!("{COOKIE}={token}"));
         let r = if own { r.header("X-Scopsy", "1") } else { r };
-        r.send("").unwrap().status().as_u16()
+        r.send(body).unwrap().status().as_u16()
     }
 
     fn login(port: u16, pin: &str) -> (u16, Option<String>) {
@@ -413,6 +474,26 @@ pub mod tests {
         // The window is stuck: it must not stop anything later on.
         assert_eq!(stop(s.port, Some(&access), true), 503);
         assert!(s.questions().is_empty());
+    }
+
+    #[test]
+    fn only_the_page_of_a_known_phone_can_move() {
+        let access = Access::new();
+        let s = server(&access);
+        assert_eq!(post(s.port, "/mount", "park", None, true), 401);
+        assert_eq!(post(s.port, "/mount", "park", Some(&access), false), 403);
+        assert_eq!(post(s.port, "/mount", "jump", Some(&access), true), 400);
+        assert!(s.questions().is_empty());
+        // Nobody answers in time, so it must not move later.
+        assert_eq!(post(s.port, "/mount", "move 90 1", Some(&access), true), 503);
+        assert!(s.questions().is_empty());
+
+        let up = Mount::Move { angle: 90, speed: 2 };
+        assert_eq!(Mount::parse("move 90 2"), Some(up));
+        assert_eq!(Mount::parse("track off"), Some(Mount::Track(false)));
+        for wrong in ["", "move", "move 45 1", "move 90 3", "move 90 1 1", "track", "park "] {
+            assert_eq!(Mount::parse(wrong), None, "{wrong:?}");
+        }
     }
 
     #[test]

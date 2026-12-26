@@ -25,7 +25,7 @@ use crate::style::{self, header, primary, Icon, BLUE, DIM, GREEN, IMAGE_BG, PANE
 use crate::tonight::{self, Tonight};
 use crate::tracking::{self, Trend};
 use crate::weather::Reports;
-use crate::web::{self, Access, Ask};
+use crate::web::{self, Access, Ask, Mount};
 
 pub const EXPOSURES: [u32; 6] = [2, 5, 10, 20, 30, 60];
 const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
@@ -166,6 +166,8 @@ pub struct App {
     /// The direction button held in this frame.
     held: Option<i64>,
     last_nudge: Option<Instant>,
+    /// When STOP was last pressed, here or on a phone.
+    stop_pressed: Option<Instant>,
 
     tab: Tab,
     tonight: Tonight,
@@ -250,6 +252,7 @@ impl App {
             speed: 1,
             held: None,
             last_nudge: None,
+            stop_pressed: None,
             tab: Tab::Live,
             stacks: Stacks::load(folder.as_deref()),
             tonight: Tonight::load(&saved("tonight").unwrap_or_default(), folder.clone()),
@@ -315,11 +318,30 @@ impl App {
                     question.answer(200, "ok");
                 }
                 Ask::Review => {
-                    let target = self.status.target_name.as_deref().unwrap_or_default();
-                    let planned = self.plan_running().then_some(target);
-                    question.answer(200, self.stacks.completed(planned).to_string());
+                    let planned = self.planned_target();
+                    question.answer(200, self.stacks.completed(planned.as_deref()).to_string());
                 }
+                Ask::Mount(mount) => match self.mount_problem(mount) {
+                    Some(problem) => question.answer(409, problem),
+                    None => {
+                        self.mount(mount);
+                        question.answer(200, "ok");
+                    }
+                },
             }
+        }
+    }
+
+    /// Why a phone cannot do this now. The window locks its own buttons.
+    fn mount_problem(&self, mount: Mount) -> Option<&'static str> {
+        // Someone else may still hold a button.
+        let stopped = self.stop_pressed.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        match () {
+            _ if self.session().is_none() => Some("Not connected to a telescope"),
+            _ if self.reconnecting => Some("The connection to the telescope is down"),
+            _ if !self.idle() => Some("The telescope is busy"),
+            _ if stopped && matches!(mount, Mount::Move { .. }) => Some("Stopped"),
+            _ => None,
         }
     }
 
@@ -357,6 +379,11 @@ impl App {
             "overlay": online.then(|| self.overlay()).flatten(),
             "progress": progress,
             "trend": trend,
+            "mount": {
+                "ready": online && !self.reconnecting && self.idle(),
+                "tracking": self.status.tracking.unwrap_or(false),
+                "eq": self.status.eq_mode == Some(true),
+            },
             "problem": problem,
             "readings": readings,
             "details": self.details(),
@@ -388,6 +415,11 @@ impl App {
     /// The telescope is working through a plan, moving by itself.
     fn plan_running(&self) -> bool {
         self.status.plan_state.as_deref() == Some("working")
+    }
+
+    /// What the plan that is running is working on.
+    fn planned_target(&self) -> Option<String> {
+        self.plan_running().then(|| self.status.target_name.clone().unwrap_or_default())
     }
 
     fn note(&mut self, color: Color32, text: impl Into<String>) {
@@ -757,6 +789,7 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.stop_pressed = Some(Instant::now());
         self.stopped.store(true, Ordering::Release);
         self.stack_asked = None;
         let was = self.operation.take().map(|o| o.name);
@@ -810,14 +843,32 @@ impl App {
         let due = self.last_nudge.is_none_or(|t| t.elapsed() > Duration::from_millis(700));
         if due {
             self.last_nudge = Some(Instant::now());
-            let speed = SPEEDS[self.speed].1;
-            if let Some(s) = self.session() {
-                s.run(None, "Move", move |scope, _| {
-                    scope.scope_speed_move(angle, speed, 1).map(|_| String::new())
-                });
-            }
+            self.mount(Mount::Move { angle, speed: self.speed });
         }
         self.out.ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    /// Use the mount, from the window or from a phone.
+    fn mount(&mut self, mount: Mount) {
+        match mount {
+            Mount::OpenArm => self.operate("Open arm", |s, e| s.open_arm(e)),
+            Mount::Park => self.operate("Park", |s, e| s.park(e)),
+            Mount::Track(on) => {
+                self.status.tracking = Some(on);
+                self.quick("Tracking", "changed", move |s| s.scope_set_track_state(on).map(drop));
+            }
+            Mount::PolarAlign { restart } => {
+                self.operate("Polar alignment", move |s, e| s.polar_align(restart, 3, e))
+            }
+            Mount::Move { angle, speed } => {
+                let speed = SPEEDS[speed].1;
+                if let Some(s) = self.session() {
+                    s.run(None, "Move", move |scope, _| {
+                        scope.scope_speed_move(angle, speed, 1).map(|_| String::new())
+                    });
+                }
+            }
+        }
     }
 
     fn save_image(&mut self) {
@@ -1137,22 +1188,20 @@ impl App {
         ui.add_enabled_ui(idle, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Open arm").clicked() {
-                    self.operate("Open arm", |s, e| s.open_arm(e));
+                    self.mount(Mount::OpenArm);
                 }
                 if ui.button("Park").clicked() {
-                    self.operate("Park", |s, e| s.park(e));
+                    self.mount(Mount::Park);
                 }
                 let mut tracking = self.status.tracking.unwrap_or(false);
                 if ui.checkbox(&mut tracking, "Tracking").changed() {
-                    self.status.tracking = Some(tracking);
-                    self.quick("Tracking", "changed", move |s| {
-                        s.scope_set_track_state(tracking).map(drop)
-                    });
+                    self.mount(Mount::Track(tracking));
                 }
             });
             let mut held = None;
             ui.horizontal(|ui| {
                 egui::Grid::new("pad").spacing([4.0, 4.0]).show(ui, |ui| {
+                    style::move_buttons(ui);
                     let mut pad = |ui: &mut egui::Ui, text: &str, angle: i64| {
                         let b = egui::Button::new(text).min_size(egui::vec2(34.0, 28.0));
                         if ui.add(b).is_pointer_button_down_on() {
@@ -1179,11 +1228,11 @@ impl App {
             if self.status.eq_mode == Some(true) {
                 ui.horizontal(|ui| {
                     if ui.button("Polar align").clicked() {
-                        self.operate("Polar alignment", |s, e| s.polar_align(true, 3, e));
+                        self.mount(Mount::PolarAlign { restart: true });
                     }
                     let tip = "Measure again in place, after adjusting the tripod";
                     if ui.button("Re-measure").on_hover_text(tip).clicked() {
-                        self.operate("Polar alignment", |s, e| s.polar_align(false, 3, e));
+                        self.mount(Mount::PolarAlign { restart: false });
                     }
                 });
             }
@@ -2011,7 +2060,7 @@ impl App {
             let text = "Shown as a trend while stacking. Each time takes about 16 MB over Wi-Fi.";
             ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(14.0);
-            ui.checkbox(&mut phone.on, "Let phones on this network watch");
+            ui.checkbox(&mut phone.on, "Let phones on this network watch and move the mount");
             ui.add_space(6.0);
             if phone.on {
                 ui.label(format!("Open {}", phone.address));
@@ -2024,8 +2073,8 @@ impl App {
                     }
                 });
             }
-            let text = "They see the live view, the status and past stacks, and can stop the \
-                        telescope. The page is not encrypted: use it on your own network only.";
+            let text = "They also see past stacks, and can stop the telescope. The page is not \
+                        encrypted: use it on your own network only.";
             ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2320,7 +2369,10 @@ impl App {
                 block(ui);
                 match self.tab {
                     Tab::Files => self.files_tab(ui),
-                    Tab::Review => self.stacks.show(ui),
+                    Tab::Review => {
+                        let planned = self.planned_target();
+                        self.stacks.show(ui, planned.as_deref())
+                    }
                     _ => self.live_tab(ui),
                 }
             });
@@ -2689,13 +2741,17 @@ mod tests {
             }
         }
         b.frame(vec![]);
-        for text in ["Integration", "Star size", "Luminance", "0h 30m", "20 s", "80", "0%"] {
+        for text in ["Integration", "Star size", "Luminance", "00:30:00", "20 s", "80", "0%"] {
             assert!(b.find(text).is_some(), "{text}");
         }
+        assert!(b.find("M 42").is_some() && b.find("M 31").is_none(), "still running");
+        // In a plan, it may only be interrupted.
+        b.app.status.stage = None;
+        b.app.status.plan_state = Some("working".into());
+        assert!(b.find("M 31").is_none());
+        b.app.status.plan_state = None;
         assert!(b.find("M 31").unwrap().y < b.find("M 42").unwrap().y, "the newest first");
         // Written as soon as the stack is over.
-        b.app.status.stage = None;
-        b.frame(vec![]);
         let saved = Stacks::load(Some(&temp.0));
         let mut saved = saved.summary();
         saved.sort(); // both started in the same second
@@ -2807,7 +2863,7 @@ mod tests {
     fn phones_can_watch_once_allowed() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        let allow = "Let phones on this network watch";
+        let allow = "Let phones on this network watch and move the mount";
         let set = |b: &mut Bench, button: &str| {
             b.click("File");
             b.click("Preferences...");
@@ -2834,7 +2890,8 @@ mod tests {
         let phone = old.clone();
         let asked = std::thread::spawn(move || {
             let review = web::tests::get(port, "/review", Some(&phone));
-            (review, web::tests::stop(port, Some(&phone), true))
+            let post = |path, body| web::tests::post(port, path, body, Some(&phone), true);
+            (review, [post("/stop", ""), post("/mount", "park"), post("/mount", "move 90 1")])
         });
         while !asked.is_finished() {
             b.frame(vec![]);
@@ -2843,7 +2900,9 @@ mod tests {
         let ((status, review), stop) = asked.join().unwrap();
         let review: serde_json::Value = serde_json::from_slice(&review).unwrap();
         assert_eq!((status, &review["stacks"]), (200, &json!([])));
-        assert_eq!(stop, 409, "nothing to stop without a telescope");
+        assert_eq!(stop, [409; 3], "nothing to stop or move without a telescope");
+        assert!(b.app.operation.is_none());
+        assert_eq!(b.app.web_state()["mount"]["ready"], false);
 
         b.click("File");
         b.click("Preferences...");
@@ -3057,7 +3116,7 @@ mod tests {
                 b.app.status.eq_mode = Some(eq);
                 b.app.status.filter = Some(filter);
                 b.frame(vec![]);
-                let at = [name, shown[0], shown[1], "12 stacked, 1 dropped", "1h 20m"]
+                let at = [name, shown[0], shown[1], "12 stacked, 1 dropped", "01:20:00"]
                     .map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
                 assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0));
                 // Across the window, above the log.

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::night;
 use crate::store;
-use crate::style::{self, primary, DIM, GREEN, PANEL_TEXT};
+use crate::style::{self, primary, DIM, PANEL_TEXT};
 use crate::tracking::{legend, Trend};
 
 /// A restart of the app during a stack does not make it two, for this long.
@@ -152,17 +152,22 @@ impl Stacks {
         Ok(())
     }
 
-    /// For the web page: the stacks that have ended, the latest first. The plan
-    /// that is running may still go on with the one of its `planned` target.
-    pub fn completed(&self, planned: Option<&str>) -> Value {
+    /// The stacks that have ended, the latest first. The plan that is running
+    /// may still go on with the one of its `planned` target.
+    fn ended(&self, planned: Option<&str>) -> Vec<usize> {
         let ended = |&i: &usize| {
             let goes_on = self.current && i + 1 == self.list.len();
             let goes_on = goes_on && planned == Some(self.list[i].target.as_str());
             self.list[i].frames > 0 && !self.is_running(i) && !goes_on
         };
-        let stacks = (0..self.list.len()).rev().filter(ended).map(|i| {
+        (0..self.list.len()).rev().filter(ended).collect()
+    }
+
+    /// The same as in the table, for the web page.
+    pub fn completed(&self, planned: Option<&str>) -> Value {
+        let stacks = self.ended(planned).into_iter().map(|i| {
             let s = &self.list[i];
-            json!({"cells": s.cells(false), "trend": s.trend.for_web()})
+            json!({"cells": s.cells(), "trend": s.trend.for_web()})
         });
         json!({"titles": COLUMNS.map(|c| c.0), "stacks": stacks.collect::<Vec<_>>()})
     }
@@ -227,14 +232,14 @@ impl Stacks {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        let running = |i: usize| self.is_running(i);
-        let shown = (0..self.list.len()).rev().filter(|&i| self.list[i].frames > 0 || running(i));
-        let shown: Vec<_> = shown.collect();
+    /// A stack gets its row when it has ended. `planned` is the target of the plan
+    /// that is running.
+    pub fn show(&mut self, ui: &mut egui::Ui, planned: Option<&str>) {
+        let shown = self.ended(planned);
         if shown.is_empty() {
             ui.centered_and_justified(|ui| {
-                let text = "No stacks yet. Every stack that runs while Scopsy is connected is \
-                            added here.";
+                let text = "No completed stacks yet. Every stack that runs while Scopsy is \
+                            connected is added here when it ends.";
                 ui.label(RichText::new(text).color(DIM));
             });
             return;
@@ -263,7 +268,7 @@ impl Stacks {
             shown.len(),
             |ui, rows| {
                 for &i in &shown[rows] {
-                    if self.list[i].row(ui, running(i)) {
+                    if self.list[i].row(ui) {
                         remove = Some(self.list[i].file.clone());
                     }
                 }
@@ -279,10 +284,10 @@ impl Stack {
     }
 
     /// The second line of a cell is less important.
-    fn cells(&self, running: bool) -> [(String, String); COLUMNS.len()] {
+    fn cells(&self) -> [(String, String); COLUMNS.len()] {
         let or_dash = |v: Option<String>| (v.unwrap_or("-".into()), String::new());
         let start = night::local(self.started);
-        let until = if running { "now".into() } else { night::clock(self.ended) };
+        let until = night::clock(self.ended);
         let position = self.ra.zip(self.dec).map(|(ra, dec)| {
             let minutes = (ra * 60.0).round() as i64;
             format!("{:02}h {:02}m, {dec:+.1}°", minutes / 60 % 24, minutes % 60)
@@ -301,14 +306,13 @@ impl Stack {
     }
 
     /// Returns whether to delete it.
-    fn row(&self, ui: &mut egui::Ui, running: bool) -> bool {
+    fn row(&self, ui: &mut egui::Ui) -> bool {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let mut x = rect.left() + 8.0;
         let top = rect.top() + 30.0;
-        for ((text, more), (_, width)) in self.cells(running).into_iter().zip(COLUMNS) {
-            let second = if running && x < rect.left() + 9.0 { GREEN } else { DIM };
+        for ((text, more), (_, width)) in self.cells().into_iter().zip(COLUMNS) {
             for (text, y, size, color) in
-                [(text, top, 14.0, PANEL_TEXT), (more, top + 19.0, 12.0, second)]
+                [(text, top, 14.0, PANEL_TEXT), (more, top + 19.0, 12.0, DIM)]
             {
                 let cell = Rect::from_min_size(pos2(x, y), vec2(width - 8.0, 18.0));
                 let text = RichText::new(text).size(size).color(color);
@@ -326,9 +330,8 @@ impl Stack {
         );
         let remove = ui
             .allocate_new_ui(egui::UiBuilder::new().max_rect(button), |ui| {
-                ui.add_enabled(!running, egui::Button::new("✖").min_size(button.size()))
+                ui.add(egui::Button::new("✖").min_size(button.size()))
                     .on_hover_text("Delete this stack from the list")
-                    .on_disabled_hover_text("It is still running")
                     .clicked()
             })
             .inner;
@@ -379,10 +382,10 @@ impl Stack {
     }
 }
 
-/// The exposure of all frames together.
+/// The exposure of all frames together, as hh:mm:ss.
 pub fn integration(frames: i64, exposure_ms: f64) -> String {
-    let minutes = (frames as f64 * exposure_ms / 60_000.0) as u64;
-    format!("{}h {:02}m", minutes / 60, minutes % 60)
+    let seconds = (frames as f64 * exposure_ms / 1000.0).round() as u64;
+    format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }
 
 #[cfg(test)]
@@ -518,10 +521,12 @@ pub mod tests {
         let mut now = status("M 42", Some(180));
         (now.target_ra, now.target_dec, now.dropped_frames) = (Some(5.588), Some(-5.39), Some(2));
         s.see(T, &now, None);
-        let cells = s.list[0].cells(true);
-        assert!(cells[0].1.ends_with(" - now"), "{cells:?}");
+        let cells = s.list[0].cells();
+        assert!(cells[0].1.ends_with(&format!(" - {}", night::clock(T))), "{cells:?}");
+        assert_eq!(integration(3, 2_000.0), "00:00:06");
+        assert_eq!(integration(6001, 60_000.0), "100:01:00");
         assert_eq!(cells[1], ("M 42".into(), "05h 35m, -5.4°".into()));
         assert_eq!(cells[2], ("180".into(), "2 dropped".into()));
-        assert_eq!([3, 4, 5, 6].map(|i| cells[i].0.as_str()), ["1h 00m", "20 s", "80", "-"]);
+        assert_eq!([3, 4, 5, 6].map(|i| cells[i].0.as_str()), ["01:00:00", "20 s", "80", "-"]);
     }
 }

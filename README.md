@@ -44,20 +44,22 @@ The pencil renames the current one.
 **Review** lists every stack that ran while Scopsy was connected, the newest first, with
 its frames, exposure, gain and filter, and the trend of star size and luminance. Each is a
 JSON file in `Scopsy/Stacks` in your home folder. **✖** deletes a stack from the list, after
-asking; the images on the telescope are kept.
+asking; the images on the telescope are kept. A stack is added when it completes or is stopped.
 
 ## Watching from a phone
 
-Switch on **File / Preferences... / Let phones on this network watch**, open the address
+Switch on **File / Preferences... / Let phones on this network watch and move the
+mount**, open the address
 shown there in the phone's browser, and enter the PIN. The page has these tabs:
 
-- **Control** is empty for now.
+- **Mount** has the same controls as the window of the mount. Hold an arrow to move: the
+  telescope stops within about a second after you let go, or if the phone loses the network.
 - **Live** shows the latest preview image, and below it the trend.
 - **Status** shows the readings, the details and the log.
 - **Review** lists the stacks that have ended. It is updated when you open it.
 
 **Stop**, next to the tabs, does the same as **STOP** in the window, without asking. Anyone
-with the PIN can press it. The page cannot control anything else.
+with the PIN can stop the telescope and move its mount, but nothing else.
 
 - The computer has to stay on, with Scopsy running. Windows may ask to let Scopsy through
   its firewall the first time: allow it on private networks.

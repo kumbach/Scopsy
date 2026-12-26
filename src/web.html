@@ -59,6 +59,23 @@
   .legend { margin: 0 0 10px; }
   .legend i { display: inline-block; width: 16px; height: 3px; margin: 0 6px 3px 0; vertical-align: middle; }
   .legend span { margin-right: 14px; }
+  fieldset { border: 0; margin: 0; padding: 0; min-width: 0; text-align: center; }
+  fieldset:disabled { opacity: .45; }
+  .row { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; margin: 14px 0; }
+  .row button { min-height: 44px; padding: 0 16px; font-size: 15px; background: #3c3c3c; color: #d2d2d2; }
+  .row button[aria-pressed=true] { background: #1f5fb4; color: #fff; }
+  .row label { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 8px; }
+  .row input { width: 22px; height: 22px; accent-color: #2d7deb; }
+  /* A long press must neither scroll, select nor open a menu. */
+  #pad { display: grid; grid-template-columns: repeat(3, 84px); gap: 8px; justify-content: center; margin: 22px 0 0;
+         touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  #pad button { height: 76px; background: #d3323f; color: #fff; touch-action: none; }
+  #pad button:first-child { grid-column: 2; }
+  #pad button:nth-child(2) { grid-column: 1; }
+  #pad button.down { background: #f0606b; }
+  #pad svg { width: 34px; margin: auto; fill: currentColor; pointer-events: none; }
+  #mountnote { text-align: center; min-height: 1.4em; }
+  #mountnote.failed { color: #ff6e6e; }
   #log { font-size: 13px; padding: 8px 0; }
   #log span { color: #969696; margin-right: 8px; }
   a { color: #969696; }
@@ -80,7 +97,7 @@
 </form>
 <div id="app" hidden>
   <nav><div>
-    <button data-tab="control">Control</button>
+    <button data-tab="mount">Mount</button>
     <button data-tab="live">Live</button>
     <button data-tab="status">Status</button>
     <button data-tab="review">Review</button>
@@ -89,7 +106,22 @@
   <main>
     <div id="stopped" role="alert" hidden></div>
     <div id="warning" role="status" hidden></div>
-    <section id="control" hidden></section>
+    <section id="mount" hidden>
+      <fieldset id="controls" disabled>
+        <div class="row"><button data-mount="open">Open arm</button><button data-mount="park">Park</button>
+          <label><input id="tracking" type="checkbox"> Tracking</label></div>
+        <div id="pad">
+          <button data-angle="90" aria-label="Up"><svg viewBox="0 0 24 24"><path d="M12 5 21 19H3z"/></svg></button>
+          <button data-angle="180" aria-label="Left"><svg viewBox="0 0 24 24"><path d="M5 12 19 3v18z"/></svg></button>
+          <button data-angle="270" aria-label="Down"><svg viewBox="0 0 24 24"><path d="M12 19 3 5h18z"/></svg></button>
+          <button data-angle="0" aria-label="Right"><svg viewBox="0 0 24 24"><path d="M19 12 5 21V3z"/></svg></button>
+        </div>
+        <p class="dim">Hold to move</p>
+        <div class="row" id="speeds" role="group" aria-label="Speed"><button data-speed="0">Slow</button><button data-speed="1">Medium</button><button data-speed="2">Fast</button></div>
+        <div class="row" id="align" hidden><button data-mount="align">Polar align</button><button data-mount="measure">Re-measure</button></div>
+      </fieldset>
+      <p id="mountnote" role="status"></p>
+    </section>
     <section id="live" hidden>
     <div id="view"><img id="picture" alt="Live view" hidden><span id="none" class="dim">No image yet</span>
       <pre id="overlay" hidden></pre></div>
@@ -116,7 +148,7 @@
 </div>
 <script>
 const $ = id => document.getElementById(id);
-const TABS = ["control", "live", "status", "review"];
+const TABS = ["mount", "live", "status", "review"];
 let timer, failures = 0, shown = null, loading = false;
 // Until when the outcome of a stop is shown, and whether it was sent.
 let stopNote = 0, stopSent = false, stopping = false, reviews = 0;
@@ -159,7 +191,77 @@ function showPicture(p) {
   }
 }
 
+// The direction button that is held, and until when a problem is shown.
+let hold = null, speed = 1, mountNote = 0, asking = 0;
+
+// Each move lasts a second, so losing the connection stops the telescope too.
+async function mount(command, patience) {
+  asking++;
+  let problem = "";
+  try {
+    const r = await fetch("/mount", { method: "POST", headers: { "X-Scopsy": "1" }, body: command, signal: AbortSignal.timeout(patience) });
+    if (r.status === 401) poll();
+    if (!r.ok) problem = await r.text();
+  } catch (e) {
+    problem = "Scopsy did not answer";
+  }
+  asking--;
+  if (problem) {
+    mountNote = Date.now() + 5000;
+    $("mountnote").textContent = problem;
+    $("mountnote").className = "failed";
+  }
+  return !problem;
+}
+function release() {
+  if (hold) hold.classList.remove("down");
+  hold = null;
+}
+async function press(button) {
+  release();
+  // Another press of the same button is another one.
+  const mine = hold = button, turn = ++presses;
+  button.classList.add("down");
+  while (hold === mine && turn === presses) {
+    const next = Date.now() + 700;
+    const ok = await mount("move " + button.dataset.angle + " " + speed, 2500);
+    if (!ok && turn === presses) release();
+    await new Promise(done => setTimeout(done, Math.max(0, next - Date.now())));
+  }
+}
+let presses = 0;
+for (const b of document.querySelectorAll("[data-angle]")) {
+  b.onpointerdown = e => {
+    if (e.button) return;
+    b.setPointerCapture(e.pointerId);
+    press(b);
+  };
+  b.onpointerup = b.onpointercancel = b.onlostpointercapture = () => { if (hold === b) release(); };
+}
+$("pad").oncontextmenu = e => e.preventDefault();
+addEventListener("blur", release);
+document.addEventListener("visibilitychange", release);
+function setSpeed(n) {
+  speed = n;
+  for (const b of document.querySelectorAll("[data-speed]")) b.setAttribute("aria-pressed", +b.dataset.speed === n);
+}
+for (const b of document.querySelectorAll("[data-speed]")) b.onclick = () => setSpeed(+b.dataset.speed);
+setSpeed(speed);
+for (const b of document.querySelectorAll("[data-mount]")) b.onclick = () => mount(b.dataset.mount, 8000).then(poll);
+$("tracking").onchange = e => mount("track " + (e.target.checked ? "on" : "off"), 8000).then(poll);
+function showMount({ ready, tracking, eq }, progress) {
+  $("controls").disabled = !ready;
+  if (!ready) release();
+  if (!asking) $("tracking").checked = tracking;
+  $("align").hidden = !eq;
+  if (Date.now() > mountNote) {
+    $("mountnote").textContent = progress ?? "";
+    $("mountnote").className = "dim";
+  }
+}
+
 function openTab(name) {
+  release();
   for (const tab of TABS) $(tab).hidden = tab !== name;
   $("app").classList.toggle("fit", name === "live");
   for (const b of document.querySelectorAll("[data-tab]")) {
@@ -253,6 +355,7 @@ function noteStop(text, failed) {
   $("stopped").hidden = false;
 }
 $("stop").onclick = async () => {
+  release();
   if (stopping) return;
   stopping = true;
   noteStop("Stopping...");
@@ -286,6 +389,7 @@ function show({ age, picture, state: s }) {
     line.prepend(make("span", time));
     return line;
   }));
+  showMount(s.mount, s.progress);
   showTrend(s.trend);
   showPicture(picture);
   warn(age > 20 ? "Scopsy last updated these values " + ago(age) + "." : s.problem ?? "");
@@ -309,6 +413,8 @@ async function poll() {
     }
   } catch (e) {
     if (++failures > 1) {
+      $("controls").disabled = true;
+      release();
       $("app").hidden = false;
       warn("Cannot reach Scopsy. What you see may be out of date.");
     }

@@ -16,6 +16,13 @@ pub const BLUE: Color32 = Color32::from_rgb(45, 125, 235);
 pub const RED: Color32 = Color32::from_rgb(255, 110, 110);
 /// Around the capture button while the telescope is stacking.
 const CAPTURING: Color32 = Color32::from_rgb(235, 45, 45);
+/// The buttons that move the mount: normal, under the mouse, and pressed. The
+/// first and last as on the web page.
+const MOVE: [Color32; 3] = [
+    Color32::from_rgb(211, 50, 63),
+    Color32::from_rgb(226, 72, 84),
+    Color32::from_rgb(240, 96, 107),
+];
 pub const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 pub const DIM: Color32 = Color32::from_gray(150);
 
@@ -56,6 +63,15 @@ pub fn header(ui: &mut egui::Ui, text: &str, add_right: impl FnOnce(&mut egui::U
 pub fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE))
         .fill(Color32::from_rgb(30, 95, 185))
+}
+
+/// Make the buttons that follow in this `ui` red, for moving the mount.
+pub fn move_buttons(ui: &mut egui::Ui) {
+    let w = &mut ui.visuals_mut().widgets;
+    for (look, fill) in [&mut w.inactive, &mut w.hovered, &mut w.active].into_iter().zip(MOVE) {
+        look.weak_bg_fill = fill;
+        look.fg_stroke.color = Color32::WHITE;
+    }
 }
 
 /// An on/off switch with its state next to it. `None` if that is not known.
