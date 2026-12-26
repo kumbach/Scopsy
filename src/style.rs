@@ -16,6 +16,8 @@ pub const BLUE: Color32 = Color32::from_rgb(45, 125, 235);
 pub const RED: Color32 = Color32::from_rgb(255, 110, 110);
 /// Around the capture button while the telescope is stacking.
 const CAPTURING: Color32 = Color32::from_rgb(235, 45, 45);
+/// In the icon for going to a target.
+const ARROW: Color32 = Color32::from_rgb(90, 165, 255);
 /// The buttons that move the mount: normal, under the mouse, and pressed. The
 /// first and last as on the web page.
 const MOVE: [Color32; 3] = [
@@ -108,7 +110,7 @@ pub fn switch(ui: &mut egui::Ui, on: Option<bool>) -> egui::Response {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
-    /// Binoculars.
+    /// An arrow that flies to a star.
     Target,
     /// A picture within the corners of a frame.
     Fit,
@@ -127,7 +129,7 @@ pub enum Icon {
 
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     let name = match icon {
-        Icon::Target => "Select target",
+        Icon::Target => "Goto target",
         Icon::Fit => "Fit to view",
         Icon::Fill => "Fill the view",
         Icon::AutoFocus => "Autofocus",
@@ -160,19 +162,16 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         return response.on_hover_text(name);
     }
     if icon == Icon::Target {
-        let color = look.fg_stroke.color;
-        let hinge = egui::Rect::from_center_size(c + egui::vec2(0.0, -1.0), egui::vec2(6.0, 4.0));
-        p.rect_filled(hinge, 0.0, color);
-        for x in [-1.0, 1.0] {
-            // An eyepiece, the barrel widening from it, and the front lens.
-            let at = |out: f32, y: f32| c + egui::vec2(x * out, y);
-            let eyepiece = egui::Rect::from_two_pos(at(2.5, -9.0), at(6.5, -6.5));
-            p.rect_filled(eyepiece, 1.0, color);
-            let barrel = vec![at(2.0, -5.5), at(7.0, -5.5), at(9.8, 4.0), at(1.2, 4.0)];
-            p.add(egui::Shape::convex_polygon(barrel, color, egui::Stroke::NONE));
-            p.circle_filled(at(5.5, 4.5), 4.5, color);
-            p.circle_filled(at(5.5, 4.5), 2.6, look.weak_bg_fill);
-        }
+        let shape = |points: &[(f32, f32)], color| {
+            let points = points.iter().map(|&(x, y)| c + egui::vec2(x, y)).collect();
+            p.add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+        };
+        // The rays up and down, and the ones to the sides.
+        shape(&[(5.0, -11.5), (7.0, -4.0), (5.0, 3.5), (3.0, -4.0)], AMBER);
+        shape(&[(-2.5, -4.0), (5.0, -6.0), (12.5, -4.0), (5.0, -2.0)], AMBER);
+        // The shaft and the head.
+        shape(&[(-9.8, 8.2), (-4.1, 2.5), (-2.5, 4.1), (-8.2, 9.8)], ARROW);
+        shape(&[(1.0, 0.0), (-5.9, 1.4), (-0.4, 6.9)], ARROW);
         return response.on_hover_text(name);
     }
     if let Icon::Capture { running } = icon {

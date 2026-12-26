@@ -25,6 +25,16 @@ pub struct Object {
     exact: bool,
 }
 
+impl Object {
+    /// Designation and name, such as `M 31 - Andromeda Galaxy`.
+    pub fn title(&self) -> String {
+        match &self.name {
+            Some(name) if *name != self.designation => format!("{} - {name}", self.designation),
+            _ => self.designation.clone(),
+        }
+    }
+}
+
 /// The file, or why it cannot be used.
 pub struct Catalog(Result<Connection, String>);
 

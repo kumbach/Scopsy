@@ -184,6 +184,11 @@ fn saved_target(v: &Value) -> Option<(&str, f64, f64)> {
 /// The properties of a target that have a place of their own in [`Target`].
 const PROPERTIES: [&str; 7] = ["name", "ra", "dec", "notes", "color", "lp_filter", "exposure_s"];
 
+/// The designation in the name of a target, for where there is little room.
+fn short(name: &str) -> &str {
+    name.split_once(" - ").map_or(name, |(designation, _)| designation)
+}
+
 /// Only for targets that are best with the LP filter. Plans start with it.
 const BEST_FILTER: &str = "best_filter";
 
@@ -970,10 +975,11 @@ impl Tonight {
         }
         if let Some(o) = chosen {
             self.name.clear();
-            let same = |t: &Target| t.name.eq_ignore_ascii_case(&o.designation);
+            // Also if it was added by another of its names.
+            let same = |t: &Target| short(&t.name).eq_ignore_ascii_case(&o.designation);
             match self.targets.iter().position(same) {
                 Some(i) => self.selected = Some(i),
-                None => self.add(o.designation, o.ra, o.dec, o.lp_filter),
+                None => self.add(o.title(), o.ra, o.dec, o.lp_filter),
             }
         }
         ui.add_space(10.0);
@@ -1035,7 +1041,11 @@ impl Tonight {
             paint.text(pos2(x, bottom), Align2::RIGHT_BOTTOM, when, small.clone(), grey);
         }
         let names = paint.with_clip_rect(rect.with_max_x(rect.right() - 60.0));
-        names.text(pos2(rect.left() + 30.0, top), Align2::LEFT_TOP, &t.name, big, white);
+        let mut name = egui::text::LayoutJob::simple_singleline(t.name.clone(), big, white);
+        name.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 90.0);
+        let name = ui.fonts(|f| f.layout_job(name));
+        let cut = name.elided;
+        names.galley(pos2(rect.left() + 30.0, top), name, white);
         names.text(pos2(rect.left() + 30.0, bottom), Align2::LEFT_BOTTOM, note, small, grey);
 
         if r.clicked() {
@@ -1051,7 +1061,7 @@ impl Tonight {
                 paint.with_clip_rect(tag).text(
                     tag.left_center() + vec2(8.0, 0.0),
                     Align2::LEFT_CENTER,
-                    &t.name,
+                    short(&t.name),
                     FontId::proportional(13.0),
                     Color32::from_gray(16),
                 );
@@ -1071,8 +1081,10 @@ impl Tonight {
                 remove = true;
             }
         });
-        if !t.notes.is_empty() && !r.context_menu_opened() {
-            r.on_hover_text(&t.notes);
+        let more = [cut.then_some(&t.name), Some(&t.notes).filter(|n| !n.is_empty())];
+        let more: Vec<_> = more.into_iter().flatten().map(String::as_str).collect();
+        if !more.is_empty() && !r.context_menu_opened() {
+            r.on_hover_text(more.join("\n"));
         }
         if edit {
             self.edit_target(i);
@@ -1241,7 +1253,7 @@ impl Tonight {
                 None => (2.5, 1.0),
             };
             let color = COLORS[self.targets[i].color];
-            labels.push((top(&line), &self.targets[i].name, color));
+            labels.push((top(&line), short(&self.targets[i].name), color));
             paint.add(egui::Shape::line(line, Stroke::new(width, color.gamma_multiply(strength))));
         }
         labels.push((top(&moon), "Moon", AMBER));
@@ -1318,7 +1330,7 @@ impl Tonight {
             all.with_clip_rect(rect.shrink2(vec2(4.0, 0.0)).intersect(ui.clip_rect())).text(
                 rect.left_center() + vec2(8.0, 0.0),
                 Align2::LEFT_CENTER,
-                format!("{}, {}", t.name, duration(b.end - b.start)),
+                format!("{}, {}", short(&t.name), duration(b.end - b.start)),
                 FontId::proportional(13.0),
                 Color32::from_gray(16),
             );
@@ -1374,7 +1386,11 @@ impl Tonight {
                 ui.end_row();
                 for (i, b) in self.blocks.iter().enumerate() {
                     let (t, track) = (&mut self.targets[b.target], &self.tracks[b.target]);
-                    ui.label(RichText::new(&t.name).color(COLORS[t.color]).strong());
+                    ui.vertical(|ui| {
+                        ui.set_max_width(column);
+                        let name = RichText::new(&t.name).color(COLORS[t.color]).strong();
+                        ui.add(egui::Label::new(name).wrap());
+                    });
                     ui.label(format!("{} to {}", clock(b.start), clock(b.end)));
                     let (lo, hi) = track.range(b);
                     let text = format!("{lo:.0}° to {hi:.0}°");
@@ -1834,7 +1850,14 @@ mod tests {
         b.tonight.name = "bode".into();
         b.click("M 81Bode's Galaxy");
         let names: Vec<_> = b.tonight.targets.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["M 31", "M 81", "M 1"], "M 81 was there already");
+        assert_eq!(names, ["M 31", "M 81", "M 1 - Crab Nebula"], "M 81 was there already");
+        b.tonight.name = "M 1".into();
+        b.click("Add");
+        assert_eq!((b.tonight.targets.len(), b.tonight.selected), (3, Some(2)));
+        b.tonight.name = "NGC 70".into(); // has no name
+        b.click("Add");
+        assert_eq!(b.tonight.targets.pop().unwrap().name, "NGC 70");
+        b.tonight.selected = Some(1);
         assert_eq!((b.tonight.selected, b.tonight.name.as_str()), (Some(1), ""));
         // Its best filter is where every plan starts.
         assert!(b.tonight.targets[2].lp_filter && !b.tonight.targets[1].lp_filter);

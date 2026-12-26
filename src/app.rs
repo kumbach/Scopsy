@@ -999,7 +999,7 @@ impl App {
             return;
         }
         let (mut go, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, egui::vec2(400.0, 388.0), "Select Target", |ui| {
+        style::dialog(ctx, below_menu, egui::vec2(400.0, 388.0), "Goto Target", |ui| {
             self.target_fields(ui);
             ui.add_space(6.0);
             let filled = !self.ra.trim().is_empty() && !self.dec.trim().is_empty();
