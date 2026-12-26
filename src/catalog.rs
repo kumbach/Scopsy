@@ -51,6 +51,8 @@ impl Catalog {
     /// have an index, and there are not many names.
     pub fn search(&self, text: &str) -> Result<Vec<Object>, String> {
         let db = self.0.as_ref().map_err(Clone::clone)?;
+        // The title of an object is found by its designation.
+        let text = text.split_once(" - ").map_or(text, |(designation, _)| designation);
         let mut found = Vec::new();
         find(db, text, &mut found).map_err(|e| format!("Could not search {FILE}: {e}"))?;
         // Stable, so that the order stays the same otherwise.
@@ -232,6 +234,10 @@ pub mod tests {
         }
     }
 
+    fn found_title(c: &Catalog, text: &str) -> String {
+        only(&c.search(text).unwrap()).unwrap().title()
+    }
+
     #[test]
     fn leaves_the_choice_if_there_is_one() {
         let c = catalog();
@@ -246,6 +252,9 @@ pub mod tests {
         for nothing in ["", "  ", "%", "no such object", "M 0", "'; --"] {
             assert!(c.search(nothing).unwrap().is_empty(), "{nothing:?}");
         }
+        let title = found_title(&c, "M 31");
+        assert_eq!(title, "M 31 - Andromeda Galaxy");
+        assert_eq!(found_title(&c, &title), title);
         let missing = Catalog::open(Path::new("no/such/file"));
         assert!(missing.search("M 31").unwrap_err().contains("missing"));
     }

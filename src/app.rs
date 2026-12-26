@@ -19,7 +19,7 @@ use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
 use crate::live::{lock, Live, Picture};
 use crate::review::{self, Stacks};
-use crate::search::Search;
+use crate::search::{self, Search};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::sky;
 use crate::store;
@@ -999,7 +999,7 @@ impl App {
             return;
         }
         let (mut go, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, egui::vec2(400.0, 388.0), "Goto Target", |ui| {
+        style::dialog(ctx, below_menu, egui::vec2(400.0, 398.0), "Goto Target", |ui| {
             self.target_fields(ui);
             ui.add_space(6.0);
             let filled = !self.ra.trim().is_empty() && !self.dec.trim().is_empty();
@@ -1026,11 +1026,7 @@ impl App {
 
     fn target_fields(&mut self, ui: &mut egui::Ui) {
         let mut chosen = None;
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut self.target)
-                .desired_width(f32::INFINITY)
-                .hint_text("Designation or name"),
-        );
+        let r = search::field(ui, &mut self.target, f32::INFINITY);
         if r.changed() {
             // Never slew to the previous target's position.
             self.ra.clear();
@@ -1044,7 +1040,7 @@ impl App {
         chosen = self.search.list(ui, 132.0).or(chosen);
         ui.add_space(6.0);
         if let Some(o) = chosen {
-            self.target = o.designation;
+            self.target = o.title();
             self.ra = sky::format_ra(o.ra);
             self.dec = sky::format_dec(o.dec);
             self.lp_filter = o.lp_filter;
@@ -2703,9 +2699,13 @@ mod tests {
         b.app.lp_filter = false;
         b.app.target = "eagle neb".into();
         b.click("M 16Eagle Nebula");
-        assert_eq!((b.app.target.as_str(), b.app.lp_filter), ("M 16", true));
+        assert_eq!((b.app.target.as_str(), b.app.lp_filter), ("M 16 - Eagle Nebula", true));
         let (ra, dec) = sky::parse_target(&b.app.ra, &b.app.dec).unwrap();
         assert!((ra - 18.31).abs() < 0.02 && (dec + 13.8).abs() < 0.1, "{ra} {dec}");
+        assert!(b.find("Not in the catalog").is_none(), "its title is found, too");
+        b.click("✖");
+        assert!(b.app.target.is_empty() && b.app.ra.is_empty() && b.app.dec.is_empty());
+        assert!(b.find("✖").is_none());
         b.app.target = "no such thing".into();
         assert!(b.find("Not in the catalog").is_some());
         b.click("File");

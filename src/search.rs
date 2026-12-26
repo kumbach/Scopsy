@@ -1,7 +1,7 @@
 //! What was typed to find an object, and the list of matches below it.
 
 use eframe::egui::text::{LayoutJob, TextWrapping};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, RichText, Sense, TextFormat};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, TextFormat};
 
 use crate::catalog::{self, Catalog, Object};
 use crate::style::{AMBER, DIM, PANEL_TEXT};
@@ -60,6 +60,35 @@ impl Search {
         });
         chosen
     }
+}
+
+/// The field to type in, with a button in it to clear it.
+pub fn field(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Response {
+    let margin = egui::Margin { left: 8.0, right: 28.0, top: 7.0, bottom: 7.0 };
+    let edit = egui::TextEdit::singleline(text).desired_width(width).margin(margin);
+    let mut r = ui.add(edit.hint_text("Designation or name"));
+    if text.is_empty() {
+        return r;
+    }
+    // The response is without the margin. As far from the edge as the text is.
+    let edge = r.rect.right() + margin.right;
+    let place = Rect::from_center_size(pos2(edge - 13.0, r.rect.center().y), vec2(20.0, 20.0));
+    let clear = ui
+        .interact(place, r.id.with("clear"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Clear");
+    clear.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Clear")
+    });
+    let color = if clear.hovered() || clear.has_focus() { Color32::WHITE } else { DIM };
+    let font = FontId::proportional(13.0);
+    ui.painter().text(place.center(), Align2::CENTER_CENTER, "✖", font, color);
+    if clear.clicked() {
+        text.clear();
+        r.mark_changed();
+        r.request_focus();
+    }
+    r
 }
 
 /// Designation, name, and the best filter.

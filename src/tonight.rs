@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::app::EXPOSURES;
 use crate::catalog::Catalog;
 use crate::night::{self, clock, duration, Block, Grip, Night, Target, Track};
-use crate::search::Search;
+use crate::search::{self, Search};
 use crate::sky::{self, Site};
 use crate::store;
 use crate::style::{self, primary, AMBER, DIM};
@@ -954,12 +954,7 @@ impl Tonight {
         let mut chosen = None;
         ui.label(RichText::new("Add a target").strong());
         ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.name)
-                    .desired_width(170.0)
-                    .margin(vec2(8.0, 7.0))
-                    .hint_text("Designation or name"),
-            );
+            let r = search::field(ui, &mut self.name, 170.0);
             self.search.update(app.catalog, &self.name);
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let only = self.search.only();
@@ -1845,6 +1840,13 @@ mod tests {
         b.tonight.name = "rosette".into();
         b.click("Add");
         assert_eq!(b.tonight.targets.len(), 2, "there is more than one");
+        let (clear, add) = (b.find("✖"), b.find("Add"));
+        assert!(
+            (35.0..50.0).contains(&(add.x - clear.x)),
+            "at the end of the field: {clear} {add}"
+        );
+        b.click("✖");
+        assert!(b.tonight.name.is_empty());
         b.tonight.name = "Crab Nebula".into();
         b.click("Add");
         b.tonight.name = "bode".into();

@@ -35,7 +35,7 @@ another terminal and connect to `127.0.0.1`.
 press Enter if there is only one it can be. That also sets the filter that is usually best:
 **LP** for emission and planetary nebulae and supernova remnants, **IR-cut** for the rest.
 
-In **Plan**, a target is named after both, such as `M 31 - Andromeda Galaxy`. The telescope
+The target is named after both, such as `M 31 - Andromeda Galaxy`. The telescope
 uses that name for the folder of its images.
 
 This works without the internet. The almost 95,000 objects are in `catalog.sqlite`, which
