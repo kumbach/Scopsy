@@ -867,6 +867,12 @@ impl Files {
             let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
             p.image(texture.id(), at, uv, Color32::WHITE);
         }
+        if last > 0 && view.index == 0 {
+            end_bar(&p, rect.left_center() + vec2(END_BAR.x / 2.0, 0.0), "Beginning");
+        }
+        if last > 0 && view.index == last {
+            end_bar(&p, rect.right_center() - vec2(END_BAR.x / 2.0, 0.0), "End");
+        }
         let corner = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(80.0, 26.0));
         let layout = egui::Layout::left_to_right(egui::Align::Center);
         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(corner).layout(layout));
@@ -1047,6 +1053,18 @@ impl Files {
             self.thumbnails.retain(|_, t| loading(t) || t.1 == now);
         }
     }
+}
+
+/// The size of the bars that mark the first and the last image.
+const END_BAR: egui::Vec2 = vec2(28.0, 200.0);
+
+/// A bar at the edge of the view, with its text from the bottom to the top.
+fn end_bar(p: &egui::Painter, center: egui::Pos2, text: &str) {
+    p.rect_filled(Rect::from_center_size(center, END_BAR), 0.0, Color32::from_gray(70));
+    let text = p.layout_no_wrap(text.into(), FontId::proportional(15.0), PANEL_TEXT);
+    let at = center + vec2(-text.size().y, text.size().x) / 2.0;
+    let text = egui::epaint::TextShape::new(at, text, PANEL_TEXT);
+    p.add(text.with_angle(-std::f32::consts::FRAC_PI_2));
 }
 
 #[cfg(test)]
@@ -1475,6 +1493,59 @@ mod tests {
         }
         frame(&ctx, &mut files, vec![key(egui::Key::Escape)]);
         assert!(files.viewing.is_none());
+    }
+
+    #[test]
+    fn bars_mark_the_first_and_the_last_image() {
+        let ctx = egui::Context::default();
+        let mut files = Files::default();
+        files.folders_loaded(folders());
+        files.shown = Shown::Images("M 42".into());
+        let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 600.0)));
+        let input = egui::RawInput { screen_rect, ..Default::default() };
+        // The bars, and the view that they are in.
+        let mut bars = |count: usize, index: usize| {
+            let list = (0..count).map(|i| RemoteFile { name: format!("{i}.fit"), size: 1 });
+            files.files_loaded("M 42", list.collect());
+            files.viewing = Some(Viewing::new(index, false));
+            let mut shapes = Vec::new();
+            for _ in 0..2 {
+                let out = ctx.run(input.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        files.show(ui, None, true, false);
+                    });
+                });
+                shapes = out.shapes;
+            }
+            let rects = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some(r),
+                _ => None,
+            });
+            let view = rects.clone().find(|r| r.fill == IMAGE_BG).unwrap().rect;
+            let bars: Vec<Rect> = rects.map(|r| r.rect).filter(|r| r.size() == END_BAR).collect();
+            let texts = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.angle != 0.0 => Some(t),
+                _ => None,
+            });
+            let mut names = Vec::new();
+            for t in texts {
+                // Turned to the left, it goes up from its position.
+                let size = t.galley.size();
+                let turned =
+                    Rect::from_min_max(t.pos - vec2(0.0, size.x), t.pos + vec2(size.y, 0.0));
+                assert!(bars.iter().any(|b| b.contains_rect(turned)), "{turned:?}");
+                names.push(t.galley.text().to_owned());
+            }
+            (view, bars, names.concat())
+        };
+        let (view, first, name) = bars(3, 0);
+        assert_eq!((first.len(), name.as_str()), (1, "Beginning"));
+        assert_eq!(first[0].left_center(), view.left_center());
+        let (view, end, name) = bars(3, 2);
+        assert_eq!((end.len(), name.as_str()), (1, "End"));
+        assert_eq!(end[0].right_center(), view.right_center());
+        assert!(bars(3, 1).1.is_empty(), "in the middle");
+        assert!(bars(1, 0).1.is_empty(), "the only one");
     }
 
     #[test]

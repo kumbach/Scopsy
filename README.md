@@ -137,7 +137,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - **Captures** shows the folders on the telescope as a tree, and thumbnails of the images in them, oldest first. Only
   the thumbnails in sight are fetched, a few at a time. Double-click one for the full size: the wheel
   zooms, dragging moves the image, a double-click fits it, the two buttons fit it or fill the view as in **Live View**, the arrow keys step to the next, Space
-  selects it, R (reject) selects it and K (keep) unselects it and both go on to the next, and Esc goes back. Tick images to download them, or to delete them from the
+  selects it, R (reject) selects it and K (keep) unselects it and both go on to the next, and Esc goes back. A bar at the edge of the view marks the first image (**Beginning**) and the last (**End**). Tick images to download them, or to delete them from the
   telescope for good. To tick several at once, highlight them with a click, Ctrl or Shift, and press Space
   or click the box of one of them. The arrow keys move the highlight, and extend it
   with Shift. Page Up and Page Down scroll the thumbnails by a page, Ctrl+Home and Ctrl+End go to
