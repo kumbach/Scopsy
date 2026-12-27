@@ -941,7 +941,10 @@ impl Tonight {
         let mut chosen = None;
         ui.label(RichText::new("Add a target").strong());
         ui.horizontal(|ui| {
-            let r = search::field(ui, &mut self.name, 170.0);
+            // What the button leaves, without the margins of the field. Any wider, and
+            // the panel would grow and leave a gap beside it.
+            let width = ui.available_width() - 46.0 - ui.spacing().item_spacing.x - 36.0;
+            let r = search::field(ui, &mut self.name, width);
             self.search.update(app.catalog, &self.name);
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let only = self.search.only();
@@ -1642,6 +1645,18 @@ mod tests {
         let cross = b.find("✖"); // the first row
         b.drag(cross, cross);
         assert_eq!(b.tonight.blocks.iter().map(|b| b.target).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn nothing_is_wider_than_the_target_panel() {
+        let mut b = Bench::new();
+        for name in ["", "M 4"] {
+            b.tonight.name = name.into();
+            b.frame(vec![]);
+            b.frame(vec![]);
+            let panel = egui::containers::panel::PanelState::load(&b.ctx, "targets".into());
+            assert_eq!(panel.unwrap().rect.width(), 270.0, "{name:?}");
+        }
     }
 
     #[test]

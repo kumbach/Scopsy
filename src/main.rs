@@ -45,12 +45,11 @@ fn main() -> eframe::Result<()> {
     if let Err(e) = store::adopt_settings(&old_settings, &settings) {
         eprintln!("could not copy the earlier settings: {e}");
     }
-    let title_bar = std::fs::read_to_string(&settings).map_or(true, |s| app::has_title_bar(&s));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 850.0])
             .with_min_inner_size([1000.0, 600.0])
-            .with_decorations(title_bar)
+            .with_decorations(false) // the menu bar stands in for the title bar
             .with_icon(app_icon()),
         persistence_path: Some(settings),
         ..Default::default()

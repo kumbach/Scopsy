@@ -761,7 +761,8 @@ impl Files {
     }
 
     /// One image in full size. The wheel zooms, dragging moves it. `space` is
-    /// whether that key was pressed, which selects it or not.
+    /// whether that key was pressed, which selects it or not. R selects it and K
+    /// does not, and both go on to the next.
     fn large_image(
         &mut self,
         ui: &mut egui::Ui,
@@ -777,6 +778,16 @@ impl Files {
         header(ui, &file.name, |_| {});
         let (mut back, mut step) = (false, 0);
         let last = files.len() - 1;
+        // Not while a dialog is open above this. Holding a key judges only one image.
+        let pressed = |ui: &egui::Ui, wanted: egui::Key| {
+            ui.is_enabled()
+                && ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                            if *key == wanted && modifiers.is_none())
+                    })
+                })
+        };
         ui.horizontal(|ui| {
             back = ui.button("Back").on_hover_text("Esc").clicked();
             ui.add_space(12.0);
@@ -796,6 +807,17 @@ impl Files {
                     true => self.marked.insert(file.name.clone()),
                     false => self.marked.remove(&file.name),
                 };
+            }
+            ui.add_space(12.0);
+            let reject =
+                ui.small_button("R - Reject").on_hover_text("Select it and go to the next");
+            let keep = ui.small_button("K - Keep").on_hover_text("Unselect it and go to the next");
+            if reject.clicked() || pressed(ui, egui::Key::R) {
+                self.marked.insert(file.name.clone());
+                step = 1;
+            } else if keep.clicked() || pressed(ui, egui::Key::K) {
+                self.marked.remove(&file.name);
+                step = 1;
             }
         });
         // Not while a dialog is open above this.
@@ -1453,6 +1475,44 @@ mod tests {
         }
         frame(&ctx, &mut files, vec![key(egui::Key::Escape)]);
         assert!(files.viewing.is_none());
+    }
+
+    #[test]
+    fn r_and_k_judge_the_large_image_and_go_on() {
+        let ctx = egui::Context::default();
+        let mut files = Files::default();
+        files.folders_loaded(folders());
+        files.shown = Shown::Images("M 42".into());
+        let list = ["a.fit", "b.fit", "c.fit"];
+        let list = list.map(|name| RemoteFile { name: name.into(), size: 1 }).to_vec();
+        files.files_loaded("M 42", list);
+        files.viewing = Some(Viewing::new(0, false));
+        files.marked.insert("b.fit".into());
+        let mut press = |key, held: bool, modifiers| {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false, // egui finds out by itself
+                modifiers,
+            };
+            if !held {
+                frame(&ctx, &mut files, vec![event(false)]);
+            }
+            frame(&ctx, &mut files, vec![event(true)]);
+            let mut marked: Vec<_> = files.marked.iter().map(|n| n[..1].to_string()).collect();
+            marked.sort();
+            (files.viewing.as_ref().unwrap().index, marked.concat())
+        };
+        let none = egui::Modifiers::NONE;
+        assert_eq!(press(egui::Key::R, false, none), (1, "ab".into()));
+        assert_eq!(press(egui::Key::R, true, none), (1, "ab".into()), "held down");
+        assert_eq!(press(egui::Key::K, false, egui::Modifiers::CTRL), (1, "ab".into()));
+        assert_eq!(press(egui::Key::K, false, none), (2, "a".into()));
+        // The last one stays, and R does not undo itself.
+        assert_eq!(press(egui::Key::R, false, none), (2, "ac".into()));
+        assert_eq!(press(egui::Key::R, false, none), (2, "ac".into()));
+        assert_eq!(press(egui::Key::K, false, none), (2, "a".into()));
     }
 
     #[test]

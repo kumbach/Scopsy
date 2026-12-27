@@ -127,7 +127,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - Closing the app or losing Wi-Fi does not stop a running stack.
 - **☰ / Theme** colours the whole window **Red** or **Green**, to keep your eyes used to the dark.
   Things that differ only in colour, such as the lines of the trend, then look alike.
-- **☰ / Theme / Title Bar** hides the title bar of the window. Its buttons then move to the menu bar.
+- The window has no title bar: its buttons are in the menu bar.
   Drag the free part of the menu bar to move the window, and double-click it to maximize.
 - **☰ / Seestar / Restart...** restarts the telescope's computer, after asking. It ends whatever
   is running. Give the telescope a minute afterwards before starting a plan.
@@ -137,7 +137,7 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - **Captures** shows the folders on the telescope as a tree, and thumbnails of the images in them, oldest first. Only
   the thumbnails in sight are fetched, a few at a time. Double-click one for the full size: the wheel
   zooms, dragging moves the image, a double-click fits it, the two buttons fit it or fill the view as in **Live View**, the arrow keys step to the next, Space
-  selects it and Esc goes back. Tick images to download them, or to delete them from the
+  selects it, R (reject) selects it and K (keep) unselects it and both go on to the next, and Esc goes back. Tick images to download them, or to delete them from the
   telescope for good. To tick several at once, highlight them with a click, Ctrl or Shift, and press Space
   or click the box of one of them. The arrow keys move the highlight, and extend it
   with Shift. Page Up and Page Down scroll the thumbnails by a page, Ctrl+Home and Ctrl+End go to

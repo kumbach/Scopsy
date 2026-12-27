@@ -50,7 +50,7 @@ impl View {
 
     pub fn name(self) -> &'static str {
         match self {
-            View::Normal => "Normal",
+            View::Normal => "Scopsy",
             View::Red => "Red",
             View::Green => "Green",
         }

@@ -168,8 +168,6 @@ pub struct App {
     /// The same log on disk. `None` without the app's folder.
     log_file: Option<LogFile>,
     show_log: bool,
-    /// That of Windows, above the menu bar.
-    title_bar: bool,
     view: View,
 
     target: String,
@@ -270,7 +268,6 @@ impl App {
             log_file: folder.as_deref().map(LogFile::new),
             message: None,
             show_log: saved("show_log").is_none_or(|v| v != "false"),
-            title_bar: saved("title_bar").is_none_or(|v| v != "false"),
             view: View::from_name(&saved("view").unwrap_or_default()),
             target: String::new(),
             ra: String::new(),
@@ -1017,12 +1014,6 @@ fn window_buttons(ctx: &egui::Context) {
             }
         });
     });
-}
-
-/// From the file with the settings, before there is a window: to take the title bar
-/// away later would make the window a little larger with every start.
-pub fn has_title_bar(settings: &str) -> bool {
-    !settings.lines().any(|l| l.trim().trim_end_matches(',') == r#""title_bar": "false""#)
 }
 
 /// Which edge or corner of the window this is, if any.
@@ -1941,11 +1932,6 @@ impl App {
                     self.set_view(view);
                 }
             }
-            ui.separator();
-            if ui.checkbox(&mut self.title_bar, "Title Bar").clicked() {
-                ui.close_menu();
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(self.title_bar));
-            }
         });
         ui.separator();
         if ui.button("Preferences...").clicked() {
@@ -2097,10 +2083,8 @@ impl App {
             }
             // On every screen, so that it can always be reached.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.title_bar {
-                    // Well apart from STOP.
-                    ui.add_space(3.0 * style::WINDOW_BUTTON.x + 16.0);
-                }
+                // For the buttons of the window, well apart from STOP.
+                ui.add_space(3.0 * style::WINDOW_BUTTON.x + 16.0);
                 let text = RichText::new("STOP").size(16.0).strong().color(Color32::WHITE);
                 let button = egui::Button::new(text)
                     .fill(Color32::from_rgb(170, 40, 40))
@@ -2120,11 +2104,8 @@ impl App {
         });
     }
 
-    /// The free part of the menu bar stands in for a hidden title bar.
+    /// The free part of the menu bar stands in for the title bar, which the window does not have.
     fn move_window(&self, ui: &mut egui::Ui) {
-        if self.title_bar {
-            return;
-        }
         let free = ui.available_rect_before_wrap();
         let free = ui.interact(free, ui.id().with("move"), Sense::click_and_drag());
         if free.double_clicked() {
@@ -2135,10 +2116,10 @@ impl App {
         }
     }
 
-    /// Without the title bar, the window has no border to change its size either.
+    /// Without a title bar, the window has no border to change its size either.
     fn resize_window(&self, ctx: &egui::Context) {
         let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
-        if self.title_bar || maximized {
+        if maximized {
             return;
         }
         let (at, pressed, down) = ctx
@@ -2509,7 +2490,6 @@ impl eframe::App for App {
         storage.set_string("save_dir", save_dir.unwrap_or_default());
         storage.set_string("view", self.view.name().into());
         storage.set_string("show_log", self.show_log.to_string());
-        storage.set_string("title_bar", self.title_bar.to_string());
         storage.set_string("star_minutes", self.star_minutes.to_string());
         storage.set_string("web", self.web_on.to_string());
         storage.set_string("web_access", self.access.settings());
@@ -2612,9 +2592,7 @@ impl App {
         let busy = self.capturing() || self.plan_running();
         let actions = self.files.delete_dialog(ctx, below_menu, busy);
         self.files_actions(actions);
-        if !self.title_bar {
-            window_buttons(ctx);
-        }
+        window_buttons(ctx);
         self.resize_window(ctx);
         // After everything has been drawn.
         self.view.apply(ctx, tonight::drag_layer());
@@ -2980,7 +2958,7 @@ mod tests {
             seen
         };
         for (name, expected) in
-            [("Red", [true, false, false]), ("Green", [false, true, false]), ("Normal", [true; 3])]
+            [("Red", [true, false, false]), ("Green", [false, true, false]), ("Scopsy", [true; 3])]
         {
             b.menu(&["Theme", name]);
             assert_eq!(b.app.view.name(), name);
@@ -3174,7 +3152,6 @@ mod tests {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.frame(vec![]);
-        let stop = b.find("STOP").unwrap().x;
         let click = |b: &mut Bench, x: f32, maximized: bool| {
             let pos = pos2(x, 20.0);
             let button = |pressed| Input::PointerButton {
@@ -3197,13 +3174,7 @@ mod tests {
             asked
         };
         let (minimize, size, close) = (1285.0, 1331.0, 1377.0);
-        for x in [minimize, size, close] {
-            assert_eq!(click(&mut b, x, false), [], "Windows has its own");
-        }
-        b.app.title_bar = false;
-        b.frame(vec![]);
-        b.frame(vec![]);
-        assert!(b.find("STOP").unwrap().x < stop - 130.0, "makes room");
+        assert!(b.find("STOP").unwrap().x < minimize - 60.0, "makes room");
         // Also while a dialog has the menu bar disabled.
         for dialog in [false, true] {
             if dialog {
@@ -3217,8 +3188,7 @@ mod tests {
     }
 
     #[test]
-    fn the_title_bar_can_be_hidden() {
-        use eframe::App as _;
+    fn the_window_moves_and_resizes_without_a_title_bar() {
         use egui::ViewportCommand as Command;
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
@@ -3246,13 +3216,6 @@ mod tests {
         b.frame(vec![]); // sets the title
         let (free, corner) = (pos2(800.0, 20.0), pos2(1398.0, 848.0));
         let inside = pos2(700.0, 60.0);
-        assert_eq!(drag(&mut b, free, inside), []);
-        assert_eq!(drag(&mut b, corner, inside), []);
-        b.menu(&["Theme"]);
-        let toggle = b.find("Title Bar").unwrap();
-        assert_eq!(drag(&mut b, toggle, toggle), [Command::Decorations(false)]);
-        assert!(!b.app.title_bar);
-        b.frame(vec![]);
         assert_eq!(drag(&mut b, free, inside), [Command::StartDrag]);
         let resize = Command::BeginResize(ResizeDirection::SouthEast);
         assert_eq!(drag(&mut b, corner, inside), [resize]);
@@ -3260,11 +3223,6 @@ mod tests {
         let plan = b.find("Plan").unwrap();
         assert_eq!(drag(&mut b, plan, inside), []);
 
-        let mut settings = Settings::default();
-        b.app.save(&mut settings);
-        assert!(!App::new(&b.ctx, Some(&settings), None).title_bar);
-        assert!(!has_title_bar("{\r\n    \"title_bar\": \"false\",\r\n}"));
-        assert!(has_title_bar("{\n    \"title_bar\": \"true\",\n}") && has_title_bar(""));
         let window = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 600.0));
         for (x, y, expected) in [
             (500.0, 1.0, Some(ResizeDirection::North)),
