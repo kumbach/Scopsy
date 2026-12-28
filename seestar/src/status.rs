@@ -60,6 +60,8 @@ pub struct Status {
     pub gain: Option<f64>,
     pub stacked_frames: Option<i64>,
     pub dropped_frames: Option<i64>,
+    /// Instead of the two above during a continuous capture, which only saves them.
+    pub saved_frames: Option<i64>,
     pub focus_position: Option<i64>,
     /// `"working"` while an observation plan runs. A finished or cancelled
     /// plan stays loaded, with another state.
@@ -217,6 +219,7 @@ impl Seestar {
             gain,
             stacked_frames: stack["stacked_frame"].as_i64(),
             dropped_frames: stack["dropped_frame"].as_i64(),
+            saved_frames: stack["cont_capt_frame"].as_i64(),
             focus_position: app["FocuserMove"]["position"].as_i64(),
             plan_state: text(&app["ViewPlan"]["state"]),
             plate_solve_state: text(&solve["state"]),

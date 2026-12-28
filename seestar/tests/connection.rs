@@ -85,6 +85,32 @@ fn a_read_is_retried_after_a_drop_but_a_slew_is_not() {
 }
 
 #[test]
+fn continuous_capture_is_checked_after_setting_it() {
+    // Whether the telescope takes the setting, and whether it was on before.
+    for (takes, before, expected) in [
+        (true, false, vec![json!({"stack": {"cont_capt": true}})]),
+        (true, true, vec![]),
+        (false, false, vec![json!({"stack": {"cont_capt": true}})]),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        let mut on = before;
+        let scope = connect(serve(vec![Box::new(move |s, msg| {
+            if msg["method"] == "set_setting" {
+                on |= takes;
+                tx.send(msg["params"].clone()).unwrap();
+            }
+            let result = json!({"stack": {"dbe": true, "cont_capt": on}});
+            say(s, json!({"id": msg["id"], "code": 0, "result": result}));
+            true
+        })]));
+        assert_eq!(scope.set_continuous_capture(true).is_ok(), takes);
+        let mut sent: Vec<Value> = rx.try_iter().collect();
+        sent.iter_mut().for_each(|p| drop(p.as_object_mut().unwrap().remove("verify")));
+        assert_eq!(sent, expected);
+    }
+}
+
+#[test]
 fn replies_out_of_order_reach_the_right_caller() {
     let mut held: Option<Value> = None;
     let scope = connect(serve(vec![Box::new(move |s, msg| {

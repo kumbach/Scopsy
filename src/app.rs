@@ -189,6 +189,11 @@ pub struct App {
     mount_window: bool,
 
     exposure_s: Option<u32>,
+    /// The choice in the capture dialog, which is sent on starting. `None` if the
+    /// telescope does not have it.
+    continuous: Option<bool>,
+    /// How many frames a continuous capture takes, as typed. Empty for no limit.
+    capture_frames: String,
     heater: Option<bool>,
     /// When the user last switched it. A status from just before that must not
     /// switch it back.
@@ -286,6 +291,8 @@ impl App {
             focus_window: false,
             mount_window: false,
             exposure_s: None,
+            continuous: None,
+            capture_frames: String::new(),
             heater: None,
             heater_set: None,
             weather: Reports::default(),
@@ -550,6 +557,7 @@ impl App {
         self.files = Files::default();
         self.download = None;
         self.exposure_s = None;
+        self.continuous = None;
         self.stack_asked = None;
         self.camera_asked = None;
         self.measuring.restart();
@@ -559,6 +567,7 @@ impl App {
     fn connected(&mut self, id: u64, ready: Ready) {
         let ip = ready.scope.ip();
         self.exposure_s = ready.exposure_s;
+        self.continuous = ready.continuous;
         self.heater = ready.heater;
         self.heater_set = None;
         self.pattern = ready.debayer_pattern;
@@ -826,8 +835,32 @@ impl App {
         };
         let lp = self.lp_filter;
         self.reset_live();
+        self.stopped = Default::default();
+        let (stopped, continuous) = (self.stopped.clone(), self.continuous);
+        let (frames, limit) = self.limit_wanted();
         self.operate(&format!("Go to {name}"), move |s, on_event| {
-            s.goto_target(&name, ra, dec, lp, on_event)
+            // Of an earlier capture.
+            *lock(&limit) = None;
+            // Before going there: the telescope may start capturing when it arrives.
+            if let Some(on) = continuous {
+                s.set_continuous_capture(on)?;
+            }
+            if stopped.load(Ordering::Acquire) {
+                return Err(Error::Protocol("stopped".into()));
+            }
+            *lock(&limit) = frames;
+            let result = s.goto_target(&name, ra, dec, lp, on_event).and_then(|outcome| {
+                if continuous == Some(true) && outcome.is_complete() {
+                    session::capture_on_arrival(s, &stopped)?;
+                }
+                Ok(outcome)
+            });
+            // Not if only the answer is lost: it may capture all the same.
+            let refused = matches!(&result, Err(Error::Command { .. } | Error::Protocol(_)));
+            if refused || result.as_ref().is_ok_and(|o| !o.is_complete()) {
+                *lock(&limit) = None;
+            }
+            result
         });
     }
 
@@ -862,6 +895,9 @@ impl App {
     fn stop(&mut self) {
         self.stop_pressed = Some(Instant::now());
         self.stopped.store(true, Ordering::Release);
+        if let Some(s) = self.session() {
+            *lock(&s.limit) = None;
+        }
         self.stack_asked = None;
         self.camera_asked = None;
         let was = self.operation.take().map(|o| o.name);
@@ -1098,8 +1134,13 @@ impl App {
             return;
         }
         let (mut go, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-        style::dialog(ctx, below_menu, egui::vec2(400.0, 398.0), "Goto Target", |ui| {
+        let continuous = self.continuous == Some(true);
+        let height = if continuous { 488.0 } else { 460.0 };
+        style::dialog(ctx, below_menu, egui::vec2(400.0, height), "Goto Target", |ui| {
             self.target_fields(ui);
+            ui.add_space(6.0);
+            let online = self.session().is_some() && !self.reconnecting;
+            ui.add_enabled_ui(online && !self.capturing(), |ui| self.capture_fields(ui));
             ui.add_space(6.0);
             let filled = !self.ra.trim().is_empty() && !self.dec.trim().is_empty();
             let problem = sky::parse_target(&self.ra, &self.dec).err().filter(|_| filled);
@@ -1108,8 +1149,9 @@ impl App {
             ui.add_space(6.0);
             let ready = filled && problem.is_none() && self.idle() && !self.reconnecting;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = if continuous { "Go and capture" } else { "Go to target" };
                 go = ui
-                    .add_enabled(ready, primary("Go to target"))
+                    .add_enabled(ready, primary(text))
                     .on_disabled_hover_text("Needs coordinates, and nothing else running")
                     .clicked();
                 close |= ui.button("Close").clicked();
@@ -1202,15 +1244,20 @@ impl App {
         }
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut start = false;
-        style::dialog(ctx, below_menu, egui::vec2(340.0, 128.0), "Capture", |ui| {
+        let height = if self.continuous == Some(true) { 184.0 } else { 156.0 };
+        style::dialog(ctx, below_menu, egui::vec2(340.0, height), "Capture", |ui| {
             let ready = self.session().is_some() && !self.reconnecting;
             let idle = ready && self.idle();
             let viewing = self.status.running_stage() == Some("ContinuousExposure");
             ui.add_enabled_ui(ready && !self.capturing(), |ui| self.capture_fields(ui));
             ui.add_space(16.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = match self.continuous {
+                    Some(true) => "Start capture",
+                    _ => "Start stacking",
+                };
                 start = ui
-                    .add_enabled(viewing && idle, primary("Start stacking"))
+                    .add_enabled(viewing && idle, primary(text))
                     .on_disabled_hover_text("Go to a target or start the camera first")
                     .clicked();
                 if ui
@@ -1225,7 +1272,30 @@ impl App {
         });
         if start {
             self.stack_asked = Some(Instant::now());
-            self.quick(STACKING, "started", |s| s.iscope_start_stack(true).map(drop));
+            let continuous = self.continuous;
+            let done = match continuous {
+                Some(true) => "started continuous capture: every exposure is saved, none stacked",
+                _ => "started",
+            };
+            if continuous == Some(true) {
+                self.reset_live(); // there will be no new stack to show, only exposures
+            }
+            let (frames, limit) = self.limit_wanted();
+            self.quick(STACKING, done, move |s| {
+                // Of an earlier capture.
+                *lock(&limit) = None;
+                // Rather not start than lose the exposures that would be rejected.
+                if let Some(on) = continuous {
+                    s.set_continuous_capture(on)?;
+                }
+                // Before starting, in case only the answer to that is lost.
+                *lock(&limit) = frames;
+                let started = s.iscope_start_stack(true).map(drop);
+                if let Err(seestar::Error::Command { .. }) = started {
+                    *lock(&limit) = None;
+                }
+                started
+            });
         }
         if start || close {
             self.capture_dialog = false;
@@ -1260,6 +1330,59 @@ impl App {
                 },
             );
         });
+        let tip = "Saves every exposure, also those that would be rejected, and stacks none of \
+                   them. That leaves less time between exposures. The telescope keeps this \
+                   setting and shares it with the phone app.";
+        let mut on = self.continuous.unwrap_or(false);
+        let r = ui
+            .add_enabled(
+                self.continuous.is_some(),
+                egui::Checkbox::new(&mut on, "Continuous capture"),
+            )
+            .on_hover_text(tip)
+            .on_disabled_hover_text(match self.session().is_some() {
+                true if self.continuous.is_none() => "This telescope does not have it",
+                _ => tip,
+            });
+        if r.changed() {
+            self.continuous = Some(on);
+        }
+        if on {
+            ui.horizontal(|ui| {
+                ui.label("Frames");
+                let edit = egui::TextEdit::singleline(&mut self.capture_frames);
+                let tip = "The capture stops after this many. Scopsy has to stay open and \
+                           connected for that. Empty: it goes on until you stop it.";
+                if ui
+                    .add(edit.desired_width(70.0).hint_text("no limit"))
+                    .on_hover_text(tip)
+                    .changed()
+                {
+                    self.capture_frames.retain(|c| c.is_ascii_digit());
+                    self.capture_frames.truncate(5);
+                }
+                let total = self.frames_wanted().zip(self.exposure_s);
+                let text = match total {
+                    Some((n, s)) => {
+                        format!("Integration {}", review::integration(n, f64::from(s) * 1000.0))
+                    }
+                    None => "Until you stop it".into(),
+                };
+                ui.label(RichText::new(text).color(DIM));
+            });
+        }
+    }
+
+    /// The limit for the next capture, and where to put it.
+    fn limit_wanted(&self) -> (Option<session::FrameLimit>, session::SharedLimit) {
+        let frames = self.frames_wanted().filter(|_| self.continuous == Some(true));
+        let limit = self.session().map(|s| s.limit.clone()).unwrap_or_default();
+        (frames.map(session::FrameLimit::new), limit)
+    }
+
+    /// The number typed in the capture dialog. `None` for no limit.
+    fn frames_wanted(&self) -> Option<i64> {
+        self.capture_frames.parse().ok().filter(|n| *n > 0)
     }
 
     fn mount_controls(&mut self, ui: &mut egui::Ui) {
@@ -1413,6 +1536,7 @@ impl App {
         let Link::Online(_) = self.link else { return None };
         Some(match (self.status.running_stage(), self.status.parked) {
             (Some("ContinuousExposure"), _) => "Live view".into(),
+            (Some("Stack"), _) if self.status.saved_frames.is_some() => "Continuous capture".into(),
             (Some("Stack"), _) => "Stacking".into(),
             (Some("AutoGoto"), _) => "Going to target".into(),
             (Some(other), _) => other.into(),
@@ -1558,16 +1682,23 @@ impl App {
 
     fn frames(&self) -> Option<String> {
         let s = &self.status;
+        if let (None, Some(n)) = (s.stacked_frames, s.saved_frames) {
+            let limit = self.session().and_then(|s| *lock(&s.limit));
+            return Some(match limit.filter(|_| self.stacking()) {
+                Some(limit) => format!("{n} of {} saved", limit.frames),
+                None => format!("{n} saved"),
+            });
+        }
         s.stacked_frames.map(|n| match s.dropped_frames {
             Some(d) if d > 0 => format!("{n} stacked, {d} dropped"),
             _ => format!("{n} stacked"),
         })
     }
 
-    /// The exposure of all stacked frames together.
+    /// The exposure of all stacked or saved frames together.
     fn integration(&self) -> Option<String> {
         let s = &self.status;
-        let (frames, ms) = s.stacked_frames.zip(s.exposure_ms)?;
+        let (frames, ms) = s.stacked_frames.or(s.saved_frames).zip(s.exposure_ms)?;
         Some(review::integration(frames, ms))
     }
 
@@ -2399,6 +2530,9 @@ impl App {
                 "Stop the current capture?",
                 match (self.plan_running(), self.frames()) {
                     (true, _) => "This also ends the plan that is running.".into(),
+                    (_, Some(frames)) if self.status.saved_frames.is_some() => {
+                        format!("This ends the continuous capture, with {frames}.")
+                    }
                     (_, Some(frames)) => {
                         format!("This ends the stack, with {frames}. It cannot be continued.")
                     }
@@ -3044,11 +3178,27 @@ mod tests {
         b.app.status.stage = None;
         b.app.capture_dialog = true;
         b.frame(vec![]);
-        for text in ["Capture", "Exposure", "Start stacking", "Start camera"] {
+        for text in ["Capture", "Exposure", "Continuous capture", "Start stacking", "Start camera"]
+        {
             assert!(b.find(text).is_some(), "{text}");
         }
         b.click("Start stacking");
         assert!(b.app.capture_dialog && b.app.stack_asked.is_none(), "not without a telescope");
+        assert!(b.find("no limit").is_none(), "only if continuous");
+        (b.app.continuous, b.app.exposure_s) = (Some(true), Some(60));
+        for (typed, text) in [
+            ("", "Until you stop it"),
+            ("0", "Until you stop it"),
+            ("90", "Integration 01:30:00"),
+            ("6001", "Integration 100:01:00"),
+        ] {
+            b.app.capture_frames = typed.into();
+            b.frame(vec![]);
+            assert!(b.find(text).is_some(), "{typed:?}");
+        }
+        (b.app.continuous, b.app.exposure_s) = (None, None);
+        b.app.capture_frames.clear();
+        b.frame(vec![]);
         b.click("Close");
         assert!(!b.app.capture_dialog && b.find("Start stacking").is_none());
 
@@ -3076,9 +3226,19 @@ mod tests {
         b.app.target_dialog = true;
         b.frame(vec![]);
         let problem = sky::parse_target("5.5", "-95").unwrap_err();
-        for text in ["RA", "Dec", "Filter", "IR-cut", IR_CUT_TIP, problem] {
+        for text in ["RA", "Dec", "Filter", "IR-cut", IR_CUT_TIP, problem, "Continuous capture"] {
             assert!(b.find(text).is_some(), "{text}");
         }
+        (b.app.continuous, b.app.exposure_s) = (Some(true), Some(60));
+        b.app.capture_frames = "90".into();
+        b.frame(vec![]);
+        for text in ["Integration 01:30:00", "Go and capture"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        let y = |b: &mut Bench, text| b.find(text).unwrap().y;
+        let height = y(&mut b, "Go and capture") - y(&mut b, "Goto Target");
+        assert!(height < 500.0, "too high for the smallest window: {height}");
+        (b.app.continuous, b.app.exposure_s) = (None, None);
         b.app.lp_filter = true;
         b.frame(vec![]);
         assert!(b.find("LP").is_some() && b.find(LP_TIP).is_some());
@@ -3711,6 +3871,57 @@ mod tests {
             }
             assert_eq!(b.app.stacking(), runs);
         }
+        // The choice is sent on starting, in both directions.
+        let scope = b.app.session().unwrap().scope.clone();
+        for (on, start) in [(true, "Start capture"), (false, "Start stacking")] {
+            b.wait("the live view", |a| {
+                a.idle() && a.status.running_stage() == Some("ContinuousExposure")
+            });
+            b.drag(icon, icon);
+            b.click("Continuous capture");
+            assert_eq!(b.app.continuous, Some(on));
+            assert_eq!(scope.continuous_capture().unwrap(), Some(!on), "not yet");
+            if on {
+                b.click("no limit");
+                b.frame(vec![Input::Text("2x".into())]);
+                b.frame(vec![]);
+                assert_eq!(b.app.capture_frames, "2", "only digits");
+            }
+            b.click(start);
+            b.wait("stacking", |a| a.stacking());
+            assert_eq!(scope.continuous_capture().unwrap(), Some(on));
+            b.wait("two frames", |a| a.integration().is_some_and(|i| i.as_str() > "00:00:20"));
+            let kind = if on { " saved" } else { " stacked" };
+            assert!(b.app.frames().unwrap().ends_with(kind), "{:?}", b.app.frames());
+            if !on {
+                scope.iscope_stop_view(Some("Stack")).unwrap();
+            }
+            b.wait("the end", |a| !a.capturing()); // by itself if it has a limit
+            let said = "Continuous capture: finished, all 2 frames are saved";
+            assert!(b.app.log.iter().any(|l| l.2 == said));
+        }
+        // Straight from the dialog for the target, whether the telescope starts it or not.
+        for by_itself in [false, true] {
+            b.wait("the live view", |a| a.idle());
+            scope.set_setting(serde_json::json!({"stack_after_goto": by_itself})).unwrap();
+            let icon = b.target_icon();
+            b.drag(icon, icon);
+            if !by_itself {
+                b.click("Continuous capture");
+            }
+            b.click("Go and capture");
+            b.wait("the capture", |a| a.operation.is_none() && a.stacking());
+            assert_eq!(scope.continuous_capture().unwrap(), Some(true));
+            let done = b.app.log.iter().filter(|l| l.2 == "Go to Test: done").count();
+            assert_eq!(done, if by_itself { 3 } else { 2 }, "without an error");
+            if by_itself {
+                b.click("STOP");
+                assert!(lock(&b.app.session().unwrap().limit).is_none());
+            }
+            b.wait("the end", |a| !a.capturing());
+        }
+        scope.set_setting(serde_json::json!({"stack_after_goto": false})).unwrap();
+        scope.set_continuous_capture(false).unwrap();
         b.app.session().unwrap().scope.clone().park(|_| {}).unwrap();
         b.wait("the arm", |a| a.status.parked == Some(true));
     }

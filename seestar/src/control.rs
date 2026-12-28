@@ -207,6 +207,26 @@ impl Seestar {
         Ok(self.get_setting()?["exp_ms"]["stack_l"].as_i64())
     }
 
+    /// Whether continuous capture is on. `None` if the telescope does not have it.
+    pub fn continuous_capture(&self) -> Result<Option<bool>> {
+        Ok(self.get_setting()?["stack"]["cont_capt"].as_bool())
+    }
+
+    /// With continuous capture, "stacking" saves every exposure, also those that
+    /// would be rejected, and stacks none. The telescope keeps this, also for the
+    /// phone app. An error if it did not take it.
+    pub fn set_continuous_capture(&self, on: bool) -> Result<()> {
+        if self.continuous_capture()? == Some(on) {
+            return Ok(());
+        }
+        // Only this one, as the phone app does it.
+        self.set_setting(json!({"stack": {"cont_capt": on}}))?;
+        match self.continuous_capture()? {
+            Some(now) if now == on => Ok(()),
+            now => Err(Error::Protocol(format!("continuous capture is {now:?}, not {on}"))),
+        }
+    }
+
     pub fn set_filter(&self, filter: Filter) -> Result<()> {
         self.set_wheel_position(filter as u8).map(drop)
     }

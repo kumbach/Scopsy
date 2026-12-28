@@ -44,6 +44,8 @@ struct Stack {
     dec: Option<f64>,
     frames: i64,
     dropped: i64,
+    /// The frames were only saved, not stacked.
+    continuous: bool,
     exposure_ms: Option<f64>,
     /// Only kept in the file, not shown.
     gain: Option<f64>,
@@ -113,9 +115,11 @@ impl Stacks {
     /// focusing, does not make it another one. Returns whether it is new.
     pub fn see(&mut self, now: i64, status: &Status, filter: Option<String>) -> bool {
         let target = status.target_name.clone().unwrap_or_default();
-        let frames = status.stacked_frames;
+        let frames = status.stacked_frames.or(status.saved_frames);
+        let continuous = status.stacked_frames.is_none() && status.saved_frames.is_some();
         let same = self.list.last().is_some_and(|s| {
-            let goes_on = s.target == target && frames.is_none_or(|n| n >= s.frames);
+            let goes_on = s.target == target
+                && frames.is_none_or(|n| n >= s.frames && continuous == s.continuous);
             goes_on && (self.current || now - s.ended < RESUME)
         });
         // After connecting, the count tells whether this is the one from before.
@@ -129,7 +133,7 @@ impl Stacks {
             });
             let file = format!("{} {target}", night::local(now).format("%Y-%m-%d %H.%M.%S"));
             let file = store::file_stem(&file);
-            self.list.push(Stack { started: now, target, file, ..Default::default() });
+            self.list.push(Stack { started: now, target, file, continuous, ..Default::default() });
         }
         (self.current, self.running) = (true, true);
         let Some(s) = self.list.last_mut() else { return false };
@@ -397,10 +401,11 @@ impl Stack {
         });
         let target = if self.target.is_empty() { "-" } else { &self.target };
         let dropped = (self.dropped > 0).then(|| format!("{} dropped", self.dropped));
+        let more = if self.continuous { Some("not stacked".into()) } else { dropped };
         [
             (start.format("%d %b %Y").to_string(), format!("{} - {until}", start.format("%H:%M"))),
             (target.into(), position.unwrap_or_default()),
-            (self.frames.to_string(), dropped.unwrap_or_default()),
+            (self.frames.to_string(), more.unwrap_or_default()),
             or_dash(self.exposure_ms.map(|ms| integration(self.frames, ms))),
             or_dash(self.exposure_ms.map(|ms| format!("{} s", ms / 1000.0))),
             or_dash(self.filter.clone()),
@@ -489,6 +494,7 @@ impl Stack {
             "ended": night::local(self.ended).to_rfc3339(),
             "frames": self.frames,
             "dropped": self.dropped,
+            "continuous": self.continuous,
             "exposure_ms": self.exposure_ms,
             "gain": self.gain,
             "filter": self.filter,
@@ -509,6 +515,7 @@ impl Stack {
             dec: v["dec"].as_f64(),
             frames: v["frames"].as_i64()?,
             dropped: v["dropped"].as_i64().unwrap_or(0),
+            continuous: v["continuous"].as_bool().unwrap_or(false),
             exposure_ms: v["exposure_ms"].as_f64(),
             gain: v["gain"].as_f64(),
             filter: v["filter"].as_str().map(str::to_owned),
@@ -695,6 +702,22 @@ pub mod tests {
         assert_eq!(all["titles"].as_array().unwrap().len(), COLUMNS.len());
         assert!(all["stacks"][0]["trend"].is_null());
         assert_eq!(all["stacks"][1]["trend"]["points"], json!([[0, 0.0, 0.0, 0.0]]));
+    }
+
+    #[test]
+    fn a_continuous_capture_is_recorded_apart_from_a_stack() {
+        let saved = |n| Status { saved_frames: Some(n), ..status("M 42", None) };
+        let mut s = Stacks::default();
+        assert!(s.see(T, &status("M 42", Some(5)), None));
+        // Of the same target, and with more frames.
+        assert!(s.see(T + 60, &saved(6), None));
+        assert!(!s.see(T + 80, &saved(9), None));
+        assert_eq!(s.summary(), [("M 42", 5), ("M 42", 9)]);
+        let read = Stack::from_json("file", &s.list[1].to_json()).unwrap();
+        let cells = read.cells();
+        assert_eq!(cells[2], ("9".into(), "not stacked".into()));
+        assert_eq!(cells[3].0, "00:03:00");
+        assert!(s.see(T + 90, &status("M 42", Some(9)), None));
     }
 
     #[test]

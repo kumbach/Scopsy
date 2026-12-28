@@ -110,9 +110,15 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - **AF** on the image in **Live View** focuses automatically. **MF** opens a small window with
   the focus position and buttons to change it; it can stay open while you use the rest.
   The telescope button below them opens such a window with the controls of the mount.
-- The arrow and star below the name of the target select another one to go to.
+- The arrow and star below the name of the target select another one to go to. With **Continuous capture**
+  ticked there, the capture described below starts when the telescope has arrived.
 - The lowest button on the image opens **Capture**: exposure and **Start stacking**. It has
-  a red border while the telescope is stacking; press it then to stop.
+  a red border while the telescope is stacking; press it then to stop. **Continuous capture**
+  there saves every exposure, also those that would be rejected, but stacks none of them, so stack them
+  afterwards. The telescope keeps the setting and shares it with the phone app. It may apply to plans too:
+  to switch it off, start a capture without it.
+  Enter a number of **Frames** to end it after that many; the integration time they add up to is shown beside it.
+  Scopsy ends it, so it has to stay open and connected. One or two more frames may be saved with short exposures.
 - **☰ / Tele Camera / Save image...** saves the last image, also after the camera is off.
 - While the camera is off, the button in the middle of the view turns it on. **☰ / Tele Camera** turns it on
   and off too, but not off while the telescope is stacking or busy.

@@ -179,6 +179,7 @@ fn probe(scope: &Seestar) {
     line("status", scope.status().map(|s| (s.mode, s.state, s.parked, s.battery_percent)));
     line("exposure", scope.exposure_ms());
     line("dither", scope.dither());
+    line("continuous", scope.continuous_capture());
     line("folders", scope.list_folders().map(|f| f.len()));
     let events = scope.subscribe();
     std::thread::sleep(Duration::from_secs(6));

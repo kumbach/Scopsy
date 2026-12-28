@@ -46,6 +46,9 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 - While stacking, the image port sends only JPGs, of the stack and of single exposures.
   Byte 15 of the header is the id of the request, the only way to tell them apart.
   Raw exposures are only in the files under `<target>_sub`.
+- During a continuous capture (`stack.cont_capt`) the stage is `Stack` too, but `View.Stack` has
+  `cont_capt_frame` instead of `stacked_frame` and `dropped_frame`.
+- After a goto it may start stacking by itself (setting `stack_after_goto`), so `cont_capt` is set before.
 - A plan ignores `camera.exp_ms` of its targets and uses the general exposure setting, so
   that is set before the plan is sent.
 - `get_setting` also has `viewplan_gohome` (park) and `plan_target_af` (refocus). It is not known

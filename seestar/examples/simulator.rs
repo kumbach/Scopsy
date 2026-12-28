@@ -36,6 +36,10 @@ struct Scope {
     focus: i64,
     heater: bool,
     raw_images: bool,
+    /// Save every exposure and stack none.
+    continuous: bool,
+    /// Start stacking after going to a target, as a real one does. Off at first.
+    stack_after_goto: bool,
     /// The general settings to refocus and to park in plans.
     plan_options: [bool; 2],
     /// 0 dark, 1 IR cut, 2 light pollution.
@@ -175,10 +179,17 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
                 view = json!({"mode": "none", "state": "cancel", "stage": stage});
             }
             if let Some(stage) = s.stage {
+                let mut stack = json!({"Exposure": {"exp_ms": s.exposure_ms}});
+                match s.continuous {
+                    true => stack["cont_capt_frame"] = json!(s.stacked),
+                    false => {
+                        stack["stacked_frame"] = json!(s.stacked);
+                        stack["dropped_frame"] = json!(s.dropped);
+                    }
+                }
                 view = json!({"mode": "star", "state": "working", "stage": stage,
                               "lp_filter": s.lp, "gain": s.gain,
-                              "Stack": {"stacked_frame": s.stacked, "dropped_frame": s.dropped,
-                                        "Exposure": {"exp_ms": s.exposure_ms}}});
+                              "Stack": stack});
                 if let Some((name, ra, dec)) = &s.target {
                     view["target_name"] = json!(name);
                     view["target_ra_dec"] = json!([ra, dec]);
@@ -219,6 +230,8 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         "get_setting" => json!({
             "plan_target_af": s.plan_options[0], "viewplan_gohome": s.plan_options[1],
             "exp_ms": {"stack_l": s.exposure_ms}, "heater_enable": s.heater,
+            "stack_after_goto": s.stack_after_goto,
+            "stack": {"dbe": true, "star_correction": true, "cont_capt": s.continuous},
             "stack_dither": {"pix": 50, "interval": 5, "enable": true}}),
         "set_setting" => {
             if let Some(ms) = p["exp_ms"]["stack_l"].as_i64() {
@@ -226,6 +239,12 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             }
             if let Some(mode) = p["preview"]["image_transfer_mode"].as_str() {
                 s.raw_images = mode == "Raw";
+            }
+            if let Some(on) = p["stack_after_goto"].as_bool() {
+                s.stack_after_goto = on;
+            }
+            if let Some(on) = p["stack"]["cont_capt"].as_bool() {
+                s.continuous = on;
             }
             for (i, name) in ["plan_target_af", "viewplan_gohome"].into_iter().enumerate() {
                 if let Some(on) = p[name].as_bool() {
@@ -297,7 +316,10 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
                 }),
                 (300, ev("PlateSolve", "working"), |_| {}),
                 (1500, ev("PlateSolve", "complete"), |s| s.tracking = true),
-                (200, ev("AutoGoto", "complete"), |s| s.stage = Some("ContinuousExposure")),
+                (200, ev("AutoGoto", "complete"), |s| {
+                    // The frames are not counted then.
+                    s.stage = Some(if s.stack_after_goto { "Stack" } else { "ContinuousExposure" });
+                }),
             ]);
             json!(0)
         }
@@ -314,13 +336,17 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
                 if s.job != job {
                     return;
                 }
-                if s.stacked % 7 == 6 && s.dropped * 7 < s.stacked {
+                if !s.continuous && s.stacked % 7 == 6 && s.dropped * 7 < s.stacked {
                     s.dropped += 1;
                 } else {
                     s.stacked += 1;
                 }
-                let event = json!({"Event": "Stack", "state": "working",
-                    "stacked_frame": s.stacked, "dropped_frame": s.dropped, "lapse_ms": 1});
+                let event = match s.continuous {
+                    true => json!({"Event": "Stack", "state": "working",
+                        "cont_capt_frame": s.stacked, "lapse_ms": 1}),
+                    false => json!({"Event": "Stack", "state": "working",
+                        "stacked_frame": s.stacked, "dropped_frame": s.dropped, "lapse_ms": 1}),
+                };
                 drop(s);
                 emit(&clients, event);
             });

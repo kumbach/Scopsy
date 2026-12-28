@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use seestar::{Discovered, Folder, Notice, Options, RemoteFile, Seestar, SigningKey, Status};
@@ -16,6 +16,7 @@ use seestar::{Discovered, Folder, Notice, Options, RemoteFile, Seestar, SigningK
 use seestar::plan::Plan;
 use seestar::stars::{measure_exposure, Measurement};
 
+use crate::live::lock;
 use crate::sky::Site;
 use crate::weather::{self, Weather};
 
@@ -66,6 +67,8 @@ pub struct Ready {
     pub scope: Seestar,
     pub status: Status,
     pub exposure_s: Option<u32>,
+    /// Whether it saves every exposure instead of stacking, if it can.
+    pub continuous: Option<bool>,
     pub heater: Option<bool>,
     pub debayer_pattern: String,
 }
@@ -162,10 +165,103 @@ fn open(host: &str, key: &Path) -> seestar::Result<Ready> {
         host: host.into(),
         status: scope.status()?,
         exposure_s: setting["exp_ms"]["stack_l"].as_u64().map(|ms| (ms / 1000) as u32),
+        continuous: setting["stack"]["cont_capt"].as_bool(),
         heater: setting["heater_enable"].as_bool(),
         debayer_pattern: camera["camera"]["debayer_pattern"].as_str().unwrap_or("GR").into(),
         scope,
     })
+}
+
+/// Ends a continuous capture after a number of frames. Scopsy does it: the telescope
+/// goes on until it is told to stop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameLimit {
+    pub frames: i64,
+    /// The capture was seen running. Before that, a status may be from before it.
+    seen: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Wait,
+    Reached,
+    /// The capture has ended in another way, so the next one is not limited.
+    Over,
+}
+
+impl FrameLimit {
+    pub fn new(frames: i64) -> Self {
+        FrameLimit { frames, seen: false }
+    }
+
+    fn check(&mut self, status: &Status) -> Verdict {
+        match status.running_stage() {
+            Some("Stack") => {
+                self.seen = true;
+                match status.saved_frames.is_some_and(|n| n >= self.frames) {
+                    true => Verdict::Reached,
+                    false => Verdict::Wait,
+                }
+            }
+            None | Some("ContinuousExposure") if self.seen => Verdict::Over,
+            _ => Verdict::Wait,
+        }
+    }
+}
+
+pub type SharedLimit = Arc<Mutex<Option<FrameLimit>>>;
+
+/// Stop the capture if it has its frames. Returns what to tell the user.
+fn apply_limit(
+    scope: &Seestar,
+    limit: &SharedLimit,
+    status: &Status,
+) -> Option<Result<String, String>> {
+    let frames = {
+        let mut limit = lock(limit);
+        let l = limit.as_mut()?;
+        match l.check(status) {
+            Verdict::Wait => return None,
+            Verdict::Over => {
+                *limit = None;
+                return None;
+            }
+            Verdict::Reached => l.frames,
+        }
+    };
+    // If this fails, the next status tries again.
+    Some(match scope.iscope_stop_view(Some("Stack")) {
+        Ok(_) => {
+            *lock(limit) = None;
+            Ok(format!("finished, all {frames} frames are saved"))
+        }
+        Err(e) => Err(format!("could not stop after {frames} frames: {e}")),
+    })
+}
+
+/// After going to a target, make sure that the capture runs. The telescope may start
+/// it by itself (its setting `stack_after_goto`), a few seconds after it has arrived.
+pub fn capture_on_arrival(scope: &Seestar, stopped: &AtomicBool) -> seestar::Result<()> {
+    let by_itself = scope.get_setting()?["stack_after_goto"] != false;
+    let patience = Duration::from_secs(if by_itself { 15 } else { 0 });
+    let arrived = Instant::now();
+    loop {
+        let status = scope.status()?;
+        if stopped.load(Ordering::Acquire) {
+            return Err(seestar::Error::Protocol("stopped".into()));
+        }
+        match status.running_stage() {
+            Some("Stack") => return Ok(()),
+            Some("ContinuousExposure") if arrived.elapsed() >= patience => {
+                return scope.iscope_start_stack(true).map(drop);
+            }
+            _ if arrived.elapsed() > patience + Duration::from_secs(10) => {
+                let text = "it arrived, but the camera is off, so there is no capture";
+                return Err(seestar::Error::Protocol(text.into()));
+            }
+            _ => thread::sleep(Duration::from_secs(1)),
+        }
+    }
 }
 
 pub struct Session {
@@ -173,6 +269,8 @@ pub struct Session {
     pub scope: Seestar,
     out: Outbox,
     cancel_download: Arc<AtomicBool>,
+    /// Of the continuous capture that is running, if it has one.
+    pub limit: SharedLimit,
 }
 
 impl Drop for Session {
@@ -190,16 +288,24 @@ impl Session {
                 o.send(Msg::Notice(id, notice));
             }
         });
-        let (s, o) = (scope.clone(), out.clone());
+        let limit = SharedLimit::default();
+        let (s, o, l) = (scope.clone(), out.clone(), limit.clone());
+        // The limit is applied here because the window may not draw while minimized.
         thread::spawn(move || loop {
             match s.status() {
-                Ok(status) => o.send(Msg::Status(id, Box::new(status))),
+                Ok(status) => {
+                    if let Some(result) = apply_limit(&s, &l, &status) {
+                        let name = "Continuous capture".into();
+                        o.send(Msg::Done { session: id, op: None, name, result });
+                    }
+                    o.send(Msg::Status(id, Box::new(status)))
+                }
                 Err(seestar::Error::Closed) => return,
                 Err(_) => {} // reported through the connection notices
             }
             thread::sleep(Duration::from_secs(3));
         });
-        Session { id, scope, out, cancel_download: Default::default() }
+        Session { id, scope, out, cancel_download: Default::default(), limit }
     }
 
     /// Run a command in the background and report how it went.
@@ -255,7 +361,13 @@ impl Session {
                 scope.set_plan_options(refocus, park)?;
             }
             scope.set_view_plan(&plan)?;
-            Ok("sent, the telescope starts it now".into())
+            let sent = "sent, the telescope starts it now";
+            Ok(match scope.continuous_capture() {
+                Ok(Some(true)) => {
+                    format!("{sent}. Continuous capture is on, so it may not stack anything")
+                }
+                _ => sent.into(),
+            })
         });
     }
 
@@ -373,6 +485,28 @@ fn local_name(folder: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_ends_only_its_own_capture() {
+        let status = |stage: &str, state: &str, frames| Status {
+            stage: Some(stage.into()),
+            state: Some(state.into()),
+            saved_frames: frames,
+            ..Default::default()
+        };
+        let mut limit = FrameLimit::new(10);
+        // Those from before it started, one with the count of the capture before.
+        assert_eq!(limit.check(&status("ContinuousExposure", "working", None)), Verdict::Wait);
+        assert_eq!(limit.check(&status("Stack", "cancel", Some(50))), Verdict::Wait);
+        assert_eq!(limit.check(&status("Stack", "working", None)), Verdict::Wait);
+        assert_eq!(limit.check(&status("Stack", "working", Some(9))), Verdict::Wait);
+        assert_eq!(limit.check(&status("AutoFocus", "working", None)), Verdict::Wait);
+        let mut stopped = limit;
+        assert_eq!(stopped.check(&status("Stack", "cancel", Some(9))), Verdict::Over);
+        assert_eq!(limit.check(&status("Stack", "working", Some(11))), Verdict::Reached);
+        // Tried again if it could not be stopped.
+        assert_eq!(limit.check(&status("Stack", "working", Some(12))), Verdict::Reached);
+    }
 
     #[test]
     fn local_names_stay_inside() {
