@@ -165,9 +165,33 @@ fn saved_target(v: &Value) -> Option<(&str, f64, f64)> {
 /// The properties of a target that have a place of their own in [`Target`].
 const PROPERTIES: [&str; 7] = ["name", "ra", "dec", "notes", "color", "lp_filter", "exposure_s"];
 
-/// The designation in the name of a target, for where there is little room.
+/// The designation in the name of a target, for where there is little room: `M 31` for
+/// `M 31 Andromeda Galaxy`, and for `M 31 - Andromeda Galaxy` as it was called earlier.
 fn short(name: &str) -> &str {
-    name.split_once(" - ").map_or(name, |(designation, _)| designation)
+    if let Some((designation, _)) = name.split_once(" - ") {
+        return designation;
+    }
+    let digit = |c: char| c.is_ascii_digit();
+    let mut spaces = name.match_indices(' ').map(|(i, _)| i);
+    let (Some(first), second) = (spaces.next(), spaces.next()) else { return name };
+    let end = match second {
+        _ if name[..first].contains(digit) => first,
+        Some(second) if name[first..second].contains(digit) => second,
+        _ => return name,
+    };
+    // With another number it is not clear what it is, as in `Comet C/2023 A3`.
+    if name[end..].contains(digit) {
+        name
+    } else {
+        &name[..end]
+    }
+}
+
+/// Is this the name of a target with this designation?
+fn has_designation(name: &str, designation: &str) -> bool {
+    let start = name.get(..designation.len());
+    start.is_some_and(|s| s.eq_ignore_ascii_case(designation))
+        && matches!(name.as_bytes().get(designation.len()), None | Some(b' '))
 }
 
 /// Only for targets that are best with the LP filter. Plans start with it.
@@ -961,10 +985,10 @@ impl Tonight {
         if let Some(o) = chosen {
             self.name.clear();
             // Also if it was added by another of its names.
-            let same = |t: &Target| short(&t.name).eq_ignore_ascii_case(&o.designation);
+            let same = |t: &Target| has_designation(&t.name, &o.designation);
             match self.targets.iter().position(same) {
                 Some(i) => self.selected = Some(i),
-                None => self.add(o.title(), o.ra, o.dec, o.lp_filter),
+                None => self.add(o.title().replacen(" - ", " ", 1), o.ra, o.dec, o.lp_filter),
             }
         }
         ui.add_space(10.0);
@@ -1889,7 +1913,7 @@ mod tests {
         b.tonight.name = "bode".into();
         b.click("M 81Bode's Galaxy");
         let names: Vec<_> = b.tonight.targets.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["M 31", "M 81", "M 1 - Crab Nebula"], "M 81 was there already");
+        assert_eq!(names, ["M 31", "M 81", "M 1 Crab Nebula"], "M 81 was there already");
         b.tonight.name = "M 1".into();
         b.click("Add");
         assert_eq!((b.tonight.targets.len(), b.tonight.selected), (3, Some(2)));
@@ -1902,6 +1926,25 @@ mod tests {
         assert!(b.tonight.targets[2].lp_filter && !b.tonight.targets[1].lp_filter);
         b.tonight.new_plan("Second".into());
         assert!(b.tonight.targets[2].lp_filter && !b.tonight.targets[1].lp_filter);
+    }
+
+    #[test]
+    fn the_designation_is_taken_from_the_name() {
+        for (name, designation) in [
+            ("M 31 Andromeda Galaxy", "M 31"),
+            ("M 31 - Andromeda Galaxy", "M 31"),
+            ("M31 Andromeda", "M31"),
+            ("Sh2-155 Cave Nebula", "Sh2-155"),
+            ("NGC 70", "NGC 70"),
+            ("Comet C/2023 A3", "Comet C/2023 A3"),
+            ("The Moon", "The Moon"),
+            ("Pleiades", "Pleiades"),
+        ] {
+            assert_eq!(short(name), designation);
+        }
+        for name in ["M 31", "m 31 Andromeda Galaxy", "M 31 - Andromeda Galaxy"] {
+            assert!(has_designation(name, "M 31") && !has_designation(name, "M 3"), "{name}");
+        }
     }
 
     #[test]

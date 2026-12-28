@@ -148,10 +148,10 @@ with the PIN can stop the telescope and move its mount, but nothing else.
   or click the box of one of them. The arrow keys move the highlight, and extend it
   with Shift. Page Up and Page Down scroll the thumbnails by a page, Ctrl+Home and Ctrl+End go to
   the first and the last, and the highlight moves along.
-- **Open in Explorer** in **Captures** opens the selected folder in Windows Explorer, or
+- The folder button in **Captures** opens the selected folder in Windows Explorer, or
   without one the telescope's shared folder, `\\<its address>\EMMC Images`.
 - While the telescope is plugged into a computer with USB, its images are a drive on that computer, and
-  **Captures** cannot show them. Eject the drive and unplug the cable, then press **Refresh**.
+  **Captures** cannot show them. Eject the drive and unplug the cable, then press the refresh button.
 - Downloads skip files you already have, so an interrupted one can be resumed.
 - Only the weather uses the internet. Everything else works without it.
 - Settings, targets and plans are kept in the folder `Scopsy` in your home folder:

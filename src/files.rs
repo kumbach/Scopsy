@@ -9,7 +9,8 @@ use seestar::{Folder, RemoteFile};
 
 use crate::session::DownloadState;
 use crate::style::{
-    self, header, icon_button, primary, Icon, BLUE, DIM, IMAGE_BG, PANEL_TEXT, RED,
+    self, header, header_row, header_text, icon_button, primary, small_icon_button, Icon,
+    SmallIcon, BLUE, DIM, IMAGE_BG, PANEL_TEXT, RED,
 };
 
 /// Ends the names of folders with the single exposures of a target.
@@ -244,6 +245,21 @@ enum Click {
     Mark(usize),
 }
 
+/// The names of the buttons in the headers.
+const REFRESH: &str = "Refresh the folders";
+const REFRESH_SHOWN: &str = "Refresh this view";
+const EXPLORE: &str = "Open the selected folder in Windows Explorer";
+
+/// The header of what is shown, with a button to refresh it. Was it pressed?
+fn shown_header(ui: &mut egui::Ui, text: &str) -> bool {
+    let mut refresh = false;
+    header_row(ui, |ui| {
+        refresh = small_icon_button(ui, SmallIcon::Refresh, REFRESH_SHOWN).clicked();
+        header_text(ui, text);
+    });
+    refresh
+}
+
 impl Files {
     pub fn folders_loaded(&mut self, folders: Vec<Folder>) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -413,15 +429,17 @@ impl Files {
         let mut actions = Vec::new();
         let (mut open, mut refresh) = (None, false);
         egui::SidePanel::left("folders").default_width(260.0).show_inside(ui, |ui| {
-            header(ui, "Folders", |ui| {
-                refresh = ui.small_button("Refresh").clicked();
-                let explore = ui.small_button("Open in Explorer");
-                if explore.on_hover_text("Open the selected folder in Windows").clicked() {
-                    actions.push(Action::Explore(match &self.shown {
-                        Shown::Images(folder) => Some(folder.clone()),
-                        Shown::Folders(_) => None,
-                    }));
-                }
+            header_row(ui, |ui| {
+                header_text(ui, "Folders");
+                refresh = small_icon_button(ui, SmallIcon::Refresh, REFRESH).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if small_icon_button(ui, SmallIcon::Folder, EXPLORE).clicked() {
+                        actions.push(Action::Explore(match &self.shown {
+                            Shown::Images(folder) => Some(folder.clone()),
+                            Shown::Folders(_) => None,
+                        }));
+                    }
+                });
             });
             egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| self.tree(ui, &mut open));
         });
@@ -431,15 +449,16 @@ impl Files {
             self.mark_picked(!all);
         }
         if refresh {
-            self.folders = None;
-            self.thumbnails.retain(|_, t| !matches!(t.0, Thumbnail::Missing));
-            actions.push(Action::LoadFolders);
-            self.select(self.shown.clone(), &mut actions);
+            self.refresh(&mut actions);
         }
         egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(4.0)).show_inside(
             ui,
             |ui| match self.shown.clone() {
-                Shown::Folders(group) => self.folder_grid(ui, group.as_deref(), storage, &mut open),
+                Shown::Folders(group) => {
+                    if self.folder_grid(ui, group.as_deref(), storage, &mut open) {
+                        self.refresh(&mut actions);
+                    }
+                }
                 Shown::Images(folder) if self.viewing.is_some() => {
                     self.large_image(ui, &folder, space, &mut actions)
                 }
@@ -451,6 +470,19 @@ impl Files {
         }
         self.fetch(&mut actions);
         actions
+    }
+
+    /// Ask for everything again.
+    fn refresh(&mut self, actions: &mut Vec<Action>) {
+        self.folders = None;
+        self.retry_thumbnails();
+        actions.push(Action::LoadFolders);
+        self.select(self.shown.clone(), actions);
+    }
+
+    /// Those that were missing may be there now.
+    fn retry_thumbnails(&mut self) {
+        self.thumbnails.retain(|_, t| !matches!(t.0, Thumbnail::Missing));
     }
 
     fn tree(&self, ui: &mut egui::Ui, open: &mut Option<Shown>) {
@@ -512,17 +544,18 @@ impl Files {
         }
     }
 
+    /// Whether to refresh.
     fn folder_grid(
         &mut self,
         ui: &mut egui::Ui,
         group: Option<&str>,
         storage: bool,
         open: &mut Option<Shown>,
-    ) {
-        header(ui, group.map_or("All folders", group_name), |_| {});
+    ) -> bool {
+        let refresh = shown_header(ui, group.map_or("All folders", group_name));
         let Some(folders) = self.folders.take() else {
             ui.spinner();
-            return;
+            return refresh;
         };
         if folders.is_empty() {
             let text = match storage {
@@ -559,6 +592,7 @@ impl Files {
             *open = Some(Shown::Images(shown[i].name.clone()));
         }
         self.folders = Some(folders);
+        refresh
     }
 
     fn image_grid(
@@ -569,7 +603,12 @@ impl Files {
         busy: bool,
         actions: &mut Vec<Action>,
     ) {
-        header(ui, folder, |_| {});
+        if shown_header(ui, folder) {
+            // What is selected stays so, if it is still there.
+            self.files = None;
+            self.retry_thumbnails();
+            actions.push(Action::LoadFiles(folder.into()));
+        }
         let files = self.files.take(); // borrowed while drawing
         ui.horizontal(|ui| {
             let running = download.filter(|d| d.finished.is_none());
@@ -1669,36 +1708,58 @@ mod tests {
         let ctx = egui::Context::default();
         let mut files = Files::default();
         files.folders_loaded(folders());
-        let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 600.0)));
-        let input = egui::RawInput { screen_rect, ..Default::default() };
-        let mut pos = None;
-        for _ in 0..2 {
-            let out = ctx.run(input.clone(), |ctx| {
-                egui::CentralPanel::default()
-                    .show(ctx, |ui| drop(files.show(ui, None, true, false)));
-            });
-            pos = out.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == "Open in Explorer" => {
-                    Some(t.visual_bounding_rect().center())
-                }
-                _ => None,
-            });
-        }
-        let pos = pos.expect("a button");
+        let actions = click(&ctx, &mut files, EXPLORE);
+        assert!(actions.contains(&Action::Explore(None)), "{actions:?}");
+        files.shown = Shown::Images("M 42_sub".into());
+        let actions = click(&ctx, &mut files, EXPLORE);
+        assert!(actions.contains(&Action::Explore(Some("M 42_sub".into()))), "{actions:?}");
+    }
+
+    /// Press a button in a header.
+    fn click(ctx: &egui::Context, files: &mut Files, name: &str) -> Vec<Action> {
+        frame(ctx, files, vec![]);
+        frame(ctx, files, vec![]);
+        let pos = ctx.read_response(egui::Id::new(name)).expect(name).rect.center();
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: Default::default(),
         };
-        frame(&ctx, &mut files, vec![egui::Event::PointerMoved(pos)]);
-        frame(&ctx, &mut files, vec![button(true)]);
-        let actions = frame(&ctx, &mut files, vec![button(false)]);
-        assert!(actions.contains(&Action::Explore(None)), "{actions:?}");
-        files.shown = Shown::Images("M 42_sub".into());
-        frame(&ctx, &mut files, vec![button(true)]);
-        let actions = frame(&ctx, &mut files, vec![button(false)]);
-        assert!(actions.contains(&Action::Explore(Some("M 42_sub".into()))), "{actions:?}");
+        frame(ctx, files, vec![egui::Event::PointerMoved(pos)]);
+        frame(ctx, files, vec![button(true)]);
+        frame(ctx, files, vec![button(false)])
+    }
+
+    #[test]
+    fn both_headers_can_refresh() {
+        let ctx = egui::Context::default();
+        let mut files = Files::default();
+        for name in [REFRESH, REFRESH_SHOWN] {
+            files.folders_loaded(folders());
+            assert_eq!(click(&ctx, &mut files, name), [Action::LoadFolders]);
+            assert!(files.folders.is_none());
+        }
+        files.folders_loaded(folders());
+        files.select(Shown::Images("Lunar_photo".into()), &mut Vec::new());
+        let file = |name: &str| RemoteFile { name: name.into(), size: 1 };
+        files.files_loaded("Lunar_photo", vec![file("a.jpg"), file("b.jpg")]);
+        files.marked = ["a.jpg".to_owned(), "b.jpg".to_owned()].into();
+        // Only the images, and what is selected stays so.
+        let actions = click(&ctx, &mut files, REFRESH_SHOWN);
+        assert!(actions.contains(&Action::LoadFiles("Lunar_photo".into())), "{actions:?}");
+        assert!(!actions.contains(&Action::LoadFolders) && files.files.is_none());
+        files.files_loaded("Lunar_photo", vec![file("b.jpg"), file("c.jpg")]);
+        assert_eq!(files.marked, ["b.jpg".to_owned()].into());
+        let actions = click(&ctx, &mut files, REFRESH);
+        assert!(actions.contains(&Action::LoadFolders), "{actions:?}");
+        assert!(actions.contains(&Action::LoadFiles("Lunar_photo".into())), "{actions:?}");
+        // Beside the label, at the far end, and before the name of the folder.
+        frame(&ctx, &mut files, vec![]);
+        let at = |name: &str| ctx.read_response(egui::Id::new(name)).unwrap().rect;
+        assert!(at(REFRESH).left() < 90.0 && at(EXPLORE).left() > 200.0);
+        assert!(at(EXPLORE).right() < at(REFRESH_SHOWN).left());
+        assert_eq!(at(REFRESH).size(), at(REFRESH_SHOWN).size());
     }
 
     #[test]

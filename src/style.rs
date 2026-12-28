@@ -130,16 +130,25 @@ pub fn apply(ctx: &egui::Context) {
 }
 
 pub fn header(ui: &mut egui::Ui, text: &str, add_right: impl FnOnce(&mut egui::Ui)) {
+    header_row(ui, |ui| {
+        header_text(ui, text);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_right);
+    });
+}
+
+pub fn header_text(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).strong().color(Color32::BLACK));
+}
+
+/// A header with its parts from left to right.
+pub fn header_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(4.0);
     egui::Frame::none()
         .fill(Color32::from_rgb(190, 190, 190))
         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(text).strong().color(Color32::BLACK));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_right);
-            });
+            ui.horizontal(add);
         });
     ui.add_space(2.0);
 }
@@ -208,6 +217,49 @@ pub enum Icon {
     Capture {
         running: bool,
     },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum SmallIcon {
+    /// An arrow that goes round.
+    Refresh,
+    Folder,
+}
+
+/// A button that fits in a header. Its `name` is shown when pointed at, and has to
+/// be a different one for every button on the screen.
+pub fn small_icon_button(ui: &mut egui::Ui, icon: SmallIcon, name: &str) -> egui::Response {
+    let (_, rect) = ui.allocate_space(egui::vec2(24.0, 18.0));
+    let response = ui.interact(rect, egui::Id::new(name), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    let look = ui.style().interact(&response);
+    let color = look.fg_stroke.color;
+    let stroke = egui::Stroke::new(1.5_f32, color);
+    let p = ui.painter();
+    p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
+    let at = |x: f32, y: f32| rect.center() + egui::vec2(x, y);
+    match icon {
+        SmallIcon::Refresh => {
+            // Clockwise, with the gap at the top right, where the head is.
+            let round = |degrees: f32| {
+                let (y, x) = degrees.to_radians().sin_cos();
+                at(5.5 * x, 5.5 * y)
+            };
+            let arc = (0..=20).map(|i| round(15.0 + 14.5 * i as f32)).collect();
+            p.add(egui::Shape::line(arc, stroke));
+            let head = vec![at(6.8, -7.0), at(6.8, -1.2), at(1.0, -1.2)];
+            p.add(egui::Shape::convex_polygon(head, color, egui::Stroke::NONE));
+        }
+        SmallIcon::Folder => {
+            let tab =
+                [(-7.0, 5.5), (-7.0, -5.5), (-2.0, -5.5), (0.0, -3.5), (7.0, -3.5), (7.0, 5.5)];
+            let tab = tab.iter().map(|&(x, y)| at(x, y)).collect();
+            p.add(egui::Shape::closed_line(tab, stroke));
+            p.line_segment([at(-7.0, -1.0), at(7.0, -1.0)], stroke);
+        }
+    }
+    response.on_hover_text(name)
 }
 
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {

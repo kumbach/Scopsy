@@ -19,7 +19,7 @@ use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
 use crate::files::{self, Files};
-use crate::live::{lock, Latest, Live, Picture};
+use crate::live::{lock, Latest, Live, Picture, Shared};
 use crate::logfile::LogFile;
 use crate::review::{self, Stacks};
 use crate::search::{self, Search};
@@ -429,6 +429,7 @@ impl App {
             "name": online.then(|| device.name.as_deref().unwrap_or(model)),
             "model": model,
             "online": online,
+            "camera": self.camera_on(),
             "overlay": online.then(|| self.overlay()).flatten(),
             "progress": progress,
             "trend": trend,
@@ -442,6 +443,11 @@ impl App {
             "details": self.details(),
             "log": log.map(|(time, c, text)| json!([time, text, color(*c)])).collect::<Vec<_>>(),
         })
+    }
+
+    /// The web page shows no image either once the camera is off.
+    fn web_images(&self) -> Option<Arc<Shared>> {
+        self.live.as_ref().filter(|_| self.camera_on()).map(|l| l.shared.clone())
     }
 
     fn session(&self) -> Option<&Session> {
@@ -1913,6 +1919,8 @@ impl App {
                 if let Some(p) = lock(&live.shared.picture).take() {
                     self.image = Some((p.image, p.stacked));
                 }
+                // Or the web page would show it when the camera is on again.
+                *lock(&live.shared.latest) = None;
             }
         }
     }
@@ -2640,7 +2648,7 @@ impl App {
         self.update_title(ctx);
         self.answer_phones();
         if let Some(web) = &self.web {
-            web.publish(&self.web_state(), self.live.as_ref().map(|l| l.shared.clone()));
+            web.publish(&self.web_state(), self.web_images());
         }
         // Far below the smallest size of the window: not a real one.
         if ctx.screen_rect().width() < 400.0 {
@@ -3722,9 +3730,15 @@ mod tests {
         assert!(b.find("Turn on camera").is_none() && b.find("Waiting for an image").is_some());
         b.wait("an image", |a| a.texture.is_some());
         b.wait("the status", |a| a.status.running_stage() == Some("ContinuousExposure"));
+        assert!(b.app.web_images().is_some_and(|l| lock(&l.latest).is_some()));
+        assert_eq!(b.app.web_state()["camera"], true);
         b.click("STOP");
         b.wait("the end", |a| !a.camera_on());
         b.frame(vec![]);
+        assert!(b.app.web_images().is_none(), "nor on the web page");
+        assert_eq!(b.app.web_state()["camera"], false);
+        let latest = |a: &App| lock(&a.live.as_ref().unwrap().shared.latest).is_some();
+        b.wait("the old image to be forgotten", |a| !latest(a));
         assert!(b.app.texture.is_none() && b.find("Turn on camera").is_some());
         b.menu(&["Tele Camera", "Turn on"]);
         b.wait("the status", |a| a.status.running_stage() == Some("ContinuousExposure"));

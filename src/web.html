@@ -151,7 +151,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const TABS = ["mount", "live", "status", "review"];
-let timer, failures = 0, shown = null, loading = false;
+let timer, failures = 0, shown = null, wanted = null, loading = false;
 // Until when the outcome of a stop is shown, and whether it was sent.
 let stopNote = 0, stopSent = false, stopping = false, reviews = 0;
 
@@ -171,7 +171,9 @@ function list(id, rows) {
 function warn(text) { $("warning").textContent = text; $("warning").hidden = !text; }
 function ago(s) { return s < 60 ? s + " s ago" : Math.floor(s / 60) + " min ago"; }
 
-function showPicture(p) {
+function showPicture(p, off) {
+  wanted = p?.id;
+  $("none").textContent = off ? "The camera is off" : "No image yet";
   $("age").textContent = p ? (p.stacked ? "Stacked, " : "Single exposure, ") + ago(p.age) : "";
   if (!p) {
     shown = null;
@@ -183,6 +185,7 @@ function showPicture(p) {
     loading = true;
     next.onload = () => {
       loading = false;
+      if (!wanted) return; // the camera went off meanwhile
       shown = p.id;
       $("picture").src = next.src;
       $("picture").hidden = false;
@@ -394,7 +397,7 @@ function show({ age, picture, state: s }) {
   }));
   showMount(s.mount, s.progress);
   showTrend(s.trend);
-  showPicture(picture);
+  showPicture(picture, s.online && !s.camera);
   warn(age > 20 ? "Scopsy last updated these values " + ago(age) + "." : s.problem ?? "");
 }
 async function poll() {
