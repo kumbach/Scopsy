@@ -216,11 +216,21 @@ fn caption(name: &str) -> String {
     time_at_end(name).map_or(stem.to_owned(), |t| t.format("%d %b %H:%M:%S").to_string())
 }
 
+/// The exposure of an image, from its name: `Light_M 42_60.0s_IRCUT_...` has 60 s.
+fn exposure(name: &str) -> Option<String> {
+    // From the end, as the name of the target may hold anything.
+    let seconds = |part: &str| part.strip_suffix('s')?.parse::<f64>().ok();
+    let s = name.rsplit('_').find_map(seconds).filter(|s| s.is_finite() && *s > 0.0)?;
+    Some(format!("{s} s"))
+}
+
 struct Tile<'a> {
     thumbnail: Option<String>,
     title: String,
     /// The line below it.
     more: (String, Color32),
+    /// At the right end of that line.
+    right: String,
     tip: &'a str,
     /// `None` if it cannot be selected.
     marked: Option<bool>,
@@ -543,6 +553,7 @@ impl Files {
             tip: &shown[i].name,
             marked: None,
             picked: false,
+            right: String::new(),
         });
         if let Some(Click::Open(i)) = clicked {
             *open = Some(Shown::Images(shown[i].name.clone()));
@@ -629,6 +640,7 @@ impl Files {
                     true => ("Not stacked".into(), RED),
                     false => (format!("{:.1} MB", f.size as f64 / 1_048_576.0), DIM),
                 },
+                right: exposure(&f.name).unwrap_or_default(),
                 tip: &f.name,
                 marked: Some(marked.contains(&f.name)),
                 picked: picked.contains(&f.name),
@@ -1003,6 +1015,8 @@ impl Files {
         };
         line(tile.title, 13.0, 229.0, PANEL_TEXT);
         line(tile.more.0, 12.0, 246.0, tile.more.1);
+        let end = rect.min + vec2(6.0 + PICTURE.x, 246.0);
+        p.text(end, Align2::RIGHT_TOP, tile.right, FontId::proportional(12.0), DIM);
         let response = response.on_hover_text(tile.tip);
         if let Some(mut marked) = tile.marked {
             if marked {
@@ -1114,6 +1128,20 @@ mod tests {
         assert_eq!(caption(light), "26 Dec 06:04:37");
         assert_eq!(caption("2026-12-26-061336-Lunar.jpg"), "2026-12-26-061336-Lunar");
         assert_eq!(caption("odd"), "odd");
+    }
+
+    #[test]
+    fn the_exposure_is_in_the_name() {
+        for (name, expected) in [
+            ("Light_IC 447 Dreyer's Nebula_60.0s_IRCUT_20261226-060437.fit", Some("60 s")),
+            ("Light_m41_2.5s_IRCUT_failed_20261224-171141.fit", Some("2.5 s")),
+            ("Stacked_70_LBN 777_20.0s_LP_20261227-234926.fit", Some("20 s")),
+            ("Light_my_5s_test_10.0s_LP_20261227-234926.fit", Some("10 s")),
+            ("2026-12-26-061336-Lunar.jpg", None),
+            ("Light_infs_nans_s.fit", None),
+        ] {
+            assert_eq!(exposure(name).as_deref(), expected, "{name}");
+        }
     }
 
     #[test]
