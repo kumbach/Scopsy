@@ -5,6 +5,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, RichText};
 use eframe::epaint::shape_transform::adjust_colors;
 
+use crate::tip::Tip;
+
 pub const PANEL_BG: Color32 = Color32::from_gray(40);
 pub const PANEL_TEXT: Color32 = Color32::from_gray(210);
 pub const IMAGE_BG: Color32 = Color32::from_gray(20);
@@ -245,7 +247,7 @@ pub fn refresh_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
     p.add(egui::Shape::line(arc, egui::Stroke::new(1.5_f32, color)));
     let head = vec![at(6.8, -7.0), at(6.8, -1.2), at(1.0, -1.2)];
     p.add(egui::Shape::convex_polygon(head, color, egui::Stroke::NONE));
-    response.on_hover_text(name)
+    response.tip(name)
 }
 
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
@@ -280,7 +282,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         for x in [-5.5, 0.0, 5.5] {
             line((0.0, 2.0), (x, 9.5), 1.5);
         }
-        return response.on_hover_text(name);
+        return response.tip(name);
     }
     if icon == Icon::Target {
         let shape = |points: &[(f32, f32)], color| {
@@ -293,7 +295,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         // The shaft and the head.
         shape(&[(-9.8, 8.2), (-4.1, 2.5), (-2.5, 4.1), (-8.2, 9.8)], ARROW);
         shape(&[(1.0, 0.0), (-5.9, 1.4), (-0.4, 6.9)], ARROW);
-        return response.on_hover_text(name);
+        return response.tip(name);
     }
     if let Icon::Capture { running } = icon {
         // Seen at an angle: the top one whole, the others by their near edges.
@@ -307,7 +309,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         if running {
             p.rect_stroke(rect, look.rounding, egui::Stroke::new(2.0_f32, CAPTURING));
         }
-        return response.on_hover_text(name);
+        return response.tip(name);
     }
     let letters = match icon {
         Icon::AutoFocus => Some("AF"),
@@ -331,7 +333,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         let font = egui::FontId::proportional(11.0);
         p.text(c, egui::Align2::CENTER_CENTER, letters, font, look.fg_stroke.color);
     }
-    response.on_hover_text(name)
+    response.tip(name)
 }
 
 /// A button with a pencil, drawn because the fonts have no good one.
@@ -354,7 +356,7 @@ pub fn pencil_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
     let outline = outline.map(|(along, across)| at(along, across)).to_vec();
     p.add(egui::Shape::closed_line(outline, stroke));
     p.line_segment([at(14.0, -2.7), at(14.0, 2.7)], stroke);
-    response.on_hover_text(name)
+    response.tip(name)
 }
 
 pub const DELETE_BUTTON: egui::Vec2 = egui::vec2(22.0, 20.0);
@@ -374,7 +376,7 @@ pub fn delete_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
     let font = egui::FontId::proportional(11.0);
     let cross = p.layout_no_wrap("✖".into(), font, Color32::WHITE);
     p.galley(rect.center() - cross.mesh_bounds.center().to_vec2(), cross, Color32::WHITE);
-    response.on_hover_text(name)
+    response.tip(name)
 }
 
 /// The buttons that Windows has in the title bar.
@@ -423,7 +425,7 @@ pub fn window_button(ui: &mut egui::Ui, button: WindowButton) -> egui::Response 
             p.line_segment([at(-5.0, 5.0), at(5.0, -5.0)], stroke);
         }
     }
-    response.on_hover_text(name)
+    response.tip(name)
 }
 
 /// The button with three lines that opens the main menu.

@@ -132,18 +132,15 @@ impl Access {
         Access { ask_pin, ..access }
     }
 
-    pub fn load(saved: &str) -> Option<Self> {
-        let (pin, token) = saved.split_once(' ')?;
-        let (token, ask_pin) = match token.strip_suffix(" open") {
-            Some(token) => (token, false),
-            None => (token, true),
-        };
+    pub fn load(saved: &Value) -> Option<Self> {
+        let (pin, token) = (saved["pin"].as_str()?, saved["token"].as_str()?);
         let hex = token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit());
+        let ask_pin = saved["ask_for_pin"].as_bool().unwrap_or(true);
         (is_pin(pin) && hex).then(|| Access { pin: pin.into(), ask_pin, token: token.into() })
     }
 
-    pub fn settings(&self) -> String {
-        format!("{} {}{}", self.pin, self.token, if self.ask_pin { "" } else { " open" })
+    pub fn settings(&self) -> Value {
+        json!({"pin": self.pin, "ask_for_pin": self.ask_pin, "token": self.token})
     }
 }
 
@@ -444,7 +441,7 @@ pub mod tests {
     fn needs_the_pin() {
         let access = Access { pin: "012345".into(), ask_pin: true, token: "a".repeat(32) };
         assert_eq!(Access::load(&access.settings()), Some(access.clone()));
-        assert_eq!(Access::load("12 x"), None);
+        assert_eq!(Access::load(&json!({"pin": "12", "token": "x"})), None);
         let s = server(&access);
         s.publish(&json!({"name": "secret"}), None);
 
@@ -453,7 +450,7 @@ pub mod tests {
         for path in ["/state", "/image", "/review"] {
             assert_eq!(get(s.port, path, None), (401, b"PIN needed".to_vec()));
         }
-        assert_eq!(get(s.port, "/settings.cfg", Some(&access)).0, 404);
+        assert_eq!(get(s.port, "/settings.json", Some(&access)).0, 404);
         assert_eq!(login(s.port, "012346"), (403, None));
         assert_eq!(login(s.port, &"012345".repeat(100)), (403, None));
         let (status, cookie) = login(s.port, "012345");

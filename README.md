@@ -17,7 +17,7 @@ cargo run --release
 
 1. Firmware 7.18 and later needs a signing key file, which is not included. See
    [seestarpy's guide](https://seestarpy.readthedocs.io/en/latest/info/authentication.html),
-   then save it as `seestar.pem` in the folder `Scopsy` in your home folder. A key next
+   then save it as `seestar.pem` in the folder `AppData\Local\scopsy` in your home folder. A key next
    to the exe also works.
 2. Check the connection without moving anything:
    `cargo run --release -p seestar --example seestar -- probe`
@@ -63,12 +63,12 @@ The pencil renames the current one.
 
 **Observations** lists every stack that ran while Scopsy was connected, the newest first, with
 its frames, exposure and filter, and the trend of star size, star count and luminance. Each is a
-JSON file in `Scopsy/Stacks` in your home folder. **view subs** beside the
+JSON file in `Stacks` in the app's folder. **view subs** beside the
 number of frames opens the single exposures of its target in **Captures**. The pencil at the
 bottom left of a stack edits a short note about it: Enter or a click elsewhere keeps it, Esc does not. **✖** deletes this summary of a stack, after
 asking; the images on the telescope are kept. A stack is added when it completes or is stopped.
 
-The log is also written to `Scopsy/logs/scopsy.log` in your home folder. When it reaches 5 MB it is renamed
+The log is also written to `logs/scopsy.log` in the app's folder. When it reaches 5 MB it is renamed
 to `scopsy.1.log` and a new one is started; the last five are kept.
 
 ## Watching from a phone
@@ -155,8 +155,10 @@ with the PIN, or on your network if you switch the PIN off, can stop the telesco
   **Captures** cannot show them. Eject the drive and unplug the cable, then press the refresh button.
 - Downloads skip files you already have, so an interrupted one can be resumed.
 - Only the weather uses the internet. Everything else works without it.
-- Settings, targets and plans are kept in the folder `Scopsy` in your home folder:
-  `settings.cfg`, `My Targets.json`, and in `plans` one `.json` file for each plan, named after it.
+- Everything is kept in the app's folder, `AppData\Local\scopsy` in your home folder (type
+  `%LOCALAPPDATA%\scopsy` in Windows Explorer). Earlier versions used `Scopsy` in your home folder,
+  which is moved at the first start. It has `settings.json` (close Scopsy before editing it),
+  `My Targets.json`, and in `plans` one `.json` file for each plan, named after it.
 
 ## Layout
 

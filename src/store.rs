@@ -1,14 +1,38 @@
-//! Where the app keeps things: the folder `Scopsy` in the user's home folder.
-//! Everything the app saves by itself belongs here.
+//! Where the app keeps things: the folder `AppData\Local\scopsy` in the user's home
+//! folder. Everything the app saves by itself belongs here.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use serde_json::Value;
 
-/// `None` if the system does not say where the home folder is.
-pub fn folder() -> Option<PathBuf> {
-    std::env::home_dir().filter(|h| !h.as_os_str().is_empty()).map(|h| h.join("Scopsy"))
+/// The app's folder, and why it is still the one of earlier versions, if so. `None`
+/// if the system does not say where the home folder is.
+pub fn folder() -> Option<(PathBuf, Option<String>)> {
+    let user = std::env::home_dir().filter(|h| !h.as_os_str().is_empty())?;
+    Some(move_home(user.join("Scopsy"), user.join("AppData").join("Local").join("scopsy")))
+}
+
+/// Everything used to be in another folder. Move it as a whole, or else go on
+/// using it, so that nothing is ever split over two folders.
+fn move_home(old: PathBuf, new: PathBuf) -> (PathBuf, Option<String>) {
+    let _ = fs::remove_dir(&new); // only if it is empty
+    if new.exists() || !old.is_dir() {
+        return (new, None);
+    }
+    let parent = new.parent().map_or(Ok(()), fs::create_dir_all);
+    match parent.and_then(|()| fs::rename(&old, &new)) {
+        Ok(()) => (new, None),
+        Err(e) => {
+            let text = format!(
+                "Still using {}, as it could not be moved to {}. Close every Scopsy and what \
+                 else uses the folder, then start again: {e}",
+                old.display(),
+                new.display()
+            );
+            (old, Some(text))
+        }
+    }
 }
 
 /// The signing key: in `folder`, or else next to the exe, where it was kept
@@ -18,17 +42,6 @@ pub fn key_file(folder: Option<&Path>, beside_exe: PathBuf) -> PathBuf {
         Some(path) if path.is_file() || !beside_exe.is_file() => path,
         _ => beside_exe,
     }
-}
-
-/// The settings used to live next to the exe. Copy them the first time.
-pub fn adopt_settings(old: &Path, new: &Path) -> io::Result<()> {
-    if new.exists() || !old.is_file() {
-        return Ok(());
-    }
-    if let Some(folder) = new.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    fs::copy(old, new).map(drop)
 }
 
 /// A file name, without extension, that Windows accepts and that stays inside
@@ -242,16 +255,32 @@ pub mod tests {
     }
 
     #[test]
-    fn old_settings_are_copied_once() {
-        let t = Temp::new("adopt");
-        let (old, new) = (t.0.join("old.cfg"), t.0.join("home/settings.cfg"));
-        adopt_settings(&old, &new).unwrap();
-        assert!(!new.exists());
-        fs::write(&old, "1").unwrap();
-        adopt_settings(&old, &new).unwrap();
-        fs::write(&old, "2").unwrap();
-        adopt_settings(&old, &new).unwrap();
-        assert_eq!(fs::read_to_string(&new).unwrap(), "1");
-        assert!(old.exists());
+    fn the_whole_folder_is_moved_once() {
+        let t = Temp::new("home");
+        let (old, new) = (t.0.join("Scopsy"), t.0.join("AppData/Local/scopsy"));
+        let moved = || move_home(old.clone(), new.clone());
+        assert_eq!(moved(), (new.clone(), None), "a new user");
+        fs::create_dir_all(old.join("plans")).unwrap();
+        fs::write(old.join("plans/a.json"), "1").unwrap();
+        fs::create_dir_all(&new).unwrap(); // empty
+        assert_eq!(moved(), (new.clone(), None));
+        assert!(new.join("plans/a.json").exists() && !old.exists());
+        // An earlier version has made it again.
+        fs::create_dir_all(&old).unwrap();
+        assert_eq!(moved(), (new.clone(), None));
+        assert!(new.join("plans/a.json").exists() && old.exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_folder_in_use_is_moved_later() {
+        let t = Temp::new("home-busy");
+        let (old, new) = (t.0.join("Scopsy"), t.0.join("new"));
+        fs::create_dir_all(&old).unwrap();
+        let log = fs::File::create(old.join("log")).unwrap();
+        let (used, problem) = move_home(old.clone(), new.clone());
+        assert!(used == old && problem.is_some() && !new.exists());
+        drop(log);
+        assert_eq!(move_home(old, new.clone()), (new, None));
     }
 }

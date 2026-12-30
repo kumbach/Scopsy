@@ -9,6 +9,7 @@ use seestar::stars::{Measurement, StarSize};
 use serde_json::{json, Value};
 
 use crate::style::{AMBER, DIM, PANEL_BG, PANEL_TEXT};
+use crate::tip::Tip;
 
 /// Choices for the minutes between two measurements. 0 is off.
 pub const MINUTES: [u64; 6] = [0, 1, 2, 5, 10, 15];
@@ -256,7 +257,7 @@ impl Trend {
                 None => n.to_string(),
             });
             let luminance = format!("{:.0} ({})", m.luminance, with(changes[1][i]));
-            response.on_hover_ui_at_pointer(|ui| {
+            response.tip_at_pointer(|ui| {
                 let time = format!("{} after the start", after(*at - first.0));
                 ui.label(RichText::new(time).size(12.0).color(DIM));
                 ui.label(RichText::new(format!("Star size: {stars}")).color(PANEL_TEXT));

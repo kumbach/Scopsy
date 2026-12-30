@@ -12,6 +12,7 @@ use crate::style::{
     self, header, header_row, header_text, icon_button, primary, refresh_button, Icon, BLUE, DIM,
     IMAGE_BG, PANEL_TEXT, RED,
 };
+use crate::tip::Tip;
 
 /// Ends the names of folders with the single exposures of a target.
 const SUBS: &str = "_sub";
@@ -633,7 +634,7 @@ impl Files {
                 };
                 let ready = !names.is_empty() && !self.deleting;
                 let button = ui.add_enabled(ready, primary(&text));
-                if button.on_disabled_hover_text("Select images first").clicked() {
+                if button.disabled_tip("Select images first").clicked() {
                     actions.push(Action::Download(folder.into(), names.clone()));
                 }
             }
@@ -656,7 +657,7 @@ impl Files {
             let text = format!("Delete {}...", images(names.len()));
             let button = egui::Button::new(RichText::new(text).color(RED));
             let button = ui.add_enabled(why_not.is_none(), button);
-            if button.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
+            if button.disabled_tip(why_not.unwrap_or_default()).clicked() {
                 self.asking = Some((folder.into(), names));
             }
             if self.deleting {
@@ -845,7 +846,7 @@ impl Files {
                 })
         };
         ui.horizontal(|ui| {
-            back = ui.button("Back").on_hover_text("Esc").clicked();
+            back = ui.button("Back").tip("Esc").clicked();
             ui.add_space(12.0);
             if ui.add_enabled(view.index > 0, egui::Button::new("Previous")).clicked() {
                 step = -1;
@@ -856,7 +857,7 @@ impl Files {
             ui.label(RichText::new(format!("{} of {}", view.index + 1, files.len())).color(DIM));
             ui.add_space(12.0);
             let mut marked = self.marked.contains(&file.name);
-            let clicked = ui.checkbox(&mut marked, "Select").on_hover_text("Space").changed();
+            let clicked = ui.checkbox(&mut marked, "Select").tip("Space").changed();
             marked ^= space;
             if clicked || space {
                 match marked {
@@ -865,9 +866,8 @@ impl Files {
                 };
             }
             ui.add_space(12.0);
-            let reject =
-                ui.small_button("R - Reject").on_hover_text("Select it and go to the next");
-            let keep = ui.small_button("K - Keep").on_hover_text("Unselect it and go to the next");
+            let reject = ui.small_button("R - Reject").tip("Select it and go to the next");
+            let keep = ui.small_button("K - Keep").tip("Unselect it and go to the next");
             if reject.clicked() || pressed(ui, egui::Key::R) {
                 self.marked.insert(file.name.clone());
                 step = 1;
@@ -1061,7 +1061,7 @@ impl Files {
         line(tile.more.0, 12.0, 246.0, tile.more.1);
         let end = rect.min + vec2(6.0 + PICTURE.x, 246.0);
         p.text(end, Align2::RIGHT_TOP, tile.right, FontId::proportional(12.0), DIM);
-        let response = response.on_hover_text(tile.tip);
+        let response = response.tip(tile.tip);
         if let Some(mut marked) = tile.marked {
             if marked {
                 p.rect_stroke(rect.shrink(1.0), 4.0, egui::Stroke::new(2.0_f32, BLUE));

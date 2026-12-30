@@ -5,6 +5,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Se
 
 use crate::catalog::{self, Catalog, Object};
 use crate::style::{AMBER, DIM, PANEL_TEXT};
+use crate::tip::Tip;
 
 const ROW: f32 = 22.0;
 
@@ -76,7 +77,7 @@ pub fn field(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Response
     let clear = ui
         .interact(place, r.id.with("clear"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Clear");
+        .tip("Clear");
     clear.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Clear")
     });

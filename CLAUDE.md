@@ -10,7 +10,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   `review.rs` the Observations tab and the record of stacks, `tracking.rs` the trend of star size, star count and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
   `files.rs` the Captures tab (tree and thumbnails, it returns what the app has to do),
   `temperatures.rs` the lines of the last hour beside the temperatures,
-  `logfile.rs` the log on disk and its rotation,
+  `tip.rs` tooltips clear of the mouse pointer (use `tip`, not `on_hover_text`), `settings.rs` the settings file, `window.rs` the place of the window, `logfile.rs` the log on disk and its rotation,
   `web.rs` and `web.html` the page for phones (it can watch, stop and control the mount; behind an optional PIN, off by default)
 - `src/catalog.rs` finds objects in `catalog.sqlite` (made from Stellarium's catalogue by
   `examples/catalog.rs`, copied next to the exe by `build.rs`), `search.rs` the list of matches
@@ -26,8 +26,9 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   telescope and never moves it
 
 ## Rules
-- Everything the app saves by itself goes into `Scopsy` in the user's home folder
-  (`src/store.rs`), never next to the exe. (`catalog.sqlite` is next to the exe, but only read.) Plans are JSON files in `plans`, named after the plan, stacks are in `Stacks`, the log is in `logs`;
+- Everything the app saves by itself goes into `AppData\Local\scopsy` in the
+  user's home folder (`src/store.rs`; `Scopsy` in the home folder until it is moved), never next to the exe. (`catalog.sqlite` is next to the exe, but only read.) Plans are JSON files in `plans`, named after the plan, stacks are in `Stacks`, the log is in `logs`;
+  the settings are `settings.json` (`src/settings.rs`, only what a person can read, nothing of egui);
   the target list is `My Targets.json`, whose unknown properties are kept.
   Tests must use a temporary folder instead.
 - `seestar.pem` is looked for in that folder first, then next to the exe.

@@ -13,7 +13,7 @@ use seestar::stream::Image;
 use seestar::{azimuth_to_compass, Camera, Discovered, Error, Event, Notice, Outcome};
 use seestar::{Filter, OutcomeState, Status};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
@@ -24,16 +24,19 @@ use crate::logfile::LogFile;
 use crate::review::{self, Stacks};
 use crate::search::{self, Search};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
+use crate::settings;
 use crate::sky;
 use crate::store;
 use crate::style::{
     self, header, primary, Icon, View, WindowButton, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED,
 };
 use crate::temperatures::{self, Temperatures};
+use crate::tip::Tip;
 use crate::tonight::{self, Tonight};
 use crate::tracking::{self, Trend};
 use crate::weather::Reports;
 use crate::web::{self, Access, Ask, Mount};
+use crate::window::Place;
 
 pub const EXPOSURES: [u32; 6] = [2, 5, 10, 20, 30, 60];
 const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
@@ -47,7 +50,6 @@ const CAMERA: &str = "Camera";
 const MOVE: &str = "Move";
 const CAMERA_TIP: &str = "Live view of wherever the telescope is pointing now";
 const STACKING: &str = "Stacking";
-/// The signing key, looked for next to the exe.
 /// Housekeeping events that would drown out the interesting ones.
 const QUIET: [&str; 10] = [
     "PiStatus",
@@ -155,8 +157,12 @@ pub struct App {
     stopped: Arc<AtomicBool>,
     /// The window title as last set.
     title: String,
-    /// Where the window was, in the words of eframe, while not minimized.
-    window: Option<String>,
+    window: Place,
+    /// Still to be done, as eframe cannot open this window maximized.
+    maximize: bool,
+    /// The settings as in their file, and when they were last compared.
+    written: Value,
+    saved_at: Instant,
     /// The web page is wanted. `web` is missing if it could not be started.
     web_on: bool,
     web: Option<web::Server>,
@@ -217,7 +223,7 @@ pub struct App {
 
     tab: Tab,
     tonight: Tonight,
-    /// The app's folder in the user's home folder.
+    /// The app's folder.
     home: Option<PathBuf>,
     /// Why plans cannot be saved, once the user has been told.
     save_problem: Option<String>,
@@ -243,24 +249,31 @@ pub struct App {
 }
 
 impl App {
-    /// Plans, targets and the signing key are in `folder`.
-    pub fn new(
-        ctx: &egui::Context,
-        storage: Option<&dyn eframe::Storage>,
-        folder: Option<PathBuf>,
-    ) -> Self {
+    /// Settings, plans, targets and the signing key are in `folder`.
+    pub fn new(ctx: &egui::Context, saved: Option<&Value>, folder: Option<PathBuf>) -> Self {
         style::apply(ctx);
         let (tx, inbox) = channel();
-        let saved = |key: &str| storage.and_then(|s| s.get_string(key));
+        let saved = saved.cloned().unwrap_or_default();
+        let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        if let Some(zoom) = saved["window"]["zoom"].as_f64() {
+            ctx.set_zoom_factor(zoom.clamp(0.5, 3.0) as f32);
+        }
+        for (panel, group, key) in PANELS {
+            if let Some(size) = saved[group][key].as_f64() {
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(size as f32));
+                let state = egui::containers::panel::PanelState { rect };
+                ctx.data_mut(|d| d.insert_persisted(egui::Id::new(panel), state));
+            }
+        }
         let mut app = App {
             out: Outbox { tx, ctx: ctx.clone() },
             inbox,
             link: Link::Offline,
             next_id: 1,
             operations: 0,
-            host: saved("host").unwrap_or_default(),
-            serial: saved("serial").filter(|s| !s.is_empty()),
-            auto_connect: saved("auto_connect").is_some_and(|v| v == "true"),
+            host: text(&saved["telescope"]["address"]).unwrap_or_default(),
+            serial: text(&saved["telescope"]["serial"]),
+            auto_connect: saved["telescope"]["connect_at_start"] == true,
             found: None,
             searching: false,
             connect_dialog: None,
@@ -268,10 +281,13 @@ impl App {
             about: false,
             stopped: Default::default(),
             title: String::new(),
-            window: saved(WINDOW).filter(|w| !is_minimized(w)),
-            web_on: saved("web").is_some_and(|v| v == "true"),
+            window: Place::load(&saved["window"]),
+            maximize: saved["window"]["maximized"] == true,
+            written: saved.clone(),
+            saved_at: Instant::now(),
+            web_on: saved["phone_page"]["on"] == true,
             web: None,
-            access: saved("web_access").and_then(|v| Access::load(&v)).unwrap_or_else(Access::new),
+            access: Access::load(&saved["phone_page"]).unwrap_or_else(Access::new),
             status: Status::default(),
             reconnecting: false,
             operation: None,
@@ -279,8 +295,8 @@ impl App {
             log: VecDeque::new(),
             log_file: folder.as_deref().map(LogFile::new),
             message: None,
-            show_log: saved("show_log").is_none_or(|v| v != "false"),
-            view: View::from_name(&saved("view").unwrap_or_default()),
+            show_log: saved["log"]["show"] != false,
+            view: View::from_name(saved["theme"].as_str().unwrap_or_default()),
             target: String::new(),
             ra: String::new(),
             dec: String::new(),
@@ -312,13 +328,13 @@ impl App {
             stop_pressed: None,
             tab: Tab::Live,
             stacks: Stacks::load(folder.as_deref()),
-            tonight: Tonight::load(&saved("tonight").unwrap_or_default(), folder.clone()),
+            tonight: Tonight::load(&saved["plan"], folder.clone()),
             home: folder,
             save_problem: None,
             live: None,
             measuring: Default::default(),
-            star_minutes: saved("star_minutes")
-                .and_then(|v| v.parse().ok())
+            star_minutes: saved["star_measurement_minutes"]
+                .as_u64()
                 .filter(|m| tracking::MINUTES.contains(m))
                 .unwrap_or(tracking::DEFAULT_MINUTES),
             pattern: "GR".into(),
@@ -329,7 +345,9 @@ impl App {
             fill: false,
             offset: Vec2::ZERO,
             files: Files::default(),
-            save_dir: saved("save_dir").map(PathBuf::from).filter(|p| p.is_dir()),
+            save_dir: text(&saved["captures"]["download_to"])
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir()),
             download: None,
         };
         if let Some(file) = &mut app.log_file {
@@ -343,6 +361,11 @@ impl App {
             app.connect_last();
         }
         app
+    }
+
+    /// Tell the user about a problem from before there was a window.
+    pub fn warn(&mut self, problem: String) {
+        self.say(RED, problem);
     }
 
     /// Let phones on the network watch.
@@ -1024,7 +1047,10 @@ fn describe(e: &Event) -> String {
     text
 }
 
-const WINDOW: &str = "window";
+/// Panels that the user can resize, and where the settings have their size.
+const PANELS: [(&str, &str, &str); 2] =
+    [("log", "log", "height"), ("folders", "captures", "folders_width")];
+const SAVE_EVERY: Duration = Duration::from_secs(30);
 
 /// In the corner where Windows has them, and as there above every dialog.
 fn window_buttons(ctx: &egui::Context) {
@@ -1069,11 +1095,6 @@ fn edge(window: Rect, at: Pos2) -> Option<ResizeDirection> {
         (_, _, true, _) => ResizeDirection::West,
         _ => ResizeDirection::East,
     })
-}
-
-/// Is this how eframe saves a minimized window?
-fn is_minimized(window: &str) -> bool {
-    window.contains("inner_size_points:Some((x:0.0,")
 }
 
 /// A finished operation as text, or the reason it did not finish.
@@ -1150,7 +1171,7 @@ impl App {
                 let text = if continuous { "Go and capture" } else { "Go to target" };
                 go = ui
                     .add_enabled(ready, primary(text))
-                    .on_disabled_hover_text("Needs coordinates, and nothing else running")
+                    .disabled_tip("Needs coordinates, and nothing else running")
                     .clicked();
                 close |= ui.button("Close").clicked();
             });
@@ -1256,11 +1277,11 @@ impl App {
                 };
                 start = ui
                     .add_enabled(viewing && idle, primary(text))
-                    .on_disabled_hover_text("Go to a target or start the camera first")
+                    .disabled_tip("Go to a target or start the camera first")
                     .clicked();
                 if ui
                     .add_enabled(!viewing && idle, egui::Button::new("Start camera"))
-                    .on_hover_text(CAMERA_TIP)
+                    .tip(CAMERA_TIP)
                     .clicked()
                 {
                     self.start_camera();
@@ -1337,8 +1358,8 @@ impl App {
                 self.continuous.is_some(),
                 egui::Checkbox::new(&mut on, "Continuous capture"),
             )
-            .on_hover_text(tip)
-            .on_disabled_hover_text(match self.session().is_some() {
+            .tip(tip)
+            .disabled_tip(match self.session().is_some() {
                 true if self.continuous.is_none() => "This telescope does not have it",
                 _ => tip,
             });
@@ -1351,11 +1372,7 @@ impl App {
                 let edit = egui::TextEdit::singleline(&mut self.capture_frames);
                 let tip = "The capture stops after this many. Scopsy has to stay open and \
                            connected for that. Empty: it goes on until you stop it.";
-                if ui
-                    .add(edit.desired_width(70.0).hint_text("no limit"))
-                    .on_hover_text(tip)
-                    .changed()
-                {
+                if ui.add(edit.desired_width(70.0).hint_text("no limit")).tip(tip).changed() {
                     self.capture_frames.retain(|c| c.is_ascii_digit());
                     self.capture_frames.truncate(5);
                 }
@@ -1435,7 +1452,7 @@ impl App {
                         self.mount(Mount::PolarAlign { restart: true });
                     }
                     let tip = "Measure again in place, after adjusting the tripod";
-                    if ui.button("Re-measure").on_hover_text(tip).clicked() {
+                    if ui.button("Re-measure").tip(tip).clicked() {
                         self.mount(Mount::PolarAlign { restart: false });
                     }
                 });
@@ -1498,7 +1515,7 @@ impl App {
                         let b = egui::Button::new(format!("{by:+}"));
                         let r = ui.add(b.min_size(egui::vec2(44.0, 28.0)));
                         let tip = "Cannot be moved while the telescope is busy";
-                        if r.on_disabled_hover_text(tip).clicked() {
+                        if r.disabled_tip(tip).clicked() {
                             step = Some(by);
                         }
                     }
@@ -1612,7 +1629,7 @@ impl App {
                 }
             });
             let tip = "Close to the outside temperature: dew is likely";
-            r.response.on_hover_text(if dew { format!("{tip}\n{source}") } else { source.into() });
+            r.response.tip(if dew { format!("{tip}\n{source}") } else { source.into() });
         });
         shown.response.rect.width()
     }
@@ -1634,7 +1651,7 @@ impl App {
                         switched |= ui.add(title.sense(egui::Sense::click())).clicked();
                         let tip =
                             if heater == Some(true) { "Switch it off" } else { "Switch it on" };
-                        switched |= style::switch(ui, heater).on_hover_text(tip).clicked();
+                        switched |= style::switch(ui, heater).tip(tip).clicked();
                     });
                     continue;
                 }
@@ -1658,7 +1675,7 @@ impl App {
                 let mut area = title.union(r.rect);
                 area.max.x = ui.max_rect().right() - 8.0;
                 area.min.x += used + 10.0;
-                r.on_hover_text(format!("{tip}. The line shows the last 60 minutes."));
+                r.tip(format!("{tip}. The line shows the last 60 minutes."));
                 if area.width() > 20.0 {
                     temperatures::draw(ui.painter(), area, &lines);
                 }
@@ -1710,14 +1727,59 @@ impl App {
         ]
     }
 
-    /// Save plans, targets and stacks, and say so if that fails.
+    /// Save plans, targets, stacks and settings, and say so if that fails.
     fn write_files(&mut self) {
         let (plans, stacks) = (self.tonight.write_files(), self.stacks.write());
-        let problem = plans.and(stacks).err();
+        let problem = plans.and(stacks).and(self.write_settings()).err();
         if let Some(text) = problem.clone().filter(|_| problem != self.save_problem) {
             self.say(RED, text);
         }
         self.save_problem = problem;
+    }
+
+    fn settings(&self) -> Value {
+        let ctx = &self.out.ctx;
+        let folder = self.save_dir.as_ref().map(|p| p.to_string_lossy());
+        let mut phones = self.access.settings();
+        phones["on"] = json!(self.web_on);
+        let mut window = self.window.settings();
+        if ctx.zoom_factor() != 1.0 {
+            window["zoom"] = json!((ctx.zoom_factor() as f64 * 100.0).round() / 100.0);
+        }
+        let mut all = json!({
+            "captures": {"download_to": folder},
+            "log": {"show": self.show_log},
+            "phone_page": phones,
+            "plan": self.tonight.settings(),
+            "star_measurement_minutes": self.star_minutes,
+            "telescope": {
+                "address": Some(&self.host).filter(|h| !h.is_empty()),
+                "connect_at_start": self.auto_connect,
+                "serial": self.serial,
+            },
+            "theme": self.view.name(),
+            "window": window,
+        });
+        for (panel, group, key) in PANELS {
+            if let Some(state) = egui::containers::panel::PanelState::load(ctx, panel.into()) {
+                let size = if panel == "log" { state.size().y } else { state.size().x };
+                all[group][key] = json!(size.round() as i64);
+            }
+        }
+        settings::tidy(all)
+    }
+
+    /// After the plans, as the settings have those that could not be written.
+    fn write_settings(&mut self) -> Result<(), String> {
+        self.saved_at = Instant::now();
+        let Some(home) = &self.home else { return Ok(()) };
+        let settings = self.settings();
+        if settings != self.written {
+            store::write_json(&settings::path(home), &settings)
+                .map_err(|e| format!("Could not save the settings: {e}"))?;
+            self.written = settings;
+        }
+        Ok(())
     }
 
     /// Collect the measurements, whichever screen is shown.
@@ -1968,8 +2030,8 @@ impl App {
                 let place = egui::Rect::from_center_size(at, egui::vec2(150.0, 34.0));
                 let button =
                     ui.add_enabled_ui(usable, |ui| ui.put(place, primary("Turn on camera")));
-                let button = button.inner.on_hover_text(CAMERA_TIP);
-                if button.on_disabled_hover_text("The telescope is busy").clicked() {
+                let button = button.inner.tip(CAMERA_TIP);
+                if button.disabled_tip("The telescope is busy").clicked() {
                     self.start_camera();
                 }
             }
@@ -2156,14 +2218,14 @@ impl App {
             (host, None) => format!("When Scopsy starts, to {host}"),
         };
         let auto = ui.checkbox(&mut self.auto_connect, "Auto-connect to last scope");
-        if auto.on_hover_text(tip).clicked() {
+        if auto.tip(tip).clicked() {
             ui.close_menu();
         }
         ui.separator();
         let online = self.session().is_some();
         let tip = "Set the telescope's clock from this computer";
         let set_clock = ui.add_enabled(online, egui::Button::new("Set clock"));
-        if set_clock.on_hover_text(tip).clicked() {
+        if set_clock.tip(tip).clicked() {
             ui.close_menu();
             self.quick("Set clock", "set from this computer", |s| s.pi_set_time_now().map(drop));
         }
@@ -2183,14 +2245,14 @@ impl App {
         let usable = self.session().is_some() && !self.reconnecting && self.idle();
         let on = self.camera_on();
         let start = ui.add_enabled(usable && !on, egui::Button::new("Turn on"));
-        if start.on_hover_text(CAMERA_TIP).clicked() {
+        if start.tip(CAMERA_TIP).clicked() {
             ui.close_menu();
             self.start_camera();
         }
         // Not while stacking: that would end the stack without a question.
         let stop = ui.add_enabled(usable && on, egui::Button::new("Turn off"));
         let tip = "Only while the camera is on and the telescope is not stacking or busy";
-        if stop.on_disabled_hover_text(tip).clicked() {
+        if stop.disabled_tip(tip).clicked() {
             ui.close_menu();
             self.camera_asked = None;
             self.quick(CAMERA, "stopped", |s| s.iscope_stop_view(None).map(drop));
@@ -2239,7 +2301,7 @@ impl App {
                     .min_size(egui::vec2(90.0, 34.0));
                 let tip = "Stop the plan, slewing, focusing and stacking";
                 let online = self.session().is_some();
-                if ui.add_enabled(online, button).on_hover_text(tip).clicked() {
+                if ui.add_enabled(online, button).tip(tip).clicked() {
                     self.stop();
                 }
                 if online {
@@ -2459,7 +2521,7 @@ impl App {
                     ui.add_space(4.0);
                     let field = egui::TextEdit::singleline(&mut phone.pin).desired_width(64.0);
                     let field = ui.add(field.char_limit(web::LONGEST_PIN));
-                    field.on_hover_text("Another PIN signs out every phone");
+                    field.tip("Another PIN signs out every phone");
                     phone.pin.retain(|c| c.is_ascii_digit());
                     pin_missing = !web::is_pin(&phone.pin);
                     let color = if pin_missing { RED } else { DIM };
@@ -2617,30 +2679,23 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // It is hidden during the first frame.
+        if !self.maximize {
+            self.window.see(&ctx.input(|i| i.viewport().clone()), ctx.zoom_factor());
+        } else if ctx.cumulative_pass_nr() > 0 {
+            self.maximize = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        } else {
+            ctx.request_repaint();
+        }
         self.draw(ctx);
+        if self.saved_at.elapsed() > SAVE_EVERY {
+            self.write_files();
+        }
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let save_dir = self.save_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
-        // eframe has just saved a minimized window as having no size, and would
-        // open it like that the next time.
-        match storage.get_string(WINDOW) {
-            Some(w) if is_minimized(&w) => {
-                storage.set_string(WINDOW, self.window.clone().unwrap_or_default())
-            }
-            w => self.window = w,
-        }
-        storage.set_string("host", self.host.clone());
-        storage.set_string("serial", self.serial.clone().unwrap_or_default());
-        storage.set_string("auto_connect", self.auto_connect.to_string());
-        storage.set_string("save_dir", save_dir.unwrap_or_default());
-        storage.set_string("view", self.view.name().into());
-        storage.set_string("show_log", self.show_log.to_string());
-        storage.set_string("star_minutes", self.star_minutes.to_string());
-        storage.set_string("web", self.web_on.to_string());
-        storage.set_string("web_access", self.access.settings());
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.write_files();
-        storage.set_string("tonight", self.tonight.settings());
     }
 }
 
@@ -2934,7 +2989,7 @@ mod tests {
             ..Default::default()
         };
         b.app.heater = Some(true);
-        b.app.tonight = Tonight::load(r#"{"lat": "51.5", "lon": "0"}"#, None);
+        b.app.tonight = Tonight::load(&json!({"lat": "51.5", "lon": "0"}), None);
         let site = b.app.tonight.site().unwrap();
         assert!(b.app.weather.due(site, Instant::now()));
         let weather = Weather { temperature: -3.2, dew_point: -4.0 };
@@ -3083,20 +3138,8 @@ mod tests {
 
     #[test]
     fn connects_at_the_start_if_wanted() {
-        #[derive(Default)]
-        struct Saved(std::collections::HashMap<String, String>);
-        use eframe::Storage;
-        impl Storage for Saved {
-            fn get_string(&self, key: &str) -> Option<String> {
-                self.0.get(key).cloned()
-            }
-            fn set_string(&mut self, key: &str, value: String) {
-                self.0.insert(key.into(), value);
-            }
-            fn flush(&mut self) {}
-        }
-        let mut saved = Saved::default();
-        let start = |saved: &Saved| {
+        let mut saved = Value::Null;
+        let start = |saved: &Value| {
             let ctx = egui::Context::default();
             Bench { app: App::new(&ctx, Some(saved), None), ctx }
         };
@@ -3108,14 +3151,13 @@ mod tests {
             assert_eq!(b.app.auto_connect, on);
             assert!(matches!(b.app.link, Link::Offline), "only at the next start");
             (b.app.target, b.app.ra, b.app.dec) = ("M 31".into(), "0.7".into(), "41".into());
-            eframe::App::save(&mut b.app, &mut saved);
+            saved = b.app.settings();
             let b = start(&saved);
             assert_eq!([&b.app.target, &b.app.ra, &b.app.dec], [""; 3], "not kept");
             assert_eq!(matches!(b.app.link, Link::Connecting), on);
             assert_eq!(b.app.host, "127.0.0.1");
         }
-        saved.set_string("auto_connect", "true".into());
-        saved.set_string("host", String::new());
+        saved["telescope"] = json!({"connect_at_start": true, "address": ""});
         assert!(matches!(start(&saved).app.link, Link::Offline), "no telescope yet");
     }
 
@@ -3123,7 +3165,7 @@ mod tests {
     fn the_view_colours_everything() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        b.app.tonight = Tonight::load(r#"{"lat": "51.5", "lon": "0"}"#, None);
+        b.app.tonight = Tonight::load(&json!({"lat": "51.5", "lon": "0"}), None);
         b.app.tonight.add("M 31".into(), 0.7123, 41.269, false);
         b.app.note(RED, "something happened");
         // Whether any red, green and blue is on the screen.
@@ -3596,47 +3638,41 @@ mod tests {
         assert!(b.app.preferences.is_none() && b.app.operation.is_none());
     }
 
-    #[derive(Default)]
-    struct Settings(std::collections::HashMap<String, String>);
-
-    impl eframe::Storage for Settings {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.into(), value);
-        }
-        fn flush(&mut self) {}
-    }
-
     #[test]
-    fn a_minimized_window_keeps_its_size_for_the_next_start() {
-        use eframe::{App as _, Storage as _};
-        let shown = "(fullscreen:false,inner_size_points:Some((x:1490.0,y:1073.0)))";
-        let minimized = "(fullscreen:false,inner_size_points:Some((x:0.0,y:0.0)))";
+    fn settings_are_short_and_survive_a_restart() {
+        let temp = store::tests::Temp::new("app-settings");
+        let read = || settings::read(&temp.0, &temp.0).0;
         let ctx = egui::Context::default();
-        let mut settings = Settings::default();
-        let mut app = App::new(&ctx, None, None);
-        for (saved, kept) in [(minimized, ""), (shown, shown), (minimized, shown)] {
-            settings.set_string(WINDOW, saved.into());
-            app.save(&mut settings);
-            assert_eq!(settings.get_string(WINDOW).unwrap(), kept);
-        }
-        // Also from settings that an earlier version has left behind.
-        settings.set_string(WINDOW, minimized.into());
-        let mut app = App::new(&ctx, Some(&settings), None);
+        let mut b = Bench { app: App::new(&ctx, None, Some(temp.0.clone())), ctx };
+        b.app.host = "192.0.2.5".into();
+        b.app.save_dir = Some(temp.0.clone());
+        b.app.view = View::Red;
+        b.app.show_log = true;
+        b.frame(vec![]);
+        b.app.write_files();
+        let saved = read();
         assert_eq!(
-            (app.window.as_ref(), &app.access.settings()),
-            (None, &settings.0["web_access"])
+            (&saved["telescope"]["address"], &saved["theme"]),
+            (&json!("192.0.2.5"), &json!("Red"))
         );
-        let tiny = Rect::from_min_size(Pos2::ZERO, egui::vec2(64.0, 64.0));
-        let input = RawInput { screen_rect: Some(tiny), ..Default::default() };
-        drop(ctx.run(input, |ctx| app.draw(ctx)));
+        assert_eq!(saved["log"]["height"], 130);
+        assert!(saved.to_string().len() < 1000, "{saved}");
+
+        let mut edited = saved;
+        edited["log"]["height"] = json!(200);
+        edited["window"] = json!({"x": 5, "y": 6, "width": 1100, "height": 700, "maximized": true,
+                                  "zoom": 1.2});
+        store::write_json(&settings::path(&temp.0), &edited).unwrap();
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, Some(&edited), Some(temp.0.clone())), ctx };
+        b.frame(vec![]);
+        b.app.write_files();
+        assert_eq!(read(), edited);
+        assert_eq!(b.app.save_dir.as_ref(), Some(&temp.0));
     }
 
     #[test]
     fn the_time_between_star_measurements_is_a_preference() {
-        use eframe::App as _;
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         assert_eq!(b.app.star_minutes, 2);
@@ -3656,11 +3692,10 @@ mod tests {
                 shown = choice.into();
             }
         }
-        let mut settings = Settings::default();
-        b.app.save(&mut settings);
+        let mut settings = b.app.settings();
         assert_eq!(App::new(&b.ctx, Some(&settings), None).star_minutes, 15);
-        for (saved, used) in [("0", 0), ("3", 2), ("", 2)] {
-            settings.0.insert("star_minutes".into(), saved.into());
+        for (saved, used) in [(json!(0), 0), (json!(3), 2), (json!(""), 2)] {
+            settings["star_measurement_minutes"] = saved;
             assert_eq!(App::new(&b.ctx, Some(&settings), None).star_minutes, used);
         }
     }
@@ -4325,7 +4360,7 @@ mod tests {
         b.drag(button, button);
         assert!(!b.app.mount_window);
         b.click("Plan");
-        b.wait("the site", |a| a.tonight.settings().contains("\"lat\":\"53.500\""));
+        b.wait("the site", |a| a.tonight.settings()["lat"] == "53.500");
 
         // The night in progress, or the coming one, has room near its end.
         for (name, x) in [("M 31", 1150.0), ("M 81", 1250.0)] {

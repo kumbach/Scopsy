@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::night;
 use crate::store;
 use crate::style::{self, primary, DIM, PANEL_TEXT};
+use crate::tip::Tip;
 use crate::tracking::{legend, Trend};
 
 /// A restart of the app during a stack does not make it two, for this long.
@@ -448,8 +449,8 @@ impl Stack {
             };
             let link = egui::Link::new(RichText::new("view subs").size(12.0));
             let link = ui.add_enabled(why_not.is_none(), link);
-            let link = link.on_hover_text("Show the single exposures in Captures");
-            if link.on_disabled_hover_text(why_not.unwrap_or_default()).clicked() {
+            let link = link.tip("Show the single exposures in Captures");
+            if link.disabled_tip(why_not.unwrap_or_default()).clicked() {
                 clicked = Some(Click::Subs);
             }
         });

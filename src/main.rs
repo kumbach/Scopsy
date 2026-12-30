@@ -10,18 +10,23 @@ mod night;
 mod review;
 mod search;
 mod session;
+mod settings;
 mod sky;
 mod store;
 mod style;
 mod temperatures;
+mod tip;
 mod tonight;
 mod tracking;
 mod weather;
 mod web;
+mod window;
 
 use std::path::PathBuf;
 
 use eframe::egui;
+
+use crate::window::Place;
 
 /// Only for what the user puts there; what the app saves goes to `store`.
 fn exe_dir_file(name: &str) -> PathBuf {
@@ -39,25 +44,30 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
-    // Next to the exe only if there is no home folder.
-    let old_settings = exe_dir_file("settings.cfg");
-    let folder = store::folder();
-    let settings = folder.as_ref().map_or(old_settings.clone(), |f| f.join("settings.cfg"));
-    if let Err(e) = store::adopt_settings(&old_settings, &settings) {
-        eprintln!("could not copy the earlier settings: {e}");
-    }
+    let (folder, unmoved) = store::folder().unzip();
+    let (settings, unread) = match &folder {
+        Some(folder) => settings::read(folder, &exe_dir_file("")),
+        None => Default::default(),
+    };
+    let place = Place::load(&settings["window"]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 850.0])
-            .with_min_inner_size([1000.0, 600.0])
+            .with_inner_size(place.size())
+            .with_min_inner_size(window::LEAST)
             .with_decorations(false) // the menu bar stands in for the title bar
             .with_icon(app_icon()),
-        persistence_path: Some(settings),
+        window_builder: Some(Box::new(move |window| place.put(window))),
         ..Default::default()
     };
     eframe::run_native(
         "Scopsy",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, cc.storage, folder)))),
+        Box::new(move |cc| {
+            let mut app = app::App::new(&cc.egui_ctx, Some(&settings), folder);
+            for problem in [unmoved.flatten(), unread].into_iter().flatten() {
+                app.warn(problem);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

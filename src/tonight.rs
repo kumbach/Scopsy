@@ -13,6 +13,7 @@ use crate::search::{self, Search};
 use crate::sky::{self, Site};
 use crate::store;
 use crate::style::{self, primary, AMBER, DIM};
+use crate::tip::Tip;
 
 const COLORS: [Color32; 8] = [
     Color32::from_rgb(111, 177, 255),
@@ -280,9 +281,8 @@ impl Default for Tonight {
 
 impl Tonight {
     /// From the settings and the files in `folder`, the app's own.
-    pub fn load(text: &str, folder: Option<PathBuf>) -> Self {
+    pub fn load(v: &Value, folder: Option<PathBuf>) -> Self {
         let mut s = Tonight { folder, ..Default::default() };
-        let v: Value = serde_json::from_str(text).unwrap_or_default();
         let field = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
         (s.lat, s.lon) = (field("lat"), field("lon"));
         s.own_site = v["own_site"].as_bool().unwrap_or(false);
@@ -347,7 +347,7 @@ impl Tonight {
             }
         }
         if plans.is_empty() {
-            s.open_older(&v);
+            s.open_older(v);
             return s;
         }
         let index = v["current"].as_u64().unwrap_or(0) as usize;
@@ -479,7 +479,7 @@ impl Tonight {
 
     /// Everything but the targets and the plans, unless they could not be
     /// written to their files.
-    pub fn settings(&self) -> String {
+    pub fn settings(&self) -> Value {
         let mut targets = self.targets_content();
         if self.written_targets.as_ref() == Some(&targets) {
             targets.clear();
@@ -489,10 +489,16 @@ impl Tonight {
             .filter(|(p, content)| p.written.as_ref() != Some(content))
             .map(|(p, content)| json!({"name": p.name, "plan": content}))
             .collect();
-        json!({"lat": self.lat, "lon": self.lon, "own_site": self.own_site,
-               "min_altitude": self.min_altitude, "noon": self.noon, "targets": targets,
-               "plan": self.plans[self.current].name, "plans": unwritten})
-        .to_string()
+        let mut v = json!({"lat": self.lat, "lon": self.lon, "own_site": self.own_site,
+                           "min_altitude": self.min_altitude,
+                           "plan": self.plans[self.current].name});
+        if !targets.is_empty() {
+            v["targets"] = json!(targets);
+        }
+        if !unwritten.is_empty() {
+            v["plans"] = json!(unwritten);
+        }
+        v
     }
 
     /// The current plan. It has its own copy of the targets, so it survives
@@ -974,7 +980,7 @@ impl Tonight {
             let only = self.search.only();
             let add = egui::Button::new("Add").min_size(vec2(46.0, 30.0));
             let add = ui.add_enabled(only.is_some(), add);
-            if add.on_disabled_hover_text("Choose one from the list").clicked() || enter {
+            if add.disabled_tip("Choose one from the list").clicked() || enter {
                 chosen = only;
             }
         });
@@ -1093,7 +1099,7 @@ impl Tonight {
         let more = [cut.then_some(&t.name), Some(&t.notes).filter(|n| !n.is_empty())];
         let more: Vec<_> = more.into_iter().flatten().map(String::as_str).collect();
         if !more.is_empty() && !r.context_menu_opened() {
-            r.on_hover_text(more.join("\n"));
+            r.tip(more.join("\n"));
         }
         if edit {
             self.edit_target(i);
@@ -1433,11 +1439,11 @@ impl Tonight {
                                 }
                             })
                             .response
-                            .on_hover_text("Default is the exposure set in Live View")
-                            .on_disabled_hover_text("Needs firmware 9 or later");
+                            .tip("Default is the exposure set in Live View")
+                            .disabled_tip("Needs firmware 9 or later");
                     });
                     style::filter_list(ui, ("filter", i), &mut t.lp_filter);
-                    if ui.button("✖").on_hover_text("Take out of the plan").clicked() {
+                    if ui.button("✖").tip("Take out of the plan").clicked() {
                         remove = Some(i);
                     }
                     ui.end_row();
@@ -1458,17 +1464,17 @@ impl Tonight {
             ui.add_enabled_ui(app.plan_options, |ui| {
                 let why = "Needs a connected telescope with firmware 9 or later";
                 ui.checkbox(&mut self.refocus, "Refocus on each target")
-                    .on_disabled_hover_text(why);
-                ui.checkbox(&mut self.park, "Park when finished").on_disabled_hover_text(why);
+                    .disabled_tip(why);
+                ui.checkbox(&mut self.park, "Park when finished").disabled_tip(why);
             });
             ui.add_space(12.0);
             ui.label("Minimum altitude");
             ui.add(egui::DragValue::new(&mut self.min_altitude).range(0.0..=80.0).suffix("°"))
-                .on_hover_text("Targets lower than this are marked");
+                .tip("Targets lower than this are marked");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if app.running {
                     let text = "The telescope is running a plan.\nChanges here do not reach it.";
-                    ui.label(RichText::new(text).size(12.0).color(style::GREEN)).on_hover_text(
+                    ui.label(RichText::new(text).size(12.0).color(style::GREEN)).tip(
                         "It got its own copy at the start, with its times and whether to park. To \
                          change it, stop it and start the plan again.",
                     );
@@ -1481,12 +1487,12 @@ impl Tonight {
                 };
                 let button = primary("Start this plan").min_size(vec2(140.0, 36.0));
                 let r = ui.add_enabled(blocked.is_none(), button);
-                if r.on_disabled_hover_text(blocked.unwrap_or_default()).clicked() {
+                if r.disabled_tip(blocked.unwrap_or_default()).clicked() {
                     action = Some(self.start(app.now, app.plan_options));
                 }
                 if let Some(s) = app.exposure_s {
                     let text = RichText::new(format!("{s} s exposures")).color(DIM);
-                    ui.add(egui::Label::new(text).truncate()).on_hover_text(
+                    ui.add(egui::Label::new(text).truncate()).tip(
                         "Set this under Capture in Live View. An exposure chosen in the table is used \
                          instead, but the telescope uses one for the whole plan.",
                     );
@@ -1780,6 +1786,7 @@ mod tests {
 
         // Both survive a restart.
         let mut again = Tonight::load(&t.settings(), None);
+        again.refresh(b.now);
         assert_eq!((again.current, &again.blocks), (0, &t.blocks));
         again.select_plan(1);
         assert_eq!(again.targets[again.blocks[0].target].name, "M 81");
@@ -1787,13 +1794,16 @@ mod tests {
 
     #[test]
     fn older_settings_become_a_plan() {
-        let text = r#"{"noon": 1000000, "notes": "old", "park": false,
+        let old = r#"{"noon": 1000000, "notes": "old", "park": false,
             "targets": [{"name": "M 31", "ra": 0.7, "dec": 41.0, "exposure_s": 30}],
             "blocks": [[0, 1019800, 1030000]]}"#;
-        let t = Tonight::load(text, None);
+        let t = Tonight::load(&serde_json::from_str(old).unwrap(), None);
         assert_eq!(t.blocks, [Block { target: 0, start: 1_019_800, end: 1_030_000 }]);
         assert_eq!((t.notes.as_str(), t.park, t.targets[0].exposure_s), ("old", false, Some(30)));
-        assert_eq!(Tonight::load(&t.settings(), None).blocks, t.blocks);
+        let mut again = Tonight::load(&t.settings(), None);
+        again.refresh(1_000_000);
+        let hours = |t: &Tonight| t.blocks[0].start - t.noon;
+        assert_eq!(hours(&again), hours(&t));
         assert_eq!(t.plans[0].name, UNTITLED);
     }
 
@@ -1822,8 +1832,9 @@ mod tests {
         b.tonight.new_plan("Second".into());
         b.tonight.select_plan(0);
         let settings = b.tonight.settings();
-        assert!(settings.contains("\"plans\":[]"), "{settings}");
+        assert!(settings.get("plans").is_none(), "{settings}");
         let mut again = Tonight::load(&settings, folder.clone());
+        again.refresh(b.now);
         assert_eq!((&again.blocks, again.notes.as_str()), (&b.tonight.blocks, "cold"));
         assert_eq!(again.plans.iter().map(|p| &p.name).collect::<Vec<_>>().len(), 2);
 
@@ -1843,21 +1854,21 @@ mod tests {
         let path = temp.0.join("My Targets.json");
         let read =
             || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
-        let mut t = Tonight::load("", folder.clone());
+        let mut t = Tonight::load(&Value::Null, folder.clone());
         t.write_files().unwrap();
         assert!(!path.exists(), "nothing to save yet");
         assert!(t.name_taken("my targets"), "a plan would overwrite the list");
 
         // From the settings of an earlier version.
-        let old = r#"{"targets": [{"name": "M 31", "ra": 0.7, "dec": 41.0, "color": 2}]}"#;
-        let mut t = Tonight::load(old, folder.clone());
+        let old = json!({"targets": [{"name": "M 31", "ra": 0.7, "dec": 41.0, "color": 2}]});
+        let mut t = Tonight::load(&old, folder.clone());
         t.write_files().unwrap();
         assert_eq!(
             read(),
             json!([{"name": "M 31", "ra": 0.7, "dec": 41.0, "notes": "",
                     "color": 2}])
         );
-        assert!(t.settings().contains("\"targets\":[]"));
+        assert!(t.settings().get("targets").is_none());
         t.add("M 81".into(), 9.926, 69.07, false);
         assert_eq!(read().as_array().unwrap().len(), 2, "saved at once");
 
@@ -2147,6 +2158,7 @@ mod tests {
         let row = b.find("M 81");
         b.drag(row, b.line(0.4));
         let mut again = Tonight::load(&b.tonight.settings(), None);
+        again.refresh(b.now);
         assert_eq!((&again.targets, &again.blocks), (&b.tonight.targets, &b.tonight.blocks));
         again.refresh(b.now + 60);
         assert_eq!(again.blocks.len(), 1);
@@ -2155,7 +2167,8 @@ mod tests {
         again.remove(0);
         assert_eq!(again.targets[0].name, "M 81");
         // Damaged settings are not fatal.
-        assert!(Tonight::load("{\"targets\": 3, \"blocks\": [[9, 1, 2]]", None).targets.is_empty());
+        let damaged = json!({"targets": 3, "blocks": [[9, 1, 2]]});
+        assert!(Tonight::load(&damaged, None).targets.is_empty());
     }
 
     #[test]
