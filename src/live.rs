@@ -1,7 +1,7 @@
 //! Turns the telescope's image stream into pictures egui can show.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +18,42 @@ pub struct Shared {
     pub latest: Mutex<Option<Latest>>,
     /// Once a stack exists, single exposures are ignored until this is reset.
     stacked: AtomicBool,
+    /// How many frames this capture has, as the status says. Zero without a capture.
+    frames: AtomicI64,
+    /// They become a stack. In a continuous capture they are only saved.
+    stacking: AtomicBool,
+    /// Counts the pictures that show those frames.
+    arrived: AtomicU64,
+}
+
+/// When to ask for an image. While frames come in, only when there is another one:
+/// until then the telescope would send the same image again.
+#[derive(Default)]
+struct Asking {
+    /// What the last request was for, and the pictures that had arrived by then.
+    frames: Option<i64>,
+    arrived: u64,
+    /// Since then, a fifth of a second each.
+    ticks: u32,
+}
+
+impl Asking {
+    /// Called with every tick.
+    fn due(&mut self, frames: i64, arrived: u64, receiving: bool) -> bool {
+        self.ticks += 1;
+        let due = match self.frames {
+            None => true,
+            // A raw stack can take half a minute to arrive: let it finish.
+            _ if receiving => false,
+            Some(last) if last != frames => true,
+            // Without frames there is no telling, and an answer may get lost.
+            _ => self.ticks >= 25 && (frames == 0 || self.arrived == arrived),
+        };
+        if due {
+            *self = Asking { frames: Some(frames), arrived, ticks: 0 };
+        }
+        due
+    }
 }
 
 pub struct Latest {
@@ -58,6 +94,9 @@ impl Live {
                 let (out, ctx, pattern) = (shared_state.clone(), ctx.clone(), pattern.clone());
                 let stream = ImageStream::start(ip, camera, move |frame| {
                     if let Some(picture) = decode(&frame, &out, &pattern) {
+                        if picture.stacked || !out.stacking.load(Ordering::Acquire) {
+                            out.arrived.fetch_add(1, Ordering::AcqRel);
+                        }
                         static PICTURES: AtomicU64 = AtomicU64::new(1);
                         *lock(&out.latest) = Some(Latest {
                             id: PICTURES.fetch_add(1, Ordering::Relaxed),
@@ -70,21 +109,17 @@ impl Live {
                     }
                 });
                 if let Ok(stream) = stream {
-                    let mut tick = 0;
+                    let mut asking = Asking::default();
                     while stream.is_running() && !stopped.load(Ordering::Acquire) {
-                        // Every 5 seconds, ask for the stack or, until there is
-                        // one, for the latest exposure. A raw stack can take
-                        // longer than that to arrive: let it finish.
-                        if tick >= 25 && !stream.is_receiving() {
-                            tick = 0;
-                        }
-                        if tick == 0 {
+                        let frames = shared_state.frames.load(Ordering::Acquire);
+                        let arrived = shared_state.arrived.load(Ordering::Acquire);
+                        // For the stack or, until there is one, the latest exposure.
+                        if asking.due(frames, arrived, stream.is_receiving()) {
                             let _ = stream.request_stacked();
                             if !shared_state.stacked.load(Ordering::Acquire) {
                                 let _ = stream.request_current();
                             }
                         }
-                        tick += 1;
                         thread::sleep(Duration::from_millis(200));
                     }
                 }
@@ -97,6 +132,12 @@ impl Live {
             }
         });
         Live { shared, stop }
+    }
+
+    /// How many frames the capture that is running has, and whether they are stacked.
+    pub fn set_frames(&self, frames: i64, stacking: bool) {
+        self.shared.stacking.store(stacking, Ordering::Release);
+        self.shared.frames.store(frames, Ordering::Release);
     }
 
     /// Show single exposures again, for a new target.
@@ -167,6 +208,25 @@ mod tests {
         assert!(decode(&stack, &shared, "GR").is_some());
         shared.stacked.store(false, Ordering::Release);
         assert!(decode(&exposure, &shared, "GR").is_some(), "of the next target");
+    }
+
+    #[test]
+    fn asks_again_only_for_another_frame() {
+        // How often it asks in this many seconds.
+        let run = |a: &mut Asking, seconds: u32, frames, arrived, receiving| {
+            (0..seconds * 5).filter(|_| a.due(frames, arrived, receiving)).count()
+        };
+        let mut a = Asking::default();
+        assert_eq!(run(&mut a, 20, 0, 0, false), 4, "every 5 seconds until the first frame");
+        assert_eq!(run(&mut a, 1, 1, 4, false), 1, "at once");
+        assert_eq!(run(&mut a, 60, 1, 5, false), 0, "it is there");
+        assert_eq!(run(&mut a, 1, 2, 5, false), 1);
+        assert_eq!(run(&mut a, 30, 2, 5, true), 0, "still arriving");
+        assert_eq!(run(&mut a, 10, 3, 6, true), 0, "even with another frame");
+        assert_eq!(run(&mut a, 1, 3, 6, false), 1);
+        assert_eq!(run(&mut a, 10, 3, 6, false), 2, "nothing came");
+        assert_eq!(run(&mut a, 1, 0, 7, false), 1, "the capture is over, or a new one began");
+        assert_eq!(run(&mut Asking::default(), 1, 12, 0, false), 1, "of a capture under way");
     }
 
     #[test]

@@ -75,22 +75,24 @@ to `scopsy.1.log` and a new one is started; the last five are kept.
 
 Switch on **☰ / Preferences... / Let phones on this network watch and move the
 mount**, open the address
-shown there in the phone's browser, and enter the PIN. The page has these tabs:
+shown there in the phone's browser, and enter the PIN (123456 unless you change it). The page has these tabs:
 
 - **Mount** has the same controls as the window of the mount. Hold an arrow to move: the
   telescope stops within about a second after you let go, or if the phone loses the network.
+  **Dew Heater** can be switched at any time, also while the telescope is busy.
 - **Live** shows the latest preview image, and below it the trend.
 - **Status** shows the readings, the details and the log.
 - **Observations** lists the stacks that have ended. It is updated when you open it.
 
 **Stop**, next to the tabs, does the same as **STOP** in the window, without asking. Anyone
-with the PIN can stop the telescope and move its mount, but nothing else.
+with the PIN, or on your network if you switch the PIN off, can stop the telescope and move its mount, but nothing else.
 
 - The computer has to stay on, with Scopsy running. Windows may ask to let Scopsy through
   its firewall the first time: allow it on private networks.
 - The page is plain HTTP on port 8480. Use it on your own network, and do not forward the
   port to the internet.
-- **New PIN** signs out every phone.
+- The PIN has 2 to 6 digits. Changing it signs out every phone. Without **Ask for a PIN** the
+  page opens for anyone on your network.
 
 ## Good to know
 
@@ -123,11 +125,10 @@ with the PIN can stop the telescope and move its mount, but nothing else.
 - While the camera is off, the button in the middle of the view turns it on. **☰ / Tele Camera** turns it on
   and off too, but not off while the telescope is stacking or busy.
 - A direction button moves the telescope for up to a second after release.
-- **Mount** at the top of **Live View** sets the mount mode.
-  The telescope can change it only by folding its arm, so choosing a different mode moves it.
 - **☰ / Preferences...** sets how stacked images reach the live preview: **JPG** is
   quick and already stretched, **FIT (raw)** is unstretched 16-bit data, but about 50 MB an
   image. The telescope keeps this setting, and shares it with the phone app.
+- While stacking, the live preview is updated when a frame has been added, so not after a dropped one.
 - Slewing within 20 degrees of the Sun asks for confirmation. The direction
   buttons do not check.
 - Closing the app or losing Wi-Fi does not stop a running stack.
@@ -148,8 +149,8 @@ with the PIN can stop the telescope and move its mount, but nothing else.
   or click the box of one of them. The arrow keys move the highlight, and extend it
   with Shift. Page Up and Page Down scroll the thumbnails by a page, Ctrl+Home and Ctrl+End go to
   the first and the last, and the highlight moves along.
-- The folder button in **Captures** opens the selected folder in Windows Explorer, or
-  without one the telescope's shared folder, `\\<its address>\EMMC Images`.
+- Right-click a folder in the list of **Captures** to open it in Windows Explorer. **All folders**
+  and the groups open the telescope's shared folder, `\\<its address>\EMMC Images`.
 - While the telescope is plugged into a computer with USB, its images are a drive on that computer, and
   **Captures** cannot show them. Eject the drive and unplug the cable, then press the refresh button.
 - Downloads skip files you already have, so an interrupted one can be resumed.

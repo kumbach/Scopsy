@@ -54,6 +54,8 @@ pub enum Mount {
     OpenArm,
     Park,
     Track(bool),
+    /// Not the mount, but beside its controls. Also while the telescope is busy.
+    Heater(bool),
     /// From the beginning, or else only measure again.
     PolarAlign {
         restart: bool,
@@ -73,6 +75,8 @@ impl Mount {
             ["park"] => Mount::Park,
             ["track", "on"] => Mount::Track(true),
             ["track", "off"] => Mount::Track(false),
+            ["heater", "on"] => Mount::Heater(true),
+            ["heater", "off"] => Mount::Heater(false),
             ["align"] => Mount::PolarAlign { restart: true },
             ["measure"] => Mount::PolarAlign { restart: false },
             ["move", angle @ ("0" | "90" | "180" | "270"), speed @ ("0" | "1" | "2")] => {
@@ -96,31 +100,50 @@ impl Question {
     }
 }
 
-/// What a phone needs to get in: the PIN once, and from then on the token.
+/// What a phone needs to get in: the PIN once, and from then on the token. Without
+/// `ask_pin` nothing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Access {
     pub pin: String,
+    pub ask_pin: bool,
     token: String,
+}
+
+pub const LONGEST_PIN: usize = 6;
+
+/// Two to six digits.
+pub fn is_pin(text: &str) -> bool {
+    (2..=LONGEST_PIN).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl Access {
     pub fn new() -> Self {
-        let mut rng = rand::rngs::OsRng;
-        Access {
-            pin: format!("{:06}", rng.gen_range(0..1_000_000)),
-            token: format!("{:032x}", rng.gen::<u128>()),
-        }
+        let token = format!("{:032x}", rand::rngs::OsRng.gen::<u128>());
+        Access { pin: "123456".into(), ask_pin: true, token }
+    }
+
+    /// With this PIN, if it is one. Another PIN signs out every phone.
+    pub fn change(&self, pin: &str, ask_pin: bool) -> Self {
+        let access = if is_pin(pin) && pin != self.pin {
+            Access { pin: pin.into(), ..Access::new() }
+        } else {
+            self.clone()
+        };
+        Access { ask_pin, ..access }
     }
 
     pub fn load(saved: &str) -> Option<Self> {
         let (pin, token) = saved.split_once(' ')?;
-        let digits = pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit());
+        let (token, ask_pin) = match token.strip_suffix(" open") {
+            Some(token) => (token, false),
+            None => (token, true),
+        };
         let hex = token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit());
-        (digits && hex).then(|| Access { pin: pin.into(), token: token.into() })
+        (is_pin(pin) && hex).then(|| Access { pin: pin.into(), ask_pin, token: token.into() })
     }
 
     pub fn settings(&self) -> String {
-        format!("{} {}", self.pin, self.token)
+        format!("{} {}{}", self.pin, self.token, if self.ask_pin { "" } else { " open" })
     }
 }
 
@@ -288,6 +311,9 @@ impl Board {
     }
 
     fn login(&self, pin: &str) -> Reply {
+        if !lock(&self.access).ask_pin {
+            return text(200, "ok"); // the page still asked for it
+        }
         let mut wrong = lock(&self.wrong);
         if wrong.0 >= TRIES {
             if wrong.1.elapsed() < PAUSE {
@@ -309,7 +335,11 @@ impl Board {
     }
 
     fn knows(&self, request: &Request) -> bool {
-        let expected = format!("{COOKIE}={}", lock(&self.access).token);
+        let access = lock(&self.access).clone();
+        if !access.ask_pin {
+            return true;
+        }
+        let expected = format!("{COOKIE}={}", access.token);
         let mut cookies = request.headers().iter().filter(|h| h.field.equiv("Cookie"));
         cookies.any(|h| h.value.as_str().split(';').any(|c| c.trim() == expected))
     }
@@ -412,7 +442,7 @@ pub mod tests {
 
     #[test]
     fn needs_the_pin() {
-        let access = Access { pin: "012345".into(), token: "a".repeat(32) };
+        let access = Access { pin: "012345".into(), ask_pin: true, token: "a".repeat(32) };
         assert_eq!(Access::load(&access.settings()), Some(access.clone()));
         assert_eq!(Access::load("12 x"), None);
         let s = server(&access);
@@ -436,8 +466,8 @@ pub mod tests {
         assert_eq!(state["picture"], Value::Null);
         assert_eq!(get(s.port, "/image", Some(&access)).0, 404);
 
-        let new = Access::new();
-        assert!(new.pin.len() == 6 && Access::load(&new.settings()).is_some());
+        let new = access.change("98", true);
+        assert_eq!(Access::load(&new.settings()), Some(new.clone()));
         s.set_access(new.clone());
         assert_eq!(get(s.port, "/state", Some(&access)).0, 401, "signed out");
         for _ in 0..TRIES {
@@ -445,6 +475,35 @@ pub mod tests {
         }
         assert_eq!(login(s.port, &new.pin).0, 429, "has to wait");
         assert_eq!(get(s.port, "/state", Some(&new)).0, 200, "who is in stays in");
+    }
+
+    #[test]
+    fn the_pin_is_optional() {
+        let access = Access::new();
+        assert_eq!((access.pin.as_str(), access.ask_pin), ("123456", true));
+        for (pin, good) in [
+            ("12", true),
+            ("012345", true),
+            ("", false),
+            ("1", false),
+            ("1234567", false),
+            ("12a", false),
+            ("1 2", false),
+        ] {
+            assert_eq!(is_pin(pin), good, "{pin:?}");
+            assert_eq!(access.change(pin, true) != access, good, "{pin:?}");
+        }
+        assert_eq!(access.change("123456", true), access, "nobody is signed out");
+        let open = access.change("123456", false);
+        assert_eq!(Access::load(&open.settings()), Some(open.clone()));
+
+        let s = server(&open);
+        assert_eq!(get(s.port, "/state", None).0, 200);
+        assert_eq!(login(s.port, "99"), (200, None), "a page that still asked");
+        assert_eq!(stop(s.port, None, false), 403, "still not from another page");
+        assert_eq!(post(s.port, "/mount", "jump", None, true), 400);
+        s.set_access(open.change("123456", true));
+        assert_eq!(get(s.port, "/state", None).0, 401);
     }
 
     #[test]
@@ -491,6 +550,7 @@ pub mod tests {
         let up = Mount::Move { angle: 90, speed: 2 };
         assert_eq!(Mount::parse("move 90 2"), Some(up));
         assert_eq!(Mount::parse("track off"), Some(Mount::Track(false)));
+        assert_eq!(Mount::parse("heater on"), Some(Mount::Heater(true)));
         for wrong in ["", "move", "move 45 1", "move 90 3", "move 90 1 1", "track", "park "] {
             assert_eq!(Mount::parse(wrong), None, "{wrong:?}");
         }

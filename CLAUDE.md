@@ -9,8 +9,9 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
   `review.rs` the Observations tab and the record of stacks, `tracking.rs` the trend of star size, star count and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
   `files.rs` the Captures tab (tree and thumbnails, it returns what the app has to do),
+  `temperatures.rs` the lines of the last hour beside the temperatures,
   `logfile.rs` the log on disk and its rotation,
-  `web.rs` and `web.html` the page for phones (it can watch, stop and control the mount; behind a PIN, off by default)
+  `web.rs` and `web.html` the page for phones (it can watch, stop and control the mount; behind an optional PIN, off by default)
 - `src/catalog.rs` finds objects in `catalog.sqlite` (made from Stellarium's catalogue by
   `examples/catalog.rs`, copied next to the exe by `build.rs`), `search.rs` the list of matches
 - `seestar/` control library, a port of seestarpy (GPL-3.0-only, so the app is too;

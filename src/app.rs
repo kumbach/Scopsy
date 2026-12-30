@@ -29,6 +29,7 @@ use crate::store;
 use crate::style::{
     self, header, primary, Icon, View, WindowButton, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED,
 };
+use crate::temperatures::{self, Temperatures};
 use crate::tonight::{self, Tonight};
 use crate::tracking::{self, Trend};
 use crate::weather::Reports;
@@ -62,6 +63,7 @@ const QUIET: [&str; 10] = [
 ];
 
 const GITHUB: &str = "https://github.com/kumbach/Scopsy";
+const USER_GUIDE: &str = "https://github.com/kumbach/Scopsy/wiki";
 
 /// The preferences as chosen in the dialog, not saved yet.
 #[derive(Default)]
@@ -77,7 +79,9 @@ struct Preferences {
 /// The web page, as in the dialog.
 struct Phone {
     on: bool,
-    access: Access,
+    ask_pin: bool,
+    /// As typed, so it may be too short.
+    pin: String,
     /// Where to find it.
     address: String,
 }
@@ -119,8 +123,6 @@ enum Confirm {
     OneExposure(u32, Box<seestar::plan::Plan>),
     PowerOff,
     Restart,
-    /// Equatorial, or else alt-az.
-    MountMode(bool),
     StopCapture,
 }
 
@@ -195,6 +197,7 @@ pub struct App {
     /// How many frames a continuous capture takes, as typed. Empty for no limit.
     capture_frames: String,
     heater: Option<bool>,
+    temperatures: Temperatures,
     /// When the user last switched it. A status from just before that must not
     /// switch it back.
     heater_set: Option<Instant>,
@@ -223,6 +226,8 @@ pub struct App {
     star_minutes: u64,
     pattern: String,
     texture: Option<egui::TextureHandle>,
+    /// When the image on screen arrived.
+    image_at: Option<Instant>,
     image: Option<(Image, bool)>,
     /// Relative to the size at which the whole image fits.
     zoom: f32,
@@ -294,6 +299,7 @@ impl App {
             continuous: None,
             capture_frames: String::new(),
             heater: None,
+            temperatures: Temperatures::default(),
             heater_set: None,
             weather: Reports::default(),
             speed: 1,
@@ -315,6 +321,7 @@ impl App {
                 .unwrap_or(tracking::DEFAULT_MINUTES),
             pattern: "GR".into(),
             texture: None,
+            image_at: None,
             image: None,
             zoom: 1.0,
             fill: false,
@@ -390,6 +397,7 @@ impl App {
         match () {
             _ if self.session().is_none() => Some("Not connected to a telescope"),
             _ if self.reconnecting => Some("The connection to the telescope is down"),
+            _ if matches!(mount, Mount::Heater(_)) => None,
             _ if !self.idle() => Some("The telescope is busy"),
             _ if stopped && matches!(mount, Mount::Move { .. }) => Some("Stopped"),
             _ => None,
@@ -437,6 +445,7 @@ impl App {
                 "ready": online && !self.reconnecting && self.idle(),
                 "tracking": self.status.tracking.unwrap_or(false),
                 "eq": self.status.eq_mode == Some(true),
+                "heater": self.heater.filter(|_| online && !self.reconnecting),
             },
             "problem": problem,
             "readings": readings,
@@ -568,6 +577,7 @@ impl App {
         self.camera_asked = None;
         self.measuring.restart();
         self.heater = None;
+        self.temperatures = Temperatures::default();
     }
 
     fn connected(&mut self, id: u64, ready: Ready) {
@@ -643,6 +653,9 @@ impl App {
                 }
                 Msg::Status(id, status) if current == Some(id) => {
                     self.status = *status;
+                    let s = &self.status;
+                    let (scope, sensor) = (s.temperature_c, s.sensor_temperature_c);
+                    self.temperatures.add(Instant::now(), scope, sensor);
                     if self.stacking() {
                         self.stack_asked = None;
                     }
@@ -927,30 +940,6 @@ impl App {
         }
     }
 
-    /// Switch between equatorial and alt-az, which moves the arm.
-    fn change_mount_mode(&mut self, eq: bool) {
-        self.stopped = Default::default();
-        let stopped = self.stopped.clone();
-        let name = format!("Switch to {} mode", mode_name(eq));
-        self.operate(&name, move |s, e| {
-            let mount = s.get_device_state(&["mount"])?;
-            if mount["mount"]["close"] == true {
-                let opened = s.open_arm(&mut *e)?;
-                if !opened.is_complete() {
-                    return Ok(opened);
-                }
-            }
-            if stopped.load(Ordering::Acquire) {
-                return Err(Error::Protocol("stopped".into()));
-            }
-            let parked = s.park_in_mode(eq, e)?;
-            if parked.is_complete() && s.is_eq_mode()? != eq {
-                return Err(Error::Protocol("the telescope kept its earlier mode".into()));
-            }
-            Ok(parked)
-        });
-    }
-
     /// Move while a direction button is held. Each command lasts one second,
     /// so the telescope stops by itself soon after the button is released.
     /// After STOP, here or on a phone, or a problem it has to be pressed again.
@@ -974,6 +963,7 @@ impl App {
                 self.status.tracking = Some(on);
                 self.quick("Tracking", "changed", move |s| s.scope_set_track_state(on).map(drop));
             }
+            Mount::Heater(on) => self.switch_heater(on),
             Mount::PolarAlign { restart } => {
                 self.operate("Polar alignment", move |s, e| s.polar_align(restart, 3, e))
             }
@@ -1631,8 +1621,7 @@ impl App {
         let online = matches!(self.link, Link::Online(_));
         let heater = self.heater;
         let mut switched = false;
-        let (eq, idle) = (self.status.eq_mode, self.idle());
-        let mut chosen = eq;
+        let now = Instant::now();
         ui.columns(items.len(), |columns| {
             for (ui, (label, value, color)) in columns.iter_mut().zip(items) {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -1647,42 +1636,34 @@ impl App {
                     });
                     continue;
                 }
-                ui.label(title);
+                let title = ui.label(title).rect;
+                let text = value.clone().unwrap_or_default();
                 let (value, color) = value.map_or(("-".into(), DIM), |v| (v, color));
-                let value = RichText::new(value)
-                    .size(if label == "Mount" { 14.0 } else { 15.0 })
-                    .color(color);
-                if label == "Mount" && online && eq.is_some() {
-                    ui.add_enabled_ui(idle, |ui| {
-                        let list = egui::ComboBox::from_id_salt("mount_mode")
-                            .width(ui.available_width() - 4.0)
-                            .truncate()
-                            .selected_text(value)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut chosen, Some(true), mode_name(true));
-                                ui.selectable_value(&mut chosen, Some(false), mode_name(false));
-                            });
-                        list.response
-                            .on_hover_text("Change the mount mode")
-                            .on_disabled_hover_text(
-                                "Cannot be changed while the telescope is busy",
-                            );
-                    });
-                    continue;
-                }
+                let value = RichText::new(value).size(15.0).color(color);
                 let r = ui.add(egui::Label::new(value).truncate());
-                match label {
-                    "Scope temp" => drop(r.on_hover_text("Inside the telescope")),
-                    "Sensor temp" => drop(r.on_hover_text("The main camera's sensor")),
-                    _ => {}
+                let (lines, tip) = match label {
+                    "Scope temp" => (self.temperatures.scope(now), "Inside the telescope"),
+                    "Sensor temp" => (self.temperatures.sensor(now), "The main camera's sensor"),
+                    _ => continue,
+                };
+                // The labels are as wide as the column, unlike their text.
+                let width = |text: String, size| {
+                    let font = egui::FontId::proportional(size);
+                    ui.painter().layout_no_wrap(text, font, DIM).size().x
+                };
+                let used = width(label.into(), 12.0).max(width(text, 15.0));
+                // As high as both, in what they leave of the column.
+                let mut area = title.union(r.rect);
+                area.max.x = ui.max_rect().right() - 8.0;
+                area.min.x += used + 10.0;
+                r.on_hover_text(format!("{tip}. The line shows the last 60 minutes."));
+                if area.width() > 20.0 {
+                    temperatures::draw(ui.painter(), area, &lines);
                 }
             }
         });
         if switched {
             self.switch_heater(heater != Some(true));
-        }
-        if let (Some(eq), true) = (chosen, chosen != eq) {
-            self.confirm = Some(Confirm::MountMode(eq));
         }
     }
 
@@ -1699,6 +1680,14 @@ impl App {
             Some(d) if d > 0 => format!("{n} stacked, {d} dropped"),
             _ => format!("{n} stacked"),
         })
+    }
+
+    /// Of the capture that is running, or else of the next one.
+    fn exposure(&self) -> Option<String> {
+        let running = self.status.exposure_ms.map(|ms| ms / 1000.0);
+        let next = self.exposure_s.map(f64::from);
+        let seconds = if self.stacking() { running.or(next) } else { next.or(running) };
+        seconds.map(|s| format!("{s} s"))
     }
 
     /// The exposure of all stacked or saved frames together.
@@ -1864,10 +1853,12 @@ impl App {
     fn image_bar(&self, ui: &mut egui::Ui) {
         let [first, second] = self.position();
         let frames = ("Frames", self.frames());
-        let items = [("Filter", self.filter()), first, second, frames];
+        let gain = ("Gain", self.status.gain.map(|g| format!("{g:.0}")));
+        let exposure = ("Exposure", self.exposure());
+        let items = [exposure, ("Filter", self.filter()), gain, first, second, frames];
         let items = items.into_iter().chain([("Integration", self.integration())]);
         // The frames need the most room, for the dropped ones.
-        let shares = [0.12, 0.2, 0.2, 0.3, 0.18];
+        let shares = [0.1, 0.09, 0.07, 0.16, 0.16, 0.27, 0.15];
         let mut rect = ui.available_rect_before_wrap();
         let width = rect.width();
         for ((label, value), share) in items.zip(shares) {
@@ -1929,6 +1920,8 @@ impl App {
         let live = self.live.as_ref().filter(|_| self.camera_on());
         let new: Option<Picture> = live.and_then(|l| lock(&l.shared.picture).take());
         if let Some(p) = new {
+            // It may have come while another tab was open.
+            self.image_at = live.and_then(|l| lock(&l.shared.latest).as_ref().map(|l| l.at));
             self.show_image(p.view);
             self.image = Some((p.image, p.stacked));
         }
@@ -1980,6 +1973,10 @@ impl App {
             }
         }
 
+        if let (Some(at), true) = (self.image_at, self.texture.is_some()) {
+            // The clock in the bottom bar redraws this every second.
+            image_age(&ui.painter_at(rect), rect, at.elapsed());
+        }
         let taken = self.show_weather(ui, rect);
         let bar = egui::Rect::from_min_size(
             rect.min + egui::vec2(8.0, 8.0),
@@ -2078,11 +2075,21 @@ impl App {
             self.close_dialogs();
             self.preferences = Some(Preferences::default());
         }
-        if ui.button("About").clicked() {
-            ui.close_menu();
-            self.close_dialogs();
-            self.about = true;
-        }
+        ui.menu_button("Help", |ui| {
+            for (name, url) in [("Scopsy User Guide", USER_GUIDE), ("Scopsy Project Home", GITHUB)]
+            {
+                if ui.button(name).clicked() {
+                    ui.close_menu();
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            ui.separator();
+            if ui.button("About").clicked() {
+                ui.close_menu();
+                self.close_dialogs();
+                self.about = true;
+            }
+        });
         ui.separator();
         if ui.button("Exit").clicked() {
             ui.close_menu();
@@ -2246,6 +2253,7 @@ impl App {
     /// The free part of the menu bar stands in for the title bar, which the window does not have.
     fn move_window(&self, ui: &mut egui::Ui) {
         let free = ui.available_rect_before_wrap();
+        app_title(ui, free);
         let free = ui.interact(free, ui.id().with("move"), Sense::click_and_drag());
         if free.double_clicked() {
             let maximized = ui.input(|i| i.viewport().maximized).unwrap_or(false);
@@ -2384,10 +2392,12 @@ impl App {
         let show_log = prefs.show_log.get_or_insert(self.show_log);
         let phone = prefs.phone.get_or_insert_with(|| Phone {
             on: self.web_on,
-            access: self.access.clone(),
+            ask_pin: self.access.ask_pin,
+            pin: self.access.pin.clone(),
             address: self.web_address(self.web.as_ref().map_or(web::PORT, |w| w.port)),
         });
         let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        let mut pin_missing = false;
         style::dialog(ctx, below_menu, egui::vec2(420.0, 404.0), "Preferences", |ui| {
             ui.add_enabled_ui(current.is_some(), |ui| {
                 ui.horizontal(|ui| {
@@ -2437,12 +2447,21 @@ impl App {
             if phone.on {
                 ui.label(format!("Open {}", phone.address));
                 ui.horizontal(|ui| {
-                    ui.label(format!("PIN {}", phone.access.pin));
-                    ui.add_space(8.0);
-                    let tip = "Also signs out every phone that is using the old one";
-                    if ui.button("New PIN").on_hover_text(tip).clicked() {
-                        phone.access = Access::new();
+                    ui.checkbox(&mut phone.ask_pin, "Ask for a PIN");
+                    if !phone.ask_pin {
+                        ui.label(
+                            RichText::new("Anyone on this network gets in").color(style::AMBER),
+                        );
+                        return;
                     }
+                    ui.add_space(4.0);
+                    let field = egui::TextEdit::singleline(&mut phone.pin).desired_width(64.0);
+                    let field = ui.add(field.char_limit(web::LONGEST_PIN));
+                    field.on_hover_text("Another PIN signs out every phone");
+                    phone.pin.retain(|c| c.is_ascii_digit());
+                    pin_missing = !web::is_pin(&phone.pin);
+                    let color = if pin_missing { RED } else { DIM };
+                    ui.label(RichText::new("2 to 6 digits").size(12.0).color(color));
                 });
             }
             let text = "They also see past stacks, and can stop the telescope. The page is not \
@@ -2452,7 +2471,7 @@ impl App {
             ui.checkbox(show_log, "Show Log");
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                save = ui.add(primary("Save")).clicked();
+                save = ui.add_enabled(!pin_missing, primary("Save")).clicked();
                 cancel |= ui.button("Cancel").clicked();
             });
         });
@@ -2472,7 +2491,7 @@ impl App {
         self.star_minutes = prefs.star_minutes.unwrap_or(self.star_minutes);
         self.show_log = prefs.show_log.unwrap_or(self.show_log);
         let Some(phone) = prefs.phone else { return };
-        self.access = phone.access;
+        self.access = self.access.change(&phone.pin, phone.ask_pin);
         self.web_on = phone.on;
         match &self.web {
             Some(_) if !phone.on => {
@@ -2524,15 +2543,6 @@ impl App {
                  the telescope is back, which can take a few minutes."
                     .into(),
                 "Restart",
-            ),
-            Confirm::MountMode(eq) => (
-                "Change the mount mode?",
-                format!(
-                    "This moves the telescope: it opens the arm if it is folded, then folds it \
-                     in {} mode. Keep the arm clear.",
-                    mode_name(*eq)
-                ),
-                "Change mode",
             ),
             Confirm::StopCapture => (
                 "Stop the current capture?",
@@ -2597,14 +2607,6 @@ impl App {
                     self.quick("Power off", "shutting down", |s| s.pi_shutdown().map(drop))
                 }
                 (true, Some(Confirm::StopCapture)) => self.stop_capture(),
-                (true, Some(Confirm::MountMode(eq))) => {
-                    // Something may have started while the question was open.
-                    if self.idle() {
-                        self.change_mount_mode(eq);
-                    } else {
-                        self.say(RED, "The mount mode was not changed: the telescope is busy");
-                    }
-                }
                 _ => {}
             }
         }
@@ -2643,6 +2645,11 @@ impl eframe::App for App {
 impl App {
     fn draw(&mut self, ctx: &egui::Context) {
         self.receive();
+        if let Some(live) = &self.live {
+            let s = &self.status;
+            let frames = s.stacked_frames.or(s.saved_frames).filter(|_| self.stacking());
+            live.set_frames(frames.unwrap_or(0), s.saved_frames.is_none());
+        }
         self.track();
         self.forget_old_images();
         self.update_title(ctx);
@@ -2784,6 +2791,37 @@ impl App {
                 }
             });
     }
+}
+
+/// The name of the app, in the middle of the window or as near to it as the `free` part
+/// of the bar allows.
+fn app_title(ui: &egui::Ui, free: Rect) {
+    let font = egui::FontId::proportional(17.0);
+    let p = ui.painter();
+    let text = p.layout_no_wrap("Scopsy for Seestar".into(), font, Color32::WHITE);
+    let (half, margin) = (text.size() / 2.0, 12.0);
+    if free.width() < text.size().x + 2.0 * margin {
+        return;
+    }
+    let (left, right) = (free.left() + margin + half.x, free.right() - margin - half.x);
+    let x = ui.ctx().screen_rect().center().x.clamp(left, right);
+    let at = Pos2::new(x, free.center().y) - half;
+    // There is no bold font: drawn twice, a little apart, it looks like one.
+    p.galley(at, text.clone(), Color32::WHITE);
+    p.galley(at + egui::vec2(0.8, 0.0), text, Color32::WHITE);
+}
+
+/// How long ago the image was updated, at the bottom right of the preview.
+fn image_age(p: &egui::Painter, view: Rect, age: Duration) {
+    let text = match age.as_secs() {
+        s @ 0..60 => format!("Updated {s} s ago"),
+        s => format!("Updated {} min ago", s / 60),
+    };
+    let text = p.layout_no_wrap(text, egui::FontId::proportional(13.0), PANEL_TEXT);
+    let size = text.size() + egui::vec2(16.0, 8.0);
+    let place = Rect::from_min_size(view.max - size - egui::vec2(8.0, 8.0), size);
+    p.rect_filled(place, 4.0, Color32::from_black_alpha(150));
+    p.galley(place.min + egui::vec2(8.0, 4.0), text, PANEL_TEXT);
 }
 
 #[cfg(test)]
@@ -3434,7 +3472,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.menu(&["Preferences..."]);
-        b.menu(&["About"]);
+        b.menu(&["Help", "About"]);
         assert!(b.app.about && b.app.preferences.is_none(), "one at a time");
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         assert!(b.find("Scopsy").is_some() && b.find(&version).is_some());
@@ -3670,11 +3708,39 @@ mod tests {
         assert_eq!(b.app.web_state()["mount"]["ready"], false);
 
         b.menu(&["Preferences..."]);
-        assert!(b.find(&format!("PIN {}", old.pin)).is_some());
-        b.click("New PIN");
+        assert!(b.find("123456").is_some() && b.find("New PIN").is_none());
+        // Over what is there.
+        let write = |b: &mut Bench, old: &str, new: &str| {
+            b.click(old);
+            for pressed in [true, false] {
+                b.frame(vec![egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }]);
+            }
+            b.frame(vec![egui::Event::Text(new.into())]);
+            b.frame(vec![]);
+        };
+        write(&mut b, "123456", "9876543");
+        assert!(b.find("987654").is_some(), "no longer than six");
+        write(&mut b, "987654", "4x");
         b.click("Save");
+        assert!(b.app.preferences.is_some() && b.app.access == old, "one digit is too short");
+        write(&mut b, "4", "42");
+        b.click("Save");
+        assert_eq!(b.app.access.pin, "42");
         assert_eq!(web::tests::get(port, "/state", Some(&old)).0, 401);
         assert_eq!(web::tests::get(port, "/state", Some(&b.app.access)).0, 200);
+        for status in [200, 401] {
+            b.menu(&["Preferences..."]);
+            b.click("Ask for a PIN");
+            assert_eq!(b.find("42").is_some(), status == 401);
+            b.click("Save");
+            assert_eq!(web::tests::get(port, "/state", None).0, status);
+        }
         set(&mut b, "Save");
         assert!(b.app.web.is_none() && !b.app.web_on);
     }
@@ -3707,6 +3773,12 @@ mod tests {
         assert_eq!(post(&mut b, "/mount", "move 90 1"), 409, "still held somewhere");
         b.wait("the stop", |a| a.log.iter().any(|l| l.2 == "Stop: done"));
         assert_eq!(post(&mut b, "/mount", "park"), 200);
+        let heater = b.app.heater.unwrap();
+        let switch = if heater { "heater off" } else { "heater on" };
+        assert!(!b.app.idle());
+        assert_eq!(post(&mut b, "/mount", switch), 200, "also while busy");
+        assert_eq!(b.app.web_state()["mount"]["heater"], !heater);
+        b.wait("the heater", |a| a.status.dew_heater == Some(!heater));
         b.wait("parking", |a| a.operation.is_none() && a.status.parked == Some(true));
         let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
         assert!(failed.is_empty(), "{failed:?}");
@@ -3729,6 +3801,8 @@ mod tests {
         b.frame(vec![]);
         assert!(b.find("Turn on camera").is_none() && b.find("Waiting for an image").is_some());
         b.wait("an image", |a| a.texture.is_some());
+        b.frame(vec![]);
+        assert!(b.app.image_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10)));
         b.wait("the status", |a| a.status.running_stage() == Some("ContinuousExposure"));
         assert!(b.app.web_images().is_some_and(|l| lock(&l.latest).is_some()));
         assert_eq!(b.app.web_state()["camera"], true);
@@ -3940,60 +4014,141 @@ mod tests {
         b.wait("the arm", |a| a.status.parked == Some(true));
     }
 
-    /// Run `cargo run -p seestar --example simulator -- --fast` first.
     #[test]
-    #[ignore = "needs the simulator, started with --fast"]
-    fn changes_the_mount_mode_only_if_it_differs() {
+    fn the_mount_is_only_shown() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
-        b.app.connect("127.0.0.1".into());
-        b.wait("the connection", |a| a.session().is_some());
-        let start = b.app.status.eq_mode.unwrap();
-        let list = format!("{}, parked", mode_name(start));
-        b.wait("the arm", |a| a.status.parked == Some(true));
-        b.click(&list);
-        b.click(mode_name(start));
-        assert!(b.app.confirm.is_none() && b.app.operation.is_none(), "nothing to change");
-
-        // STOP while the arm opens: it must not go on to fold it.
-        b.click(&list);
-        b.click(mode_name(!start));
-        b.click("Change mode");
-        assert!(b.app.operation.is_some());
-        b.click("STOP");
-        std::thread::sleep(Duration::from_secs(4));
+        let s = &mut b.app.status;
+        (s.eq_mode, s.parked, s.tracking) = (Some(false), Some(false), Some(true));
+        // There is room for the longest text.
+        let fits = b.frame(vec![]).shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "ALT/AZ, tracking" && !t.galley.elided,
+            _ => false,
+        });
+        assert!(fits);
+        b.click("ALT/AZ, tracking");
         b.frame(vec![]);
-        let scope = b.app.session().unwrap().scope.clone();
-        assert_eq!(scope.is_eq_mode().unwrap(), start);
-        scope.park(|_| {}).unwrap();
+        assert!(b.find("EQ").is_none() && b.app.confirm.is_none());
+    }
 
-        for (eq, answer) in [(!start, "Cancel"), (!start, "Change mode"), (start, "Change mode")] {
-            b.wait("the arm", |a| a.status.parked == Some(true));
-            let now = b.app.status.eq_mode.unwrap();
-            b.click(&format!("{}, parked", mode_name(now)));
-            b.click(mode_name(eq));
-            assert!(b.find("Change the mount mode?").is_some() && b.app.operation.is_none());
-            b.click(answer);
-            assert!(b.app.confirm.is_none());
-            // There is room for the longest text next to the arrow.
-            let mut s = b.app.status.clone();
-            (s.eq_mode, s.parked, s.tracking) = (Some(false), Some(false), Some(true));
-            let kept = std::mem::replace(&mut b.app.status, s);
-            let fits = b.frame(vec![]).shapes.iter().any(|s| match &s.shape {
-                egui::Shape::Text(t) => t.galley.text() == "ALT/AZ, tracking" && !t.galley.elided,
-                _ => false,
-            });
-            assert!(fits);
-            b.app.status = kept;
-            let expected = if answer == "Cancel" { now } else { eq };
-            assert_eq!(b.app.operation.is_some(), expected != now);
-            b.wait("the mode", |a| {
-                a.operation.is_none()
-                    && a.status.eq_mode == Some(expected)
-                    && a.status.parked == Some(true)
-            });
+    #[test]
+    fn the_last_hour_is_beside_the_temperatures() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.status.temperature_c = Some(-10.5);
+        b.app.status.sensor_temperature_c = Some(-10.5);
+        // The lines in the bar with the readings.
+        let lines = |b: &mut Bench, width: f32| {
+            let size = egui::vec2(width, 700.0);
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+            let input = RawInput { screen_rect, ..Default::default() };
+            drop(b.ctx.run(input.clone(), |ctx| b.app.draw(ctx)));
+            let out = b.ctx.run(input, |ctx| b.app.draw(ctx));
+            let text = |text: &str| {
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+            };
+            let ends = [text("Scope temp"), text("Sensor temp")];
+            let next = [text("Sensor temp"), text("Dew heater")];
+            let found: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(p) if p.points.len() > 50 => {
+                        Some(Rect::from_points(&p.points))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for ((line, end), next) in found.iter().zip(ends).zip(next) {
+                assert!(line.left() > end.unwrap().right() && line.right() < next.unwrap().left());
+                assert!(line.width() > 20.0, "{line:?}");
+            }
+            found.len()
+        };
+        assert_eq!(lines(&mut b, 1400.0), 0);
+        let now = Instant::now();
+        for s in (0..=3600).rev().step_by(30) {
+            let t = Some(s as f64 / 600.0);
+            b.app.temperatures.add(now.checked_sub(Duration::from_secs(s)).unwrap(), t, t);
         }
-        assert!(b.app.log.iter().any(|l| l.2.ends_with("mode: done")));
+        assert_eq!((lines(&mut b, 1400.0), lines(&mut b, 1000.0)), (2, 2));
+    }
+
+    #[test]
+    fn the_name_is_in_the_middle_of_the_bar() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.frame(vec![]);
+        let middle = b.ctx.screen_rect().center().x;
+        let (at, tab) = (b.find("Scopsy for Seestar").unwrap(), b.find("Captures").unwrap());
+        assert!((at.x - middle).abs() < 2.0 && (at.y - tab.y).abs() < 3.0, "{at:?} {tab:?}");
+        // The smallest window there can be, with a telescope that has a name.
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 600.0))),
+            ..Default::default()
+        };
+        drop(b.ctx.run(input.clone(), |ctx| b.app.draw(ctx)));
+        let out = b.ctx.run(input, |ctx| b.app.draw(ctx));
+        let place = |text: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let (title, tab) = (place("Scopsy for Seestar"), place("Captures").unwrap());
+        let right = place("Not connected").unwrap();
+        assert!(title.is_some_and(|t| t.left() > tab.right() && t.right() < right.left()));
+    }
+
+    #[test]
+    fn the_help_menu_opens_the_pages() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        for (name, url) in [
+            ("Scopsy User Guide", "https://github.com/kumbach/Scopsy/wiki"),
+            ("Scopsy Project Home", "https://github.com/kumbach/Scopsy"),
+        ] {
+            b.menu(&["Help"]);
+            let [guide, home, about] = ["Scopsy User Guide", "Scopsy Project Home", "About"]
+                .map(|text| b.find(text).unwrap().y);
+            assert!(guide < home && home < about);
+            let pos = b.find(name).unwrap();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            b.frame(vec![egui::Event::PointerMoved(pos)]);
+            b.frame(vec![button(true)]);
+            let opened = b.frame(vec![button(false)]).platform_output.open_url;
+            assert_eq!(opened.unwrap().url, url);
+            b.frame(vec![]);
+            assert!(b.find(name).is_none(), "the menu is closed");
+        }
+    }
+
+    #[test]
+    fn the_age_of_the_image_is_at_the_bottom_right() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.status.stage = Some("ContinuousExposure".into());
+        for (age, text) in [(12, "Updated 12 s ago"), (150, "Updated 2 min ago")] {
+            b.app.image_at = Instant::now().checked_sub(Duration::from_secs(age));
+            b.app.texture = None;
+            b.frame(vec![]);
+            assert!(b.find(text).is_none(), "only with an image");
+            let image = egui::ColorImage::new([40, 30], Color32::GRAY);
+            b.app.texture = Some(b.ctx.load_texture("test", image, Default::default()));
+            b.frame(vec![]);
+            let (at, bar) = (b.find(text).unwrap(), b.find("Filter").unwrap());
+            assert!(at.x > 1100.0 && (10.0..60.0).contains(&(bar.y - at.y)), "{at:?} {bar:?}");
+        }
     }
 
     #[test]
@@ -4032,10 +4187,16 @@ mod tests {
             stacked_frames: Some(12),
             dropped_frames: Some(1),
             exposure_ms: Some(400_000.0),
+            gain: Some(80.0),
             target_name: Some("NGC 7000".into()),
             free_mb: Some(2048),
             ..Default::default()
         };
+        assert_eq!(b.app.exposure().as_deref(), Some("400 s"));
+        b.app.exposure_s = Some(20);
+        assert_eq!(b.app.exposure().as_deref(), Some("20 s"), "of the next capture");
+        b.app.status.stage = Some("Stack".into());
+        assert_eq!(b.app.exposure().as_deref(), Some("400 s"), "of the one that is running");
         let equatorial = ["05h 30m 00s", "-05° 24m 00s"];
         let alt_az = ["31.2°", "180.0° S"];
         for (eq, shown, hidden) in [(true, equatorial, alt_az), (false, alt_az, equatorial)] {
@@ -4043,11 +4204,12 @@ mod tests {
                 b.app.status.eq_mode = Some(eq);
                 b.app.status.filter = Some(filter);
                 b.frame(vec![]);
-                let at = [name, shown[0], shown[1], "12 stacked, 1 dropped", "01:20:00"]
-                    .map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
+                let at =
+                    ["400 s", name, "80", shown[0], shown[1], "12 stacked, 1 dropped", "01:20:00"]
+                        .map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
                 assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0));
                 // Across the window, above the log.
-                assert!(at[0].x < 100.0 && at[4].x > 1110.0 && at[0].y > 600.0, "{at:?}");
+                assert!(at[0].x < 100.0 && at[6].x > 1110.0 && at[0].y > 600.0, "{at:?}");
                 assert!(at[0].y < b.find("Log").unwrap().y);
                 assert!(hidden.iter().all(|text| b.find(text).is_none()));
             }

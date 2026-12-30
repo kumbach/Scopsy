@@ -219,46 +219,32 @@ pub enum Icon {
     },
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum SmallIcon {
-    /// An arrow that goes round.
-    Refresh,
-    Folder,
-}
-
-/// A button that fits in a header. Its `name` is shown when pointed at, and has to
-/// be a different one for every button on the screen.
-pub fn small_icon_button(ui: &mut egui::Ui, icon: SmallIcon, name: &str) -> egui::Response {
+/// A button that fits in a header, with an arrow that goes round. Its `name` is shown
+/// when pointed at, and has to be a different one for every button on the screen.
+pub fn refresh_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
     let (_, rect) = ui.allocate_space(egui::vec2(24.0, 18.0));
     let response = ui.interact(rect, egui::Id::new(name), egui::Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
-    let look = ui.style().interact(&response);
-    let color = look.fg_stroke.color;
-    let stroke = egui::Stroke::new(1.5_f32, color);
+    // On the header itself, in the colour of its text.
+    let color = if ui.is_enabled() { Color32::BLACK } else { Color32::from_gray(120) };
+    let shade = match () {
+        _ if response.is_pointer_button_down_on() => 70,
+        _ if response.hovered() => 35,
+        _ => 0,
+    };
     let p = ui.painter();
-    p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
+    p.rect_filled(rect, 3.0, Color32::from_black_alpha(shade));
+    // Clockwise, with the gap at the top right, where the head is.
     let at = |x: f32, y: f32| rect.center() + egui::vec2(x, y);
-    match icon {
-        SmallIcon::Refresh => {
-            // Clockwise, with the gap at the top right, where the head is.
-            let round = |degrees: f32| {
-                let (y, x) = degrees.to_radians().sin_cos();
-                at(5.5 * x, 5.5 * y)
-            };
-            let arc = (0..=20).map(|i| round(15.0 + 14.5 * i as f32)).collect();
-            p.add(egui::Shape::line(arc, stroke));
-            let head = vec![at(6.8, -7.0), at(6.8, -1.2), at(1.0, -1.2)];
-            p.add(egui::Shape::convex_polygon(head, color, egui::Stroke::NONE));
-        }
-        SmallIcon::Folder => {
-            let tab =
-                [(-7.0, 5.5), (-7.0, -5.5), (-2.0, -5.5), (0.0, -3.5), (7.0, -3.5), (7.0, 5.5)];
-            let tab = tab.iter().map(|&(x, y)| at(x, y)).collect();
-            p.add(egui::Shape::closed_line(tab, stroke));
-            p.line_segment([at(-7.0, -1.0), at(7.0, -1.0)], stroke);
-        }
-    }
+    let round = |degrees: f32| {
+        let (y, x) = degrees.to_radians().sin_cos();
+        at(5.5 * x, 5.5 * y)
+    };
+    let arc = (0..=20).map(|i| round(15.0 + 14.5 * i as f32)).collect();
+    p.add(egui::Shape::line(arc, egui::Stroke::new(1.5_f32, color)));
+    let head = vec![at(6.8, -7.0), at(6.8, -1.2), at(1.0, -1.2)];
+    p.add(egui::Shape::convex_polygon(head, color, egui::Stroke::NONE));
     response.on_hover_text(name)
 }
 

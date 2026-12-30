@@ -13,6 +13,7 @@ mod session;
 mod sky;
 mod store;
 mod style;
+mod temperatures;
 mod tonight;
 mod tracking;
 mod weather;
