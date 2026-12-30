@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, ColorImage};
 use image::{codecs::jpeg::JpegEncoder, imageops, RgbImage};
 use rand::Rng;
+use seestar::{Indicator, Volume};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
@@ -56,6 +57,9 @@ pub enum Mount {
     Track(bool),
     /// Not the mount, but beside its controls. Also while the telescope is busy.
     Heater(bool),
+    /// These two as well.
+    Volume(Volume),
+    Indicator(Indicator),
     /// From the beginning, or else only measure again.
     PolarAlign {
         restart: bool,
@@ -73,10 +77,14 @@ impl Mount {
         Some(match words[..] {
             ["open"] => Mount::OpenArm,
             ["park"] => Mount::Park,
-            ["track", "on"] => Mount::Track(true),
-            ["track", "off"] => Mount::Track(false),
-            ["heater", "on"] => Mount::Heater(true),
-            ["heater", "off"] => Mount::Heater(false),
+            ["tracking", "On"] => Mount::Track(true),
+            ["tracking", "Off"] => Mount::Track(false),
+            ["heater", "On"] => Mount::Heater(true),
+            ["heater", "Off"] => Mount::Heater(false),
+            ["volume", name] => Mount::Volume(Volume::ALL.into_iter().find(|v| v.name() == name)?),
+            ["indicator", name] => {
+                Mount::Indicator(Indicator::ALL.into_iter().find(|i| i.name() == name)?)
+            }
             ["align"] => Mount::PolarAlign { restart: true },
             ["measure"] => Mount::PolarAlign { restart: false },
             ["move", angle @ ("0" | "90" | "180" | "270"), speed @ ("0" | "1" | "2")] => {
@@ -546,8 +554,11 @@ pub mod tests {
 
         let up = Mount::Move { angle: 90, speed: 2 };
         assert_eq!(Mount::parse("move 90 2"), Some(up));
-        assert_eq!(Mount::parse("track off"), Some(Mount::Track(false)));
-        assert_eq!(Mount::parse("heater on"), Some(Mount::Heater(true)));
+        assert_eq!(Mount::parse("tracking Off"), Some(Mount::Track(false)));
+        assert_eq!(Mount::parse("heater On"), Some(Mount::Heater(true)));
+        assert_eq!(Mount::parse("volume Mute"), Some(Mount::Volume(Volume::Mute)));
+        assert_eq!(Mount::parse("indicator High"), Some(Mount::Indicator(Indicator::High)));
+        assert_eq!(Mount::parse("volume High"), None);
         for wrong in ["", "move", "move 45 1", "move 90 3", "move 90 1 1", "track", "park "] {
             assert_eq!(Mount::parse(wrong), None, "{wrong:?}");
         }

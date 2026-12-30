@@ -39,13 +39,13 @@ mod error;
 mod event;
 mod files;
 pub mod plan;
-mod status;
 pub mod stars;
+mod status;
 pub mod stream;
 
 pub use auth::SigningKey;
 pub use client::{Options, Seestar, CONTROL_PORT};
-pub use control::{Dither, Filter, Outcome, OutcomeState};
+pub use control::{Dither, Filter, Indicator, Outcome, OutcomeState, Volume};
 pub use discovery::{discover, Discovered, DISCOVERY_PORT, HOTSPOT_IP};
 pub use error::{Error, Result};
 pub use event::{Event, Notice};

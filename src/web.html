@@ -65,9 +65,11 @@
   fieldset:disabled { opacity: .45; }
   .row { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; margin: 14px 0; }
   .row button { min-height: 44px; padding: 0 16px; font-size: 15px; background: #3c3c3c; color: #d2d2d2; }
-  .row button[aria-pressed=true] { background: #1f5fb4; color: #fff; }
-  .row label { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 8px; }
-  .row input { width: 22px; height: 22px; accent-color: #2d7deb; }
+  .row button[aria-pressed=true], .row button.on { background: #1f5fb4; color: #fff; }
+  .row button:disabled { opacity: .45; }
+  fieldset:disabled .row button { opacity: 1; }
+  [data-switch] { min-width: 104px; }
+  [data-switch] small { display: block; color: inherit; }
   /* A long press must neither scroll, select nor open a menu. */
   #pad { display: grid; grid-template-columns: repeat(3, 84px); gap: 8px; justify-content: center; margin: 22px 0 0;
          touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
@@ -111,7 +113,7 @@
     <section id="mount" hidden>
       <fieldset id="controls" disabled>
         <div class="row"><button data-mount="open">Open arm</button><button data-mount="park">Park</button>
-          <label><input id="tracking" type="checkbox"> Tracking</label></div>
+          <button data-switch="tracking">Tracking</button></div>
         <div id="pad">
           <button data-angle="90" aria-label="Up"><svg viewBox="0 0 24 24"><path d="M12 5 21 19H3z"/></svg></button>
           <button data-angle="180" aria-label="Left"><svg viewBox="0 0 24 24"><path d="M5 12 19 3v18z"/></svg></button>
@@ -122,7 +124,7 @@
         <div class="row" id="speeds" role="group" aria-label="Speed"><button data-speed="0">Slow</button><button data-speed="1">Medium</button><button data-speed="2">Fast</button></div>
         <div class="row" id="align" hidden><button data-mount="align">Polar align</button><button data-mount="measure">Re-measure</button></div>
       </fieldset>
-      <div class="row"><label><input id="heater" type="checkbox" role="switch" disabled> Dew Heater</label></div>
+      <div class="row"><button data-switch="heater" disabled>Dew Heater</button><button data-switch="volume" disabled>Volume</button><button data-switch="indicator" disabled>Indicator</button></div>
       <p id="mountnote" role="status"></p>
     </section>
     <section id="live" hidden>
@@ -254,15 +256,28 @@ function setSpeed(n) {
 for (const b of document.querySelectorAll("[data-speed]")) b.onclick = () => setSpeed(+b.dataset.speed);
 setSpeed(speed);
 for (const b of document.querySelectorAll("[data-mount]")) b.onclick = () => mount(b.dataset.mount, 8000).then(poll);
-$("tracking").onchange = e => mount("track " + (e.target.checked ? "on" : "off"), 8000).then(poll);
-$("heater").onchange = e => mount("heater " + (e.target.checked ? "on" : "off"), 8000).then(poll);
-function showMount({ ready, tracking, eq, heater }, progress) {
-  // Unlike the mount, it can be switched while the telescope is busy.
-  $("heater").disabled = heater == null;
-  if (!asking) $("heater").checked = heater === true;
+// What each tap goes on to. The last is off.
+const LEVELS = { tracking: ["On", "Off"], heater: ["On", "Off"], volume: ["Low", "Loud", "Mute"], indicator: ["Low", "High", "Off"] };
+const SWITCHES = [...document.querySelectorAll("[data-switch]")];
+for (const b of SWITCHES) {
+  const name = b.dataset.switch, levels = LEVELS[name];
+  b.append(make("small", "-"));
+  b.onclick = () => {
+    const next = levels[(levels.indexOf(b.lastChild.textContent) + 1) % levels.length];
+    mount(name + " " + next, 8000).then(poll);
+  };
+}
+function showMount({ ready, eq, ...device }, progress) {
+  // All but the tracking can also be switched while the telescope is busy.
+  for (const b of SWITCHES) {
+    const v = device[b.dataset.switch], level = v === true ? "On" : v === false ? "Off" : v;
+    b.disabled = level == null;
+    if (asking) continue;
+    b.classList.toggle("on", level != null && level !== LEVELS[b.dataset.switch].at(-1));
+    b.lastChild.textContent = level ?? "-";
+  }
   $("controls").disabled = !ready;
   if (!ready) release();
-  if (!asking) $("tracking").checked = tracking;
   $("align").hidden = !eq;
   if (Date.now() > mountNote) {
     $("mountnote").textContent = progress ?? "";
@@ -424,7 +439,7 @@ async function poll() {
     }
   } catch (e) {
     if (++failures > 1) {
-      $("controls").disabled = $("heater").disabled = true;
+      for (const b of [$("controls"), ...SWITCHES]) b.disabled = true;
       release();
       $("app").hidden = false;
       warn("Cannot reach Scopsy. What you see may be out of date.");

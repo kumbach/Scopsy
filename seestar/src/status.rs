@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::{Error, Filter, Result, Seestar};
+use crate::{Error, Filter, Indicator, Result, Seestar, Volume};
 
 /// Main-camera pixel pitch, the same on the S50, S30 Pro and S50 Pro.
 const PIXEL_SIZE_UM: f64 = 2.9;
@@ -75,6 +75,8 @@ pub struct Status {
     /// Of the main camera, in degrees Celsius.
     pub sensor_temperature_c: Option<f64>,
     pub dew_heater: Option<bool>,
+    pub volume: Option<Volume>,
+    pub indicator: Option<Indicator>,
     /// Stacked images arrive raw and not as JPEG, see
     /// [`Seestar::set_raw_images`]. `None` before firmware 8.46.
     pub raw_images: Option<bool>,
@@ -229,6 +231,8 @@ impl Seestar {
             temperature_c: dev["pi_status"]["temp"].as_f64(),
             sensor_temperature_c: sensor["value"].as_f64(),
             dew_heater: dev["setting"]["heater_enable"].as_bool(),
+            volume: Volume::from_setting(&dev["setting"]),
+            indicator: Indicator::from_setting(&dev["setting"]),
             raw_images: match dev["setting"]["preview"]["image_transfer_mode"].as_str() {
                 Some("Raw") => Some(true),
                 Some("Jpg") => Some(false),

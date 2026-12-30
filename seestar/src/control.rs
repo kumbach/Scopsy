@@ -65,6 +65,70 @@ pub struct Dither {
     pub every: u32,
 }
 
+/// Named as in the phone app. The values are those of an S50 Pro with firmware 10.03.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Volume {
+    Loud,
+    Low,
+    Mute,
+}
+
+impl Volume {
+    pub const ALL: [Volume; 3] = [Volume::Loud, Volume::Low, Volume::Mute];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Volume::Loud => "Loud",
+            Volume::Low => "Low",
+            Volume::Mute => "Mute",
+        }
+    }
+
+    fn value(self) -> &'static str {
+        match self {
+            Volume::Loud => "field",
+            Volume::Low => "backyard",
+            Volume::Mute => "close",
+        }
+    }
+
+    pub(crate) fn from_setting(setting: &Value) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| setting["beep_volume"] == v.value())
+    }
+}
+
+/// The light on the telescope, also named as in the phone app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Indicator {
+    High,
+    Low,
+    Off,
+}
+
+impl Indicator {
+    pub const ALL: [Indicator; 3] = [Indicator::High, Indicator::Low, Indicator::Off];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Indicator::High => "High",
+            Indicator::Low => "Low",
+            Indicator::Off => "Off",
+        }
+    }
+
+    fn value(self) -> i64 {
+        match self {
+            Indicator::High => 100,
+            Indicator::Low => 50,
+            Indicator::Off => 0,
+        }
+    }
+
+    pub(crate) fn from_setting(setting: &Value) -> Option<Self> {
+        Self::ALL.into_iter().find(|i| setting["light_brightness"] == i.value())
+    }
+}
+
 impl Seestar {
     /// Start something and wait for the event that ends it.
     ///
@@ -240,6 +304,16 @@ impl Seestar {
         // Seestarpy also sends the setting `heater_enable`. An S50 Pro with
         // firmware 10.03 refuses that, but it follows this command by itself.
         self.pi_output_set2(power > 0, power).map(drop)
+    }
+
+    /// How loud the telescope speaks. It keeps this, also for the phone app.
+    pub fn set_volume(&self, volume: Volume) -> Result<()> {
+        self.set_setting(json!({"beep_volume": volume.value()})).map(drop)
+    }
+
+    /// The brightness of the light on the telescope. It keeps this too.
+    pub fn set_indicator(&self, indicator: Indicator) -> Result<()> {
+        self.set_setting(json!({"light_brightness": indicator.value()})).map(drop)
     }
 
     pub fn dither(&self) -> Result<Option<Dither>> {

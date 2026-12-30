@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Vec2};
 use seestar::stars::Measurement;
 use seestar::stream::Image;
 use seestar::{azimuth_to_compass, Camera, Discovered, Error, Event, Notice, Outcome};
-use seestar::{Filter, OutcomeState, Status};
+use seestar::{Filter, Indicator, OutcomeState, Status, Volume};
 
 use serde_json::{json, Value};
 
@@ -46,6 +46,8 @@ const LOG_LINES: usize = 300;
 const IR_CUT_TIP: &str = "Best for galaxies, reflection & dark nebulae, star clusters, and comets.";
 const LP_TIP: &str = "Best for emission & planetary nebulae, supernova remnants.";
 const HEATER: &str = "Dew heater";
+const VOLUME: &str = "Volume";
+const INDICATOR: &str = "Indicator brightness";
 const CAMERA: &str = "Camera";
 const MOVE: &str = "Move";
 const CAMERA_TIP: &str = "Live view of wherever the telescope is pointing now";
@@ -209,6 +211,8 @@ pub struct App {
     /// When the user last switched it. A status from just before that must not
     /// switch it back.
     heater_set: Option<Instant>,
+    /// The same for the volume and the indicator light.
+    device_set: Option<Instant>,
     weather: Reports,
     speed: usize,
     /// The direction button held in this frame.
@@ -319,6 +323,7 @@ impl App {
             heater: None,
             temperatures: Temperatures::default(),
             heater_set: None,
+            device_set: None,
             weather: Reports::default(),
             speed: 1,
             held: None,
@@ -422,7 +427,7 @@ impl App {
         match () {
             _ if self.session().is_none() => Some("Not connected to a telescope"),
             _ if self.reconnecting => Some("The connection to the telescope is down"),
-            _ if matches!(mount, Mount::Heater(_)) => None,
+            _ if matches!(mount, Mount::Heater(_) | Mount::Volume(_) | Mount::Indicator(_)) => None,
             _ if !self.idle() => Some("The telescope is busy"),
             _ if stopped && matches!(mount, Mount::Move { .. }) => Some("Stopped"),
             _ => None,
@@ -458,6 +463,7 @@ impl App {
                 "running": running,
             })
         });
+        let usable = online && !self.reconnecting;
         json!({
             "name": online.then(|| device.name.as_deref().unwrap_or(model)),
             "model": model,
@@ -467,10 +473,12 @@ impl App {
             "progress": progress,
             "trend": trend,
             "mount": {
-                "ready": online && !self.reconnecting && self.idle(),
+                "ready": usable && self.idle(),
                 "tracking": self.status.tracking.unwrap_or(false),
                 "eq": self.status.eq_mode == Some(true),
-                "heater": self.heater.filter(|_| online && !self.reconnecting),
+                "heater": self.heater.filter(|_| usable),
+                "volume": self.status.volume.filter(|_| usable).map(Volume::name),
+                "indicator": self.status.indicator.filter(|_| usable).map(Indicator::name),
             },
             "problem": problem,
             "readings": readings,
@@ -611,6 +619,7 @@ impl App {
         self.continuous = ready.continuous;
         self.heater = ready.heater;
         self.heater_set = None;
+        self.device_set = None;
         self.pattern = ready.debayer_pattern;
         self.status = ready.status;
         self.host = ready.host;
@@ -677,7 +686,11 @@ impl App {
                     self.tonight.telescope_at(lat, lon);
                 }
                 Msg::Status(id, status) if current == Some(id) => {
+                    let before = (self.status.volume, self.status.indicator);
                     self.status = *status;
+                    if self.device_set.is_some_and(|t| t.elapsed() < Duration::from_secs(6)) {
+                        (self.status.volume, self.status.indicator) = before;
+                    }
                     let s = &self.status;
                     let (scope, sensor) = (s.temperature_c, s.sensor_temperature_c);
                     self.temperatures.add(Instant::now(), scope, sensor);
@@ -723,6 +736,9 @@ impl App {
                             }
                             if name == CAMERA {
                                 self.camera_asked = None;
+                            }
+                            if [VOLUME, INDICATOR].contains(&name.as_str()) {
+                                self.device_set = None; // the next status has the real one
                             }
                             if name == HEATER {
                                 self.heater_set = None;
@@ -989,6 +1005,8 @@ impl App {
                 self.quick("Tracking", "changed", move |s| s.scope_set_track_state(on).map(drop));
             }
             Mount::Heater(on) => self.switch_heater(on),
+            Mount::Volume(volume) => self.set_volume(volume),
+            Mount::Indicator(indicator) => self.set_indicator(indicator),
             Mount::PolarAlign { restart } => {
                 self.operate("Polar alignment", move |s, e| s.polar_align(restart, 3, e))
             }
@@ -1045,6 +1063,28 @@ fn describe(e: &Event) -> String {
         text += &format!(": {error}");
     }
     text
+}
+
+/// A menu to choose one of a few. Returns a new choice.
+fn choice<T: Copy + PartialEq, const N: usize>(
+    ui: &mut egui::Ui,
+    name: &str,
+    enabled: bool,
+    current: Option<T>,
+    choices: [(&str, T); N],
+) -> Option<T> {
+    let mut chosen = None;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button(name, |ui| {
+            for (text, value) in choices {
+                if ui.radio(current == Some(value), text).clicked() {
+                    ui.close_menu();
+                    chosen = (current != Some(value)).then_some(value);
+                }
+            }
+        });
+    });
+    chosen
 }
 
 /// Panels that the user can resize, and where the settings have their size.
@@ -1536,6 +1576,28 @@ impl App {
         self.quick(HEATER, done, move |s| s.set_dew_heater(if on { 90 } else { 0 }));
     }
 
+    fn set_volume(&mut self, volume: Volume) {
+        self.status.volume = Some(volume);
+        self.device_set = Some(Instant::now());
+        let done = match volume {
+            Volume::Loud => "set to loud",
+            Volume::Low => "set to low",
+            Volume::Mute => "muted",
+        };
+        self.quick(VOLUME, done, move |s| s.set_volume(volume));
+    }
+
+    fn set_indicator(&mut self, indicator: Indicator) {
+        self.status.indicator = Some(indicator);
+        self.device_set = Some(Instant::now());
+        let done = match indicator {
+            Indicator::High => "set to high",
+            Indicator::Low => "set to low",
+            Indicator::Off => "switched off",
+        };
+        self.quick(INDICATOR, done, move |s| s.set_indicator(indicator));
+    }
+
     /// Ask for the weather if it is time. Not in tests, which must not depend
     /// on the internet.
     fn update_weather(&mut self, ctx: &egui::Context) {
@@ -1717,10 +1779,13 @@ impl App {
     }
 
     /// For the phone page, besides the readings.
-    fn details(&self) -> [(&'static str, Option<String>); 4] {
+    fn details(&self) -> [(&'static str, Option<String>); 7] {
         let s = &self.status;
         [
             ("Target", s.target_name.clone()),
+            ("Exposure", self.exposure()),
+            ("Filter", self.filter()),
+            ("Gain", self.gain()),
             ("Focus", s.focus_position.map(|v| v.to_string())),
             ("Frames", self.frames()),
             ("Integration", self.integration()),
@@ -1905,6 +1970,10 @@ impl App {
         }
     }
 
+    fn gain(&self) -> Option<String> {
+        self.status.gain.map(|g| format!("{g:.0}"))
+    }
+
     /// The text on the picture of the web page: the filter, and below it where
     /// the telescope points.
     fn overlay(&self) -> Option<String> {
@@ -1917,7 +1986,7 @@ impl App {
     fn image_bar(&self, ui: &mut egui::Ui) {
         let [first, second] = self.position();
         let frames = ("Frames", self.frames());
-        let gain = ("Gain", self.status.gain.map(|g| format!("{g:.0}")));
+        let gain = ("Gain", self.gain());
         let exposure = ("Exposure", self.exposure());
         let items = [exposure, ("Filter", self.filter()), gain, first, second, frames];
         let items = items.into_iter().chain([("Integration", self.integration())]);
@@ -2124,6 +2193,7 @@ impl App {
 
     fn main_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Seestar", |ui| self.telescope_menu(ui));
+        ui.menu_button("Device Management", |ui| self.device_menu(ui));
         ui.menu_button("Tele Camera", |ui| self.camera_menu(ui));
         ui.menu_button("Theme", |ui| {
             for view in View::ALL {
@@ -2223,13 +2293,6 @@ impl App {
         }
         ui.separator();
         let online = self.session().is_some();
-        let tip = "Set the telescope's clock from this computer";
-        let set_clock = ui.add_enabled(online, egui::Button::new("Set clock"));
-        if set_clock.tip(tip).clicked() {
-            ui.close_menu();
-            self.quick("Set clock", "set from this computer", |s| s.pi_set_time_now().map(drop));
-        }
-        ui.separator();
         for (name, confirm) in
             [("Restart...", Confirm::Restart), ("Power off...", Confirm::PowerOff)]
         {
@@ -2238,6 +2301,33 @@ impl App {
                 self.close_dialogs();
                 self.confirm = Some(confirm);
             }
+        }
+    }
+
+    /// What the telescope keeps by itself. All of it can be changed while it is busy.
+    fn device_menu(&mut self, ui: &mut egui::Ui) {
+        let online = self.session().is_some();
+        let heater = self.heater.filter(|_| online);
+        let on_off = [("On", true), ("Off", false)];
+        if let Some(on) = choice(ui, "Dew Heater", heater.is_some(), heater, on_off) {
+            self.switch_heater(on);
+        }
+        let volumes = Volume::ALL.map(|v| (v.name(), v));
+        let current = self.status.volume.filter(|_| online);
+        if let Some(volume) = choice(ui, "Volume", online, current, volumes) {
+            self.set_volume(volume);
+        }
+        let levels = Indicator::ALL.map(|i| (i.name(), i));
+        let current = self.status.indicator.filter(|_| online);
+        if let Some(indicator) = choice(ui, "Indicator Brightness", online, current, levels) {
+            self.set_indicator(indicator);
+        }
+        ui.separator();
+        let tip = "Set the telescope's clock from this computer";
+        let set_clock = ui.add_enabled(online, egui::Button::new("Set Clock"));
+        if set_clock.tip(tip).clicked() {
+            ui.close_menu();
+            self.quick("Set clock", "set from this computer", |s| s.pi_set_time_now().map(drop));
         }
     }
 
@@ -3622,6 +3712,55 @@ mod tests {
     }
 
     #[test]
+    fn device_management_needs_a_telescope() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.menu(&["Device Management"]);
+        for item in ["Dew Heater", "Volume", "Indicator Brightness", "Set Clock"] {
+            assert!(b.find(item).is_some(), "{item}");
+        }
+        b.click("Volume");
+        assert!(b.find("Loud").is_none());
+    }
+
+    #[test]
+    #[ignore = "needs the simulator"]
+    fn manages_the_device_from_the_menu() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.connect("127.0.0.1".into());
+        b.wait("the connection", |a| a.session().is_some() && a.heater.is_some());
+        let device = ["Device Management"];
+        let choose = |b: &mut Bench, item: &str, value: &str| {
+            b.menu(&[&device[..], &[item, value]].concat());
+            assert!(b.find("Device Management").is_none(), "the menu closes");
+        };
+        for (level, volume) in
+            [("Loud", Volume::Loud), ("Mute", Volume::Mute), ("Low", Volume::Low)]
+        {
+            choose(&mut b, "Volume", level);
+            assert_eq!(b.app.status.volume, Some(volume));
+            let scope = b.app.session().unwrap().scope.clone();
+            b.wait("the volume", |_| scope.status().unwrap().volume == Some(volume));
+        }
+        for (level, light) in
+            [("High", Indicator::High), ("Off", Indicator::Off), ("Low", Indicator::Low)]
+        {
+            choose(&mut b, "Indicator Brightness", level);
+            let scope = b.app.session().unwrap().scope.clone();
+            b.wait("the light", |_| scope.status().unwrap().indicator == Some(light));
+        }
+        for (level, on) in [("On", true), ("Off", false)] {
+            choose(&mut b, "Dew Heater", level);
+            b.wait("the heater", |a| a.status.dew_heater == Some(on));
+        }
+        b.menu(&[&device[..], &["Set Clock"]].concat());
+        b.wait("the clock", |a| a.log.iter().any(|l| l.2.starts_with("Set clock: set")));
+        let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
     fn preferences_need_a_telescope() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
@@ -3792,10 +3931,10 @@ mod tests {
         b.wait("the connection", |a| a.session().is_some());
         b.app.start_web();
         let (port, access) = (b.app.web.as_ref().unwrap().port, b.app.access.clone());
-        let post = |b: &mut Bench, path: &'static str, body: &'static str| {
-            let phone = access.clone();
+        let post = |b: &mut Bench, path: &'static str, body: &str| {
+            let (phone, body) = (access.clone(), body.to_owned());
             let asked =
-                std::thread::spawn(move || web::tests::post(port, path, body, Some(&phone), true));
+                std::thread::spawn(move || web::tests::post(port, path, &body, Some(&phone), true));
             while !asked.is_finished() {
                 b.frame(vec![]);
                 std::thread::sleep(Duration::from_millis(5));
@@ -3811,11 +3950,24 @@ mod tests {
         b.wait("the stop", |a| a.log.iter().any(|l| l.2 == "Stop: done"));
         assert_eq!(post(&mut b, "/mount", "park"), 200);
         let heater = b.app.heater.unwrap();
-        let switch = if heater { "heater off" } else { "heater on" };
+        let switch = if heater { "heater Off" } else { "heater On" };
         assert!(!b.app.idle());
         assert_eq!(post(&mut b, "/mount", switch), 200, "also while busy");
         assert_eq!(b.app.web_state()["mount"]["heater"], !heater);
         b.wait("the heater", |a| a.status.dew_heater == Some(!heater));
+        let scope = b.app.session().unwrap().scope.clone();
+        for volume in Volume::ALL {
+            let ask = format!("volume {}", volume.name());
+            assert_eq!(post(&mut b, "/mount", ask.as_str()), 200);
+            assert_eq!(b.app.web_state()["mount"]["volume"], volume.name());
+            b.wait("the volume", |_| scope.status().unwrap().volume == Some(volume));
+        }
+        for light in Indicator::ALL {
+            let ask = format!("indicator {}", light.name());
+            assert_eq!(post(&mut b, "/mount", ask.as_str()), 200);
+            assert_eq!(b.app.web_state()["mount"]["indicator"], light.name());
+            b.wait("the light", |_| scope.status().unwrap().indicator == Some(light));
+        }
         b.wait("parking", |a| a.operation.is_none() && a.status.parked == Some(true));
         let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
         assert!(failed.is_empty(), "{failed:?}");
@@ -4197,6 +4349,13 @@ mod tests {
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.frame(vec![]);
         assert!(b.find("Filter").is_some(), "always there");
+        b.app.status.gain = Some(80.0);
+        b.app.status.filter = Some(Filter::Narrowband);
+        let details = b.app.web_state()["details"].clone();
+        assert_eq!(details[2], json!(["Filter", "LP"]));
+        assert_eq!(details[3], json!(["Gain", "80"]));
+        assert_eq!(details[1][0], "Exposure");
+        b.app.status = Status::default();
         assert!(b.find("Status").is_none());
         for (minutes, stage) in [(2, None), (0, None), (2, Some("Stack")), (0, Some("Stack"))] {
             let shown = minutes > 0;

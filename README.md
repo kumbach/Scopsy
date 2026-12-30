@@ -79,9 +79,10 @@ shown there in the phone's browser, and enter the PIN (123456 unless you change 
 
 - **Mount** has the same controls as the window of the mount. Hold an arrow to move: the
   telescope stops within about a second after you let go, or if the phone loses the network.
-  **Dew Heater** can be switched at any time, also while the telescope is busy.
+  **Dew Heater** switches between on and off, and **Volume** and **Indicator** go through their
+  levels with every tap, at any time, also while the telescope is busy.
 - **Live** shows the latest preview image, and below it the trend.
-- **Status** shows the readings, the details and the log.
+- **Status** shows the readings, the details (also exposure, filter and gain) and the log.
 - **Observations** lists the stacks that have ended. It is updated when you open it.
 
 **Stop**, next to the tabs, does the same as **STOP** in the window, without asking. Anyone
@@ -134,6 +135,8 @@ with the PIN, or on your network if you switch the PIN off, can stop the telesco
 - Closing the app or losing Wi-Fi does not stop a running stack.
 - **☰ / Theme** colours the whole window **Red** or **Green**, to keep your eyes used to the dark.
   Things that differ only in colour, such as the lines of the trend, then look alike.
+- **☰ / Device Management** has the dew heater, the volume, the brightness of the
+  indicator light, and **Set Clock**. The telescope keeps the volume and the brightness.
 - The window has no title bar: its buttons are in the menu bar.
   Drag the free part of the menu bar to move the window, and double-click it to maximize.
 - **☰ / Seestar / Restart...** restarts the telescope's computer, after asking. It ends whatever

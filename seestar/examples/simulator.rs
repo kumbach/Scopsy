@@ -35,6 +35,8 @@ struct Scope {
     gain: i64,
     focus: i64,
     heater: bool,
+    volume: String,
+    indicator: i64,
     raw_images: bool,
     /// Save every exposure and stack none.
     continuous: bool,
@@ -71,6 +73,8 @@ fn main() {
         altaz: (10.0, 180.0),
         exposure_ms: 20_000,
         gain: 80,
+        volume: "backyard".into(),
+        indicator: 50,
         focus: 1580,
         wheel: 1,
         ..Default::default()
@@ -170,7 +174,8 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             "pi_status": {"battery_capacity": 81, "charge_online": false, "temp": 21.5},
             "storage": {"storage_volume": [{"free_mb": 98_304}]},
             "balance_sensor": {"data": {"angle": 0.4}},
-            "setting": {"isp_gain": -9990.0, "heater_enable": s.heater, "preview":
+            "setting": {"isp_gain": -9990.0, "heater_enable": s.heater,
+                "beep_volume": s.volume, "light_brightness": s.indicator, "preview":
                 {"image_transfer_mode": if s.raw_images { "Raw" } else { "Jpg" }}},
         }),
         "iscope_get_app_state" => {
@@ -240,6 +245,12 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             if let Some(mode) = p["preview"]["image_transfer_mode"].as_str() {
                 s.raw_images = mode == "Raw";
             }
+            if let Some(volume) = p["beep_volume"].as_str() {
+                s.volume = volume.into();
+            }
+            if let Some(brightness) = p["light_brightness"].as_i64() {
+                s.indicator = brightness;
+            }
             if let Some(on) = p["stack_after_goto"].as_bool() {
                 s.stack_after_goto = on;
             }
@@ -267,10 +278,13 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         "scope_get_equ_coord" => json!({"ra": s.radec.0, "dec": s.radec.1}),
         "scope_get_horiz_coord" => json!({"alt": s.altaz.0, "az": s.altaz.1}),
         "scope_move_to_horizon" => {
-            run(&mut s, vec![
-                (300, ev("ScopeMoveToHorizon", "working"), |_| {}),
-                (2500, ev("ScopeMoveToHorizon", "complete"), |s| s.parked = false),
-            ]);
+            run(
+                &mut s,
+                vec![
+                    (300, ev("ScopeMoveToHorizon", "working"), |_| {}),
+                    (2500, ev("ScopeMoveToHorizon", "complete"), |s| s.parked = false),
+                ],
+            );
             json!(0)
         }
         "scope_park" => {
@@ -278,10 +292,13 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
                 s.eq_mode = p["equ_mode"].as_bool().unwrap_or(false);
             }
             s.stage = None;
-            run(&mut s, vec![
-                (300, ev("ScopeHome", "working"), |s| s.tracking = false),
-                (2500, ev("ScopeHome", "complete"), |s| s.parked = true),
-            ]);
+            run(
+                &mut s,
+                vec![
+                    (300, ev("ScopeHome", "working"), |s| s.tracking = false),
+                    (2500, ev("ScopeHome", "complete"), |s| s.parked = true),
+                ],
+            );
             json!(0)
         }
         "scope_set_track_state" => {
@@ -289,7 +306,8 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             json!(0)
         }
         "scope_speed_move" => {
-            let (angle, speed) = (p["angle"].as_f64().unwrap_or(0.0), p["speed"].as_f64().unwrap_or(0.0));
+            let (angle, speed) =
+                (p["angle"].as_f64().unwrap_or(0.0), p["speed"].as_f64().unwrap_or(0.0));
             let step = speed / 240.0 * p["dur_sec"].as_f64().unwrap_or(0.0);
             s.altaz.0 = (s.altaz.0 + step * angle.to_radians().sin()).clamp(-5.0, 90.0);
             s.altaz.1 = (s.altaz.1 + step * angle.to_radians().cos()).rem_euclid(360.0);
@@ -306,21 +324,25 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             };
             s.target = Some((p["target_name"].as_str().unwrap_or("").into(), ra, dec));
             s.stage = Some("AutoGoto");
-            run(&mut s, vec![
-                (200, ev("AutoGoto", "start"), |_| {}),
-                (300, ev("ScopeGoto", "working"), |_| {}),
-                (2500, ev("ScopeGoto", "complete"), |s| {
-                    let (_, ra, dec) = s.target.clone().unwrap();
-                    s.radec = (ra, dec);
-                    s.altaz = (55.0, 140.0);
-                }),
-                (300, ev("PlateSolve", "working"), |_| {}),
-                (1500, ev("PlateSolve", "complete"), |s| s.tracking = true),
-                (200, ev("AutoGoto", "complete"), |s| {
-                    // The frames are not counted then.
-                    s.stage = Some(if s.stack_after_goto { "Stack" } else { "ContinuousExposure" });
-                }),
-            ]);
+            run(
+                &mut s,
+                vec![
+                    (200, ev("AutoGoto", "start"), |_| {}),
+                    (300, ev("ScopeGoto", "working"), |_| {}),
+                    (2500, ev("ScopeGoto", "complete"), |s| {
+                        let (_, ra, dec) = s.target.clone().unwrap();
+                        s.radec = (ra, dec);
+                        s.altaz = (55.0, 140.0);
+                    }),
+                    (300, ev("PlateSolve", "working"), |_| {}),
+                    (1500, ev("PlateSolve", "complete"), |s| s.tracking = true),
+                    (200, ev("AutoGoto", "complete"), |s| {
+                        // The frames are not counted then.
+                        s.stage =
+                            Some(if s.stack_after_goto { "Stack" } else { "ContinuousExposure" });
+                    }),
+                ],
+            );
             json!(0)
         }
         "iscope_start_stack" => {
@@ -362,10 +384,13 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             json!(0)
         }
         "start_auto_focuse" => {
-            run(&mut s, vec![
-                (200, ev("AutoFocus", "start"), |_| {}),
-                (3000, ev("AutoFocus", "complete"), |s| s.focus = 1612),
-            ]);
+            run(
+                &mut s,
+                vec![
+                    (200, ev("AutoFocus", "start"), |_| {}),
+                    (3000, ev("AutoFocus", "complete"), |s| s.focus = 1612),
+                ],
+            );
             json!(0)
         }
         "move_focuser" => {
@@ -379,11 +404,14 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             }
             let mut done = ev("EqModePA", "complete");
             (done["total"], done["x"], done["y"]) = (json!(0.42), json!(-0.31), json!(0.28));
-            run(&mut s, vec![
-                (300, ev("EqModePA", "start"), |s| s.parked = false),
-                (1500, ev("3PPA", "working"), |_| {}),
-                (3000, done, |_| {}),
-            ]);
+            run(
+                &mut s,
+                vec![
+                    (300, ev("EqModePA", "start"), |s| s.parked = false),
+                    (1500, ev("3PPA", "working"), |_| {}),
+                    (3000, done, |_| {}),
+                ],
+            );
             json!(0)
         }
         "stop_auto_focuse" | "stop_polar_align" => {
@@ -436,8 +464,7 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             s.wheel = p[0].as_i64().unwrap_or(1);
             json!(0)
         }
-        "test_connection" | "pi_set_time"
-        | "pi_shutdown" | "pi_reboot" => json!(0),
+        "test_connection" | "pi_set_time" | "pi_shutdown" | "pi_reboot" => json!(0),
         _ => return Err((103, "method not found".into())),
     })
 }
