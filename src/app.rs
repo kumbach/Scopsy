@@ -64,6 +64,8 @@ const QUIET: [&str; 10] = [
 
 const GITHUB: &str = "https://github.com/kumbach/Scopsy";
 const USER_GUIDE: &str = "https://github.com/kumbach/Scopsy/wiki";
+/// Of the name in the bar: a quiet blue that still stands out from the grey.
+const TITLE: Color32 = Color32::from_rgb(110, 160, 215);
 
 /// The preferences as chosen in the dialog, not saved yet.
 #[derive(Default)]
@@ -2069,12 +2071,6 @@ impl App {
                 }
             }
         });
-        ui.separator();
-        if ui.button("Preferences...").clicked() {
-            ui.close_menu();
-            self.close_dialogs();
-            self.preferences = Some(Preferences::default());
-        }
         ui.menu_button("Help", |ui| {
             for (name, url) in [("Scopsy User Guide", USER_GUIDE), ("Scopsy Project Home", GITHUB)]
             {
@@ -2090,6 +2086,12 @@ impl App {
                 self.about = true;
             }
         });
+        ui.separator();
+        if ui.button("Preferences...").clicked() {
+            ui.close_menu();
+            self.close_dialogs();
+            self.preferences = Some(Preferences::default());
+        }
         ui.separator();
         if ui.button("Exit").clicked() {
             ui.close_menu();
@@ -2798,7 +2800,7 @@ impl App {
 fn app_title(ui: &egui::Ui, free: Rect) {
     let font = egui::FontId::proportional(17.0);
     let p = ui.painter();
-    let text = p.layout_no_wrap("Scopsy for Seestar".into(), font, Color32::WHITE);
+    let text = p.layout_no_wrap("Scopsy for Seestar".into(), font, TITLE);
     let (half, margin) = (text.size() / 2.0, 12.0);
     if free.width() < text.size().x + 2.0 * margin {
         return;
@@ -2807,8 +2809,8 @@ fn app_title(ui: &egui::Ui, free: Rect) {
     let x = ui.ctx().screen_rect().center().x.clamp(left, right);
     let at = Pos2::new(x, free.center().y) - half;
     // There is no bold font: drawn twice, a little apart, it looks like one.
-    p.galley(at, text.clone(), Color32::WHITE);
-    p.galley(at + egui::vec2(0.8, 0.0), text, Color32::WHITE);
+    p.galley(at, text.clone(), TITLE);
+    p.galley(at + egui::vec2(0.8, 0.0), text, TITLE);
 }
 
 /// How long ago the image was updated, at the bottom right of the preview.
@@ -4114,6 +4116,9 @@ mod tests {
             ("Scopsy Project Home", "https://github.com/kumbach/Scopsy"),
         ] {
             b.menu(&["Help"]);
+            let [theme, help, preferences] =
+                ["Theme", "Help", "Preferences..."].map(|text| b.find(text).unwrap().y);
+            assert!(theme < help && help < preferences);
             let [guide, home, about] = ["Scopsy User Guide", "Scopsy Project Home", "About"]
                 .map(|text| b.find(text).unwrap().y);
             assert!(guide < home && home < about);
