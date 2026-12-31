@@ -11,7 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use seestar::{Discovered, Folder, Notice, Options, RemoteFile, Seestar, SigningKey, Status};
+use seestar::{
+    Discovered, Error, Event, Folder, Notice, Options, Outcome, OutcomeState, RemoteFile, Seestar,
+    SigningKey, Status, Tilt,
+};
 
 use seestar::plan::Plan;
 use seestar::stars::{measure_exposure, Measurement};
@@ -32,6 +35,8 @@ pub enum Msg {
     /// Latitude and longitude, if the telescope knows them.
     Location(u64, Option<(f64, f64)>),
     Status(u64, Box<Status>),
+    /// The level, or nothing if it could not be read.
+    Level(u64, Option<Tilt>),
     /// Session, stack, Unix time, and what was measured in a new exposure, if
     /// there was one.
     Measured(u64, u64, i64, Result<Option<Measurement>, String>),
@@ -264,6 +269,50 @@ pub fn capture_on_arrival(scope: &Seestar, stopped: &AtomicBool) -> seestar::Res
     }
 }
 
+/// Measure the polar alignment again and again, without moving the arm, until it is
+/// `stopped`. With `restart` from the beginning, which moves the arm.
+pub fn keep_aligning(
+    scope: &Seestar,
+    stopped: &AtomicBool,
+    restart: bool,
+    on_event: &mut dyn FnMut(&Event),
+) -> seestar::Result<Outcome> {
+    // While the tripod is being moved a measurement can fail.
+    const PATIENCE: Duration = Duration::from_secs(120);
+    let ended = || Error::Protocol("stopped".into());
+    let mut from_start = restart;
+    let mut good = Instant::now();
+    loop {
+        let result = scope.run_until("EqModePA", Duration::from_secs(300), &mut *on_event, |s| {
+            if stopped.load(Ordering::Acquire) {
+                return Err(ended());
+            }
+            let answer = s.start_polar_align(from_start, Some(3))?;
+            // The stop may have been sent just before this start.
+            if stopped.load(Ordering::Acquire) {
+                drop(s.stop_polar_align());
+                return Err(ended());
+            }
+            Ok(answer)
+        });
+        let again = match &result {
+            Ok(o) if o.state == OutcomeState::Complete => {
+                good = Instant::now();
+                true
+            }
+            Ok(o) => o.state == OutcomeState::Failed && !from_start,
+            Err(Error::Command { .. }) => !from_start,
+            // Never again after a lost connection.
+            Err(_) => false,
+        };
+        if stopped.load(Ordering::Acquire) || !again || good.elapsed() > PATIENCE {
+            return result;
+        }
+        from_start = false;
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
 pub struct Session {
     pub id: u64,
     pub scope: Seestar,
@@ -324,6 +373,12 @@ impl Session {
             let result = job(&scope, &progress).map_err(|e| e.to_string());
             out.send(Msg::Done { session, op, name, result });
         });
+    }
+
+    /// Read the level, which the status has only every few seconds.
+    pub fn read_level(&self) {
+        let (scope, out, id) = (self.scope.clone(), self.out.clone(), self.id);
+        thread::spawn(move || out.send(Msg::Level(id, scope.tilt().ok().flatten())));
     }
 
     /// Set the exposure. If that fails, also report the one still in use.

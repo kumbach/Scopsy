@@ -85,6 +85,26 @@ pub struct Status {
     pub balance_angle: Option<f64>,
 }
 
+/// How far the base is from level, in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tilt {
+    pub angle: f64,
+    /// Along the two axes of the sensor. The telescope does not say which way they
+    /// point; a side that is raised should have the positive value.
+    pub x: f64,
+    pub y: f64,
+}
+
+/// The sensor measures gravity, along an axis that is upright when level.
+fn tilt(data: &Value) -> Option<Tilt> {
+    let (x, y, z) = (data["x"].as_f64()?, data["y"].as_f64()?, data["z"].as_f64()?);
+    let level = x.hypot(y);
+    let measured = level.atan2(z).to_degrees();
+    let angle = data["angle"].as_f64().unwrap_or(measured);
+    let part = |v: f64| if level > 0.0 { angle * v / level } else { 0.0 };
+    Some(Tilt { angle, x: part(x), y: part(y) })
+}
+
 fn text(v: &Value) -> Option<String> {
     v.as_str().map(str::to_owned)
 }
@@ -151,6 +171,11 @@ impl Seestar {
     /// `None` if it has not been told.
     pub fn location(&self) -> Result<Option<(f64, f64)>> {
         Ok(location(&self.get_user_location()?))
+    }
+
+    /// The level alone, for showing it while the tripod is adjusted. One request.
+    pub fn tilt(&self) -> Result<Option<Tilt>> {
+        Ok(tilt(&self.get_device_state(&["balance_sensor"])?["balance_sensor"]["data"]))
     }
 
     pub fn coords(&self) -> Result<Coords> {
@@ -260,6 +285,18 @@ mod tests {
         for (deg, want) in [(0.0, "N"), (359.0, "N"), (90.0, "E"), (-90.0, "W"), (22.5, "NNE")] {
             assert_eq!(azimuth_to_compass(deg), want);
         }
+    }
+
+    #[test]
+    fn tilt_has_a_direction() {
+        use serde_json::json;
+        // From an S50 Pro.
+        let t = tilt(&json!({"angle": 0.726855, "x": -0.012646, "y": -0.000549, "z": 0.997473}));
+        let t = t.unwrap();
+        assert!((t.x + 0.7262).abs() < 1e-3 && (t.y + 0.0315).abs() < 1e-3, "{t:?}");
+        let t = tilt(&json!({"x": 0.0, "y": 1.0, "z": 1.0})).unwrap();
+        assert!((t.angle - 45.0).abs() < 1e-9 && t.x == 0.0 && (t.y - 45.0).abs() < 1e-9);
+        assert_eq!(tilt(&json!({"angle": 0.4})), None);
     }
 
     #[test]

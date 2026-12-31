@@ -12,6 +12,25 @@ const STEP: Duration = Duration::from_secs(30);
 const GAP: Duration = Duration::from_secs(150);
 /// Smaller changes than this many degrees do not fill the height.
 const SPAN: f64 = 2.0;
+/// What the arrows on the web page compare with.
+const RECENT: Duration = Duration::from_secs(5 * 60);
+/// A smaller change than this many degrees in that time is none.
+const CHANGED: f64 = 0.2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    Up,
+    Down,
+}
+
+impl Change {
+    pub fn name(self) -> &'static str {
+        match self {
+            Change::Up => "up",
+            Change::Down => "down",
+        }
+    }
+}
 
 struct Point {
     at: Instant,
@@ -34,6 +53,25 @@ impl Temperatures {
         while self.0.front().is_some_and(|p| at.duration_since(p.at) > SHOWN) {
             self.0.pop_front();
         }
+    }
+
+    /// Of the scope and the sensor in the last 5 minutes. Nothing if steady or not
+    /// known for that long.
+    pub fn changes(&self, now: Instant) -> (Option<Change>, Option<Change>) {
+        let of = |t: fn(&Point) -> Option<f64>| {
+            let known = |p: &Point| Some((now.duration_since(p.at), t(p)?));
+            let mut newest_first = self.0.iter().rev().filter_map(known);
+            let (_, last) = newest_first.next().filter(|(age, _)| *age <= GAP)?;
+            let before = newest_first.find(|(age, _)| *age >= RECENT);
+            let change = last - before.filter(|(age, _)| *age <= RECENT + GAP)?.1;
+            // The telescope reports tenths, which are not exact here.
+            (change.abs() > CHANGED - 1e-6).then_some(if change > 0.0 {
+                Change::Up
+            } else {
+                Change::Down
+            })
+        };
+        (of(|p| p.scope), of(|p| p.sensor))
     }
 
     pub fn scope(&self, now: Instant) -> Vec<Vec<(f32, f32)>> {
@@ -81,6 +119,31 @@ pub fn draw(p: &egui::Painter, area: Rect, lines: &[Vec<(f32, f32)>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_with_five_minutes_ago() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut t = Temperatures::default();
+        assert_eq!(t.changes(start), (None, None));
+        for s in (0..=600).step_by(30) {
+            // Up and then steady; steady and then down.
+            t.add(
+                at(s),
+                Some(20.0 + s.min(300) as f64 / 300.0),
+                Some(if s < 600 { 10.0 } else { 9.8 }),
+            );
+            match s {
+                270 => assert_eq!(t.changes(at(s)), (None, None), "not known for long enough"),
+                300 => assert_eq!(t.changes(at(s)), (Some(Change::Up), None)),
+                _ => {}
+            }
+        }
+        assert_eq!(t.changes(at(600)), (None, Some(Change::Down)));
+        assert_eq!(t.changes(at(900)), (None, None), "no reports any more");
+        t.add(at(1800), Some(5.0), None);
+        assert_eq!(t.changes(at(1800)), (None, None), "nothing to compare with");
+    }
 
     #[test]
     fn keeps_the_last_hour() {

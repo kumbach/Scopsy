@@ -15,6 +15,7 @@ use seestar::{Filter, Indicator, OutcomeState, Status, Volume};
 
 use serde_json::{json, Value};
 
+use crate::align::{self, Alignment};
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
 use crate::exe_dir_file;
@@ -30,7 +31,7 @@ use crate::store;
 use crate::style::{
     self, header, primary, Icon, View, WindowButton, DIM, GREEN, IMAGE_BG, PANEL_TEXT, RED,
 };
-use crate::temperatures::{self, Temperatures};
+use crate::temperatures::{self, Change, Temperatures};
 use crate::tip::Tip;
 use crate::tonight::{self, Tonight};
 use crate::tracking::{self, Trend};
@@ -46,12 +47,14 @@ const LOG_LINES: usize = 300;
 const IR_CUT_TIP: &str = "Best for galaxies, reflection & dark nebulae, star clusters, and comets.";
 const LP_TIP: &str = "Best for emission & planetary nebulae, supernova remnants.";
 const HEATER: &str = "Dew heater";
+const STEALTH: &str = "Stealth";
 const VOLUME: &str = "Volume";
 const INDICATOR: &str = "Indicator brightness";
 const CAMERA: &str = "Camera";
 const MOVE: &str = "Move";
 const CAMERA_TIP: &str = "Live view of wherever the telescope is pointing now";
 const STACKING: &str = "Stacking";
+const ALIGNING: &str = "Polar alignment";
 /// Housekeeping events that would drown out the interesting ones.
 const QUIET: [&str; 10] = [
     "PiStatus",
@@ -208,6 +211,7 @@ pub struct App {
     capture_frames: String,
     heater: Option<bool>,
     temperatures: Temperatures,
+    alignment: Alignment,
     /// When the user last switched it. A status from just before that must not
     /// switch it back.
     heater_set: Option<Instant>,
@@ -322,6 +326,7 @@ impl App {
             capture_frames: String::new(),
             heater: None,
             temperatures: Temperatures::default(),
+            alignment: Alignment::default(),
             heater_set: None,
             device_set: None,
             weather: Reports::default(),
@@ -409,6 +414,16 @@ impl App {
                     let planned = self.planned_target();
                     question.answer(200, self.stacks.completed(planned.as_deref()).to_string());
                 }
+                Ask::Level => {
+                    let now = Instant::now();
+                    let online = self.session().is_some() && !self.reconnecting;
+                    if online && self.alignment.ask_level(now) {
+                        if let Some(s) = self.session() {
+                            s.read_level();
+                        }
+                    }
+                    question.answer(200, self.alignment.level(now).to_string());
+                }
                 Ask::Mount(mount) => match self.mount_problem(mount) {
                     Some(problem) => question.answer(409, problem),
                     None => {
@@ -428,8 +443,20 @@ impl App {
             _ if self.session().is_none() => Some("Not connected to a telescope"),
             _ if self.reconnecting => Some("The connection to the telescope is down"),
             _ if matches!(mount, Mount::Heater(_) | Mount::Volume(_) | Mount::Indicator(_)) => None,
+            // These end whatever it is doing, and the phone has said so.
+            _ if matches!(mount, Mount::Restart | Mount::PowerOff) => None,
+            _ if matches!(mount, Mount::EndAlign { .. }) => match self.aligning() {
+                false => Some("No alignment is running"),
+                true if mount == (Mount::EndAlign { accept: true })
+                    && !self.alignment.repeats() =>
+                {
+                    Some("The error is not known yet")
+                }
+                true => None,
+            },
             _ if !self.idle() => Some("The telescope is busy"),
             _ if stopped && matches!(mount, Mount::Move { .. }) => Some("Stopped"),
+            _ if mount == Mount::Camera && self.camera_on() => Some("The camera is already on"),
             _ => None,
         }
     }
@@ -450,9 +477,20 @@ impl App {
             _ if !online => Some("Not connected to a telescope"),
             _ => None,
         };
-        let readings = self.readings().into_iter().chain(self.weather_readings());
-        let readings: Vec<_> =
-            readings.map(|(label, value, c)| json!([label, value, color(c)])).collect();
+        // The page has buttons for what makes up stealth.
+        let readings = self.readings().into_iter().filter(|r| r.0 != STEALTH);
+        let readings = readings.chain(self.weather_readings());
+        let (scope, sensor) = self.temperatures.changes(Instant::now());
+        let readings: Vec<_> = readings
+            .map(|(label, value, c)| {
+                let change = match label {
+                    "Scope temp" => scope,
+                    "Sensor temp" => sensor,
+                    _ => None,
+                };
+                json!([label, value, color(c), change.map(Change::name)])
+            })
+            .collect();
         let log = self.log.iter().rev().take(50);
         let trend = (self.star_minutes > 0).then(|| {
             let running = self.stacking();
@@ -469,7 +507,6 @@ impl App {
             "model": model,
             "online": online,
             "camera": self.camera_on(),
-            "overlay": online.then(|| self.overlay()).flatten(),
             "progress": progress,
             "trend": trend,
             "mount": {
@@ -479,6 +516,13 @@ impl App {
                 "heater": self.heater.filter(|_| usable),
                 "volume": self.status.volume.filter(|_| usable).map(Volume::name),
                 "indicator": self.status.indicator.filter(|_| usable).map(Indicator::name),
+            },
+            "alignment": {
+                "eq": self.status.eq_mode.filter(|_| usable),
+                "tilt_for_pole": self.tonight.site().map(|s| align::tilt_for_pole(s.lat)),
+                "running": self.aligning(),
+                "measured": self.alignment.measured(self.aligning(), Instant::now()),
+                "accepted": self.alignment.accepted(),
             },
             "problem": problem,
             "readings": readings,
@@ -510,11 +554,15 @@ impl App {
 
     /// The camera is in use, so there are images or there will be soon.
     fn camera_on(&self) -> bool {
-        let views = ["Autofocus", "Polar alignment"];
+        let views = ["Autofocus", ALIGNING];
         self.status.running_stage().is_some()
             || self.plan_running()
             || self.camera_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(8))
             || self.operation.as_ref().is_some_and(|o| views.contains(&o.name.as_str()))
+    }
+
+    fn aligning(&self) -> bool {
+        self.operation.as_ref().is_some_and(|o| o.name == ALIGNING)
     }
 
     /// Nothing is running that a slew or focus change would spoil.
@@ -611,6 +659,7 @@ impl App {
         self.measuring.restart();
         self.heater = None;
         self.temperatures = Temperatures::default();
+        self.alignment = Alignment::default();
     }
 
     fn connected(&mut self, id: u64, ready: Ready) {
@@ -706,6 +755,9 @@ impl App {
                         self.measured(at, result);
                     }
                 }
+                Msg::Level(id, tilt) if current == Some(id) => {
+                    self.alignment.level_answered(Instant::now(), tilt);
+                }
                 Msg::Weather(site, result) => {
                     if let Some(e) = self.weather.answer(site, Instant::now(), result) {
                         self.note(DIM, format!("No weather from Open-Meteo: {e}"));
@@ -737,7 +789,7 @@ impl App {
                             if name == CAMERA {
                                 self.camera_asked = None;
                             }
-                            if [VOLUME, INDICATOR].contains(&name.as_str()) {
+                            if [VOLUME, INDICATOR, STEALTH].contains(&name.as_str()) {
                                 self.device_set = None; // the next status has the real one
                             }
                             if name == HEATER {
@@ -817,14 +869,22 @@ impl App {
             }
             Notice::Disconnected(reason) => {
                 self.reconnecting = true;
+                // The telescope ends it when the connection is lost.
+                if self.aligning() {
+                    self.stopped.store(true, Ordering::Release);
+                    self.operation = None;
+                }
                 self.say(RED, format!("Connection lost ({reason}). Reconnecting..."));
             }
             Notice::Event(e) => {
                 if let ("ViewPlan", Some(state)) = (e.name.as_str(), e.state()) {
                     self.status.plan_state = Some(state.to_owned());
                 }
-                let fresh = e.state() != Some("working");
-                if (fresh || e.error().is_some()) && !QUIET.contains(&e.name.as_str()) {
+                let again = self.alignment.repeats() && self.aligning();
+                self.alignment.event(&e, Instant::now());
+                let fresh = e.state() != Some("working")
+                    && !(again && ["EqModePA", "3PPA", "PlateSolve"].contains(&e.name.as_str()));
+                if (fresh || e.error().is_some() && !again) && !QUIET.contains(&e.name.as_str()) {
                     let color = match e.state() {
                         Some("fail") => RED,
                         _ if e.error().is_some() => RED,
@@ -973,7 +1033,7 @@ impl App {
                 // These two are not views, so they have their own commands.
                 match was.as_deref() {
                     Some("Autofocus") => drop(scope.stop_auto_focuse()),
-                    Some("Polar alignment") => drop(scope.stop_polar_align()),
+                    Some(ALIGNING) => drop(scope.stop_polar_align()),
                     _ => {}
                 }
                 scope.iscope_stop_view(None).map(|_| "done".into())
@@ -1007,8 +1067,26 @@ impl App {
             Mount::Heater(on) => self.switch_heater(on),
             Mount::Volume(volume) => self.set_volume(volume),
             Mount::Indicator(indicator) => self.set_indicator(indicator),
-            Mount::PolarAlign { restart } => {
-                self.operate("Polar alignment", move |s, e| s.polar_align(restart, 3, e))
+            Mount::Camera => self.start_camera(),
+            Mount::Restart => self.restart_telescope(),
+            Mount::PowerOff => self.power_off(),
+            Mount::PolarAlign { restart, live } => {
+                self.alignment.start(live);
+                self.stopped = Default::default();
+                let stopped = self.stopped.clone();
+                self.operate(ALIGNING, move |s, e| match live {
+                    true => session::keep_aligning(s, &stopped, restart, e),
+                    false => s.polar_align(restart, 3, e),
+                })
+            }
+            Mount::EndAlign { accept } => {
+                let total = self.alignment.accept().filter(|_| accept);
+                self.stop();
+                if let Some(total) = total {
+                    self.say(GREEN, format!("Polar alignment done, total error {total:.2}°"));
+                } else {
+                    self.alignment.start(false);
+                }
             }
             Mount::Move { angle, speed } => {
                 let speed = SPEEDS[speed].1;
@@ -1019,6 +1097,14 @@ impl App {
                 }
             }
         }
+    }
+
+    fn restart_telescope(&self) {
+        self.quick("Restart", "the telescope is restarting", |s| gone(s.pi_reboot()));
+    }
+
+    fn power_off(&self) {
+        self.quick("Power off", "shutting down", |s| gone(s.pi_shutdown()));
     }
 
     fn save_image(&mut self) {
@@ -1045,6 +1131,14 @@ impl App {
     }
 }
 
+/// After a restart or power off the telescope may be gone before it answers.
+fn gone(answer: seestar::Result<Value>) -> seestar::Result<()> {
+    match answer {
+        Err(Error::ConnectionLost { .. }) => Ok(()),
+        other => other.map(drop),
+    }
+}
+
 fn describe(e: &Event) -> String {
     let name = match e.name.as_str() {
         "AutoGoto" | "AutoGotoStep" => "Go to",
@@ -1058,7 +1152,9 @@ fn describe(e: &Event) -> String {
         "EqModePA" | "3PPA" => "Polar alignment",
         other => other,
     };
-    let mut text = format!("{name} {}", e.state().unwrap_or("")).trim_end().to_owned();
+    let state = e.state().unwrap_or("");
+    let state = align::step(state).filter(|_| e.name == "3PPA").unwrap_or(state);
+    let mut text = format!("{name} {state}").trim_end().to_owned();
     if let Some(error) = e.error() {
         text += &format!(": {error}");
     }
@@ -1489,11 +1585,11 @@ impl App {
             if self.status.eq_mode == Some(true) {
                 ui.horizontal(|ui| {
                     if ui.button("Polar align").clicked() {
-                        self.mount(Mount::PolarAlign { restart: true });
+                        self.mount(Mount::PolarAlign { restart: true, live: false });
                     }
                     let tip = "Measure again in place, after adjusting the tripod";
                     if ui.button("Re-measure").tip(tip).clicked() {
-                        self.mount(Mount::PolarAlign { restart: false });
+                        self.mount(Mount::PolarAlign { restart: false, live: false });
                     }
                 });
             }
@@ -1576,6 +1672,25 @@ impl App {
         self.quick(HEATER, done, move |s| s.set_dew_heater(if on { 90 } else { 0 }));
     }
 
+    /// Silent and dark. Nothing if the telescope has not told.
+    fn stealth(&self) -> Option<bool> {
+        let (volume, indicator) = self.status.volume.zip(self.status.indicator)?;
+        Some(volume == Volume::Mute && indicator == Indicator::Off)
+    }
+
+    fn set_stealth(&mut self, on: bool) {
+        let (volume, indicator, done) = match on {
+            true => (Volume::Mute, Indicator::Off, "on, volume and indicator are off"),
+            false => (Volume::Low, Indicator::Low, "off, volume and indicator are low"),
+        };
+        (self.status.volume, self.status.indicator) = (Some(volume), Some(indicator));
+        self.device_set = Some(Instant::now());
+        self.quick(STEALTH, done, move |s| {
+            s.set_volume(volume)?;
+            s.set_indicator(indicator)
+        });
+    }
+
     fn set_volume(&mut self, volume: Volume) {
         self.status.volume = Some(volume);
         self.device_set = Some(Instant::now());
@@ -1638,14 +1753,15 @@ impl App {
             Some(true) => format!("{b:.0}%, charging"),
             _ => format!("{b:.0}%"),
         });
+        let on_off = |on| if on { "On" } else { "Off" }.to_owned();
         let low = s.battery_percent.is_some_and(|b| b < 20.0) && s.charging != Some(true);
         [
             ("Activity", self.activity(), PANEL_TEXT),
             ("Mount", mount, PANEL_TEXT),
-            ("Tilt", s.balance_angle.map(|v| format!("{v:.2}°")), PANEL_TEXT),
             ("Scope temp", s.temperature_c.map(degrees), PANEL_TEXT),
             ("Sensor temp", s.sensor_temperature_c.map(degrees), PANEL_TEXT),
-            (HEATER, self.heater.map(|on| if on { "On" } else { "Off" }.into()), PANEL_TEXT),
+            (HEATER, self.heater.map(on_off), PANEL_TEXT),
+            (STEALTH, self.stealth().map(on_off), PANEL_TEXT),
             ("Battery", battery, if low { RED } else { PANEL_TEXT }),
             ("Free space", s.free_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0)), PANEL_TEXT),
         ]
@@ -1700,22 +1816,34 @@ impl App {
     fn summary(&mut self, ui: &mut egui::Ui) {
         let items = self.readings();
         let online = matches!(self.link, Link::Online(_));
-        let heater = self.heater;
-        let mut switched = false;
+        let (heater, stealth) = (self.heater, self.stealth());
+        let mut switched = None;
         let now = Instant::now();
-        ui.columns(items.len(), |columns| {
-            for (ui, (label, value, color)) in columns.iter_mut().zip(items) {
+        // The temperatures need room for their lines, the mount for its long text.
+        let shares = [0.15, 0.16, 0.15, 0.15, 0.095, 0.095, 0.11, 0.09];
+        let mut rect = ui.available_rect_before_wrap();
+        let width = rect.width();
+        for ((label, value, color), share) in items.into_iter().zip(shares) {
+            rect.set_width(width * share - 8.0);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let title = RichText::new(label).size(12.0).color(DIM);
-                if label == HEATER {
-                    ui.add_enabled_ui(online && heater.is_some(), |ui| {
+                if [HEATER, STEALTH].contains(&label) {
+                    let on = if label == HEATER { heater } else { stealth };
+                    let tip = match (label, on) {
+                        (STEALTH, Some(true)) => "Set the volume and the indicator light to low",
+                        (STEALTH, _) => "Turn off the volume and the indicator light",
+                        (_, Some(true)) => "Switch it off",
+                        _ => "Switch it on",
+                    };
+                    ui.add_enabled_ui(online && on.is_some(), |ui| {
                         let title = egui::Label::new(title).selectable(false);
-                        switched |= ui.add(title.sense(egui::Sense::click())).clicked();
-                        let tip =
-                            if heater == Some(true) { "Switch it off" } else { "Switch it on" };
-                        switched |= style::switch(ui, heater).tip(tip).clicked();
+                        let title = ui.add(title.sense(egui::Sense::click()));
+                        if style::switch(ui, on).tip(tip).clicked() || title.clicked() {
+                            switched = Some((label, on != Some(true)));
+                        }
                     });
-                    continue;
+                    return;
                 }
                 let title = ui.label(title).rect;
                 let text = value.clone().unwrap_or_default();
@@ -1725,7 +1853,7 @@ impl App {
                 let (lines, tip) = match label {
                     "Scope temp" => (self.temperatures.scope(now), "Inside the telescope"),
                     "Sensor temp" => (self.temperatures.sensor(now), "The main camera's sensor"),
-                    _ => continue,
+                    _ => return,
                 };
                 // The labels are as wide as the column, unlike their text.
                 let width = |text: String, size| {
@@ -1741,10 +1869,13 @@ impl App {
                 if area.width() > 20.0 {
                     temperatures::draw(ui.painter(), area, &lines);
                 }
-            }
-        });
-        if switched {
-            self.switch_heater(heater != Some(true));
+            });
+            rect = rect.translate(egui::vec2(width * share, 0.0));
+        }
+        match switched {
+            Some((STEALTH, on)) => self.set_stealth(on),
+            Some((_, on)) => self.switch_heater(on),
+            None => {}
         }
     }
 
@@ -1779,14 +1910,13 @@ impl App {
     }
 
     /// For the phone page, besides the readings.
-    fn details(&self) -> [(&'static str, Option<String>); 7] {
+    fn details(&self) -> [(&'static str, Option<String>); 6] {
         let s = &self.status;
         [
             ("Target", s.target_name.clone()),
             ("Exposure", self.exposure()),
             ("Filter", self.filter()),
             ("Gain", self.gain()),
-            ("Focus", s.focus_position.map(|v| v.to_string())),
             ("Frames", self.frames()),
             ("Integration", self.integration()),
         ]
@@ -1972,14 +2102,6 @@ impl App {
 
     fn gain(&self) -> Option<String> {
         self.status.gain.map(|g| format!("{g:.0}"))
-    }
-
-    /// The text on the picture of the web page: the filter, and below it where
-    /// the telescope points.
-    fn overlay(&self) -> Option<String> {
-        let position = self.position().map(|(label, value)| Some(format!("{label:<5}{}", value?)));
-        let lines: Vec<_> = [self.filter()].into_iter().chain(position).flatten().collect();
-        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Below the image, in the style of the readings above it.
@@ -2203,6 +2325,13 @@ impl App {
                 }
             }
         });
+        ui.separator();
+        if ui.button("Preferences...").clicked() {
+            ui.close_menu();
+            self.close_dialogs();
+            self.preferences = Some(Preferences::default());
+        }
+        ui.separator();
         ui.menu_button("Help", |ui| {
             for (name, url) in [("Scopsy User Guide", USER_GUIDE), ("Scopsy Project Home", GITHUB)]
             {
@@ -2218,12 +2347,6 @@ impl App {
                 self.about = true;
             }
         });
-        ui.separator();
-        if ui.button("Preferences...").clicked() {
-            ui.close_menu();
-            self.close_dialogs();
-            self.preferences = Some(Preferences::default());
-        }
         ui.separator();
         if ui.button("Exit").clicked() {
             ui.close_menu();
@@ -2741,13 +2864,7 @@ impl App {
             match (yes, self.confirm.take()) {
                 (true, Some(Confirm::NearSun(_))) => self.goto(true),
                 (true, Some(Confirm::PlanNearSun(_, plan))) => self.start_plan(*plan),
-                (true, Some(Confirm::Restart)) => {
-                    self.quick("Restart", "the telescope is restarting", |s| match s.pi_reboot() {
-                        // It may be gone before it answers.
-                        Err(Error::ConnectionLost { .. }) => Ok(()),
-                        other => other.map(drop),
-                    })
-                }
+                (true, Some(Confirm::Restart)) => self.restart_telescope(),
                 (true, Some(Confirm::OneExposure(seconds, mut plan))) => {
                     // Something may have started while the question was open.
                     if self.idle() {
@@ -2757,9 +2874,7 @@ impl App {
                         self.say(RED, "The plan was not started: the telescope is busy");
                     }
                 }
-                (true, Some(Confirm::PowerOff)) => {
-                    self.quick("Power off", "shutting down", |s| s.pi_shutdown().map(drop))
-                }
+                (true, Some(Confirm::PowerOff)) => self.power_off(),
                 (true, Some(Confirm::StopCapture)) => self.stop_capture(),
                 _ => {}
             }
@@ -3085,10 +3200,11 @@ mod tests {
         let weather = Weather { temperature: -3.2, dew_point: -4.0 };
         b.app.out.send(Msg::Weather(site, Ok(weather)));
         b.frame(vec![]);
-        let shown = ["EQ, tracking", "0.40°", "41.5 °C", "21.2 °C", "On", "81%, charging"];
+        let shown = ["EQ, tracking", "41.5 °C", "21.2 °C", "On", "81%, charging"];
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
         assert!(at[0].y < b.target_icon().y);
+        assert!(b.find("Tilt").is_none(), "only on the Alignment page");
         // The weather is on the image, in the top right corner.
         let shapes = b.frame(vec![]).shapes;
         let weather = ["Outside temp", "-3.2 °C", "Dew point", "-4.0 °C"].map(|text| {
@@ -3754,6 +3870,21 @@ mod tests {
             choose(&mut b, "Dew Heater", level);
             b.wait("the heater", |a| a.status.dew_heater == Some(on));
         }
+        // Both at once, with the switch beside the dew heater.
+        assert_eq!(b.app.stealth(), Some(false));
+        for (on, volume, light) in
+            [(true, Volume::Mute, Indicator::Off), (false, Volume::Low, Indicator::Low)]
+        {
+            b.click(STEALTH);
+            assert_eq!(b.app.stealth(), Some(on));
+            let scope = b.app.session().unwrap().scope.clone();
+            b.wait("both", |_| {
+                let s = scope.status().unwrap();
+                s.volume == Some(volume) && s.indicator == Some(light)
+            });
+        }
+        b.app.status.volume = Some(Volume::Mute);
+        assert_eq!(b.app.stealth(), Some(false), "the light is still on");
         b.menu(&[&device[..], &["Set Clock"]].concat());
         b.wait("the clock", |a| a.log.iter().any(|l| l.2.starts_with("Set clock: set")));
         let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
@@ -3861,7 +3992,7 @@ mod tests {
         let state = &state["state"];
         assert_eq!(status, 200);
         assert_eq!(state["problem"], "Not connected to a telescope");
-        assert_eq!(state["readings"][6], json!(["Battery", "12%", "#ff6e6e"]));
+        assert_eq!(state["readings"][5], json!(["Battery", "12%", "#ff6e6e", null]));
         assert_eq!(state["details"][0], json!(["Target", null]));
         assert!(!state.to_string().contains(&old.pin), "the PIN stays in the app");
         assert_eq!(state["online"], false);
@@ -3968,7 +4099,61 @@ mod tests {
             assert_eq!(b.app.web_state()["mount"]["indicator"], light.name());
             b.wait("the light", |_| scope.status().unwrap().indicator == Some(light));
         }
+        // The simulator only says yes to these.
+        for (ask, done) in [
+            ("restart", "Restart: the telescope is restarting"),
+            ("poweroff", "Power off: shutting down"),
+        ] {
+            assert_eq!(post(&mut b, "/mount", ask), 200, "also while busy");
+            b.wait(ask, |a| a.log.iter().any(|l| l.2 == done));
+        }
         b.wait("parking", |a| a.operation.is_none() && a.status.parked == Some(true));
+        // The level, and an alignment with its result.
+        let level = |b: &mut Bench| {
+            let phone = access.clone();
+            let asked = std::thread::spawn(move || web::tests::get(port, "/level", Some(&phone)));
+            while !asked.is_finished() {
+                b.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            serde_json::from_slice::<Value>(&asked.join().unwrap().1).unwrap()
+        };
+        assert!(level(&mut b).is_null(), "only asked for now");
+        b.wait("the level", |a| !a.alignment.level(Instant::now()).is_null());
+        let l = level(&mut b);
+        let near = |v: &Value, to: f64| (v.as_f64().unwrap() - to).abs() < 1e-6;
+        assert!(near(&l["angle"], 0.4) && near(&l["x"], 0.24) && near(&l["y"], -0.32), "{l}");
+        // It measures again until it is ended.
+        assert_eq!(post(&mut b, "/mount", "cancel"), 409, "nothing to end");
+        let total = |a: &App| a.web_state()["alignment"]["measured"]["total"].as_f64();
+        for (ask, end) in [("align", "aligned"), ("measure", "cancel"), ("align", "cancel")] {
+            assert_eq!(post(&mut b, "/mount", ask), 200);
+            let state = b.app.web_state()["alignment"].clone();
+            assert!(state["running"] == true && state["measured"].is_null(), "{state}");
+            assert!(state["accepted"].is_null());
+            assert_eq!(post(&mut b, "/mount", "aligned"), 409, "not known yet");
+            if ask == "align" {
+                b.wait("the first result", |a| total(a) == Some(0.42));
+            }
+            b.wait("a second one", |a| total(a) == Some(0.21));
+            let (lines, at) = (b.app.log.len(), Instant::now());
+            b.wait("more of them", |_| at.elapsed() > Duration::from_secs(3));
+            assert!(b.app.aligning() && b.app.log.len() == lines, "not in the log every time");
+            assert_eq!(post(&mut b, "/mount", end), 200);
+            let state = b.app.web_state()["alignment"].clone();
+            assert!(state["running"] == false && state["measured"].is_null(), "{state}");
+            assert_eq!(state["accepted"].as_f64(), (end == "aligned").then_some(0.21));
+            let at = Instant::now();
+            b.wait("the stop", |_| at.elapsed() > Duration::from_secs(3));
+            assert!(b.app.idle(), "it stays ended");
+        }
+        b.wait("the camera to be off", |a| !a.camera_on());
+        assert_eq!(post(&mut b, "/mount", "camera"), 200);
+        assert_eq!(b.app.web_state()["camera"], true);
+        assert_eq!(post(&mut b, "/mount", "camera"), 409, "already on");
+        b.wait("the camera", |a| a.status.running_stage() == Some("ContinuousExposure"));
+        assert_eq!(post(&mut b, "/stop", ""), 200);
+        b.wait("the camera to be off again", |a| !a.camera_on());
         let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
         assert!(failed.is_empty(), "{failed:?}");
     }
@@ -4266,6 +4451,9 @@ mod tests {
             b.app.temperatures.add(now.checked_sub(Duration::from_secs(s)).unwrap(), t, t);
         }
         assert_eq!((lines(&mut b, 1400.0), lines(&mut b, 1000.0)), (2, 2));
+        let readings = b.app.web_state()["readings"].clone();
+        assert_eq!(readings[2][0], "Scope temp");
+        assert!(readings[2][3] == "down" && readings[3][3] == "down" && readings[0][3].is_null());
     }
 
     #[test]
@@ -4303,9 +4491,9 @@ mod tests {
             ("Scopsy Project Home", "https://github.com/kumbach/Scopsy"),
         ] {
             b.menu(&["Help"]);
-            let [theme, help, preferences] =
-                ["Theme", "Help", "Preferences..."].map(|text| b.find(text).unwrap().y);
-            assert!(theme < help && help < preferences);
+            let [theme, preferences, help, exit] =
+                ["Theme", "Preferences...", "Help", "Exit"].map(|text| b.find(text).unwrap().y);
+            assert!(theme < preferences && preferences < help && help < exit);
             let [guide, home, about] = ["Scopsy User Guide", "Scopsy Project Home", "About"]
                 .map(|text| b.find(text).unwrap().y);
             assert!(guide < home && home < about);
@@ -4377,7 +4565,6 @@ mod tests {
             assert_eq!(trend.is_null(), !shown);
             assert!(!shown || trend["running"] == stage.is_some());
         }
-        assert_eq!(b.app.overlay(), None);
         b.app.status = Status {
             ra: Some(5.5),
             dec: Some(-5.4),
@@ -4413,7 +4600,6 @@ mod tests {
                 assert!(hidden.iter().all(|text| b.find(text).is_none()));
             }
         }
-        assert_eq!(b.app.overlay().unwrap(), "LP\nAlt  31.2°\nAz   180.0° S");
         let shapes = b.frame(vec![]).shapes;
         let texts = shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some((t.galley.clone(), t.visual_bounding_rect())),

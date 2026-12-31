@@ -11,21 +11,26 @@
   body { margin: 0; background: #1b1b1b; color: #d2d2d2; font: 16px/1.4 system-ui, sans-serif; }
   main { max-width: 900px; margin: auto; padding: 10px 14px; }
   nav { position: sticky; top: 0; z-index: 1; background: #282828; border-bottom: 1px solid #484848; }
-  nav div { max-width: 900px; margin: auto; padding: 6px; display: flex; gap: 4px; }
-  nav button { flex: 0 1 auto; min-height: 44px; padding: 0 10px; font-size: 15px; background: none; color: #d2d2d2; }
-  nav button[aria-current] { background: #1f5fb4; color: #fff; }
-  nav #stop { margin-left: auto; min-width: 62px; background: #aa2828; color: #fff; font-weight: 600; }
+  /* Equal sides keep the name of the page in the centre. */
+  #bar { position: relative; max-width: 900px; margin: auto; padding: 6px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 4px; }
+  nav button { min-height: 44px; padding: 0 12px; font-size: 16px; background: none; color: #d2d2d2; }
+  #open { justify-self: start; width: 48px; padding: 0; }
+  #open svg { width: 40px; margin: auto; stroke: currentColor; stroke-width: 4; stroke-linecap: round; }
+  #open[aria-expanded=true] { background: #3c3c3c; }
+  #title { color: #6cb2f7; font-size: 20px; }
+  #menu { position: absolute; top: 100%; left: 6px; min-width: 210px; padding: 6px; background: #282828; border: 1px solid #484848;
+          border-radius: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, .5); }
+  #menu button { display: block; width: 100%; text-align: left; }
+  #menu button[aria-current] { background: #1f5fb4; color: #fff; }
+  nav #stop { justify-self: end; min-width: 62px; background: #aa2828; color: #fff; font-weight: 600; }
   nav #stop:disabled { background: #4a3030; color: #969696; }
-  /* STOP has to fit beside the others. */
-  @media (max-width: 420px) { nav button { padding: 0 6px; font-size: 14px; } }
-  @media (max-width: 350px) { nav button { padding: 0 4px; font-size: 12px; } }
   header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 10px; }
   h1 { font-size: 18px; margin: 0; }
   small, .dim, dt { color: #969696; font-size: 13px; }
   #warning, #stopped { background: #5a4310; color: #f0cf7a; padding: 8px 12px; border-radius: 6px; margin-bottom: 10px; }
   #view { position: relative; background: #141414; border-radius: 6px; overflow: hidden;
           display: flex; align-items: center; justify-content: center; }
-  /* The live tab takes exactly the screen: the image gets what the rest leaves. */
+  /* The live page takes exactly the screen: the image gets what the rest leaves. */
   #app.fit { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
   .fit main { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; }
   #live { flex: 1; min-height: 0; display: grid; grid-template: "view" minmax(0, 1fr) "caption" auto "trend" auto / minmax(0, 1fr); }
@@ -43,13 +48,25 @@
     #trend svg { max-height: 50vh; }
   }
   #picture { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  #overlay { position: absolute; top: 8px; right: 8px; margin: 0; padding: 6px 8px; border-radius: 4px;
-             background: rgba(0, 0, 0, .6); color: #fff; font: 13px/1.35 ui-monospace, monospace; }
+  /* On the image, readable whatever is behind them. */
+  .over { position: absolute; padding: 4px 8px; border-radius: 4px; background: rgba(0, 0, 0, .55); color: #fff;
+          font-size: 13px; white-space: pre-line; pointer-events: none; }
+  .over:empty { display: none; }
+  #object { top: 8px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 16px);
+            text-align: center; font-size: 18px; font-weight: 600; }
+  #optics { bottom: 8px; left: 8px; }
+  #frames { bottom: 8px; right: 8px; text-align: right; }
+  #none { text-align: center; }
+  #camera { display: block; min-height: 44px; margin: 12px auto 0; padding: 0 18px; font-size: 16px; background: #1f5fb4; color: #fff; }
+  #camera:disabled { opacity: .45; }
   #age { white-space: nowrap; }
   #caption { display: flex; justify-content: space-between; gap: 12px; margin: 6px 0; }
   dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 10px; margin: 0 0 14px;
        background: #282828; border-radius: 6px; padding: 12px; }
   dd { margin: 0; overflow-wrap: anywhere; }
+  .rise, .fall { margin-left: 6px; font-weight: 700; }
+  .rise { color: #f0914f; }
+  .fall { color: #6cb2f7; }
   #stopped { background: #282828; color: #d2d2d2; }
   #stopped.failed { background: #5c1f1f; color: #fff; }
   #stacks { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 12px; }
@@ -70,16 +87,37 @@
   fieldset:disabled .row button { opacity: 1; }
   [data-switch] { min-width: 104px; }
   [data-switch] small { display: block; color: inherit; }
+  #power { margin-top: 48px; }
+  #sure { max-width: 340px; margin: 48px auto 0; padding: 14px; background: #282828; border: 1px solid #6e6e6e; border-radius: 6px; text-align: center; }
+  #sure p { margin: 8px 0 0; }
+  .row #yes { background: #aa2828; color: #fff; }
   /* A long press must neither scroll, select nor open a menu. */
-  #pad { display: grid; grid-template-columns: repeat(3, 84px); gap: 8px; justify-content: center; margin: 22px 0 0;
+  #pad { display: grid; grid-template-columns: repeat(3, 84px); gap: 8px; justify-content: center; margin: 96px 0 0;
          touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   #pad button { height: 76px; background: #d3323f; color: #fff; touch-action: none; }
   #pad button:first-child { grid-column: 2; }
   #pad button:nth-child(2) { grid-column: 1; }
   #pad button.down { background: #f0606b; }
   #pad svg { width: 34px; margin: auto; fill: currentColor; pointer-events: none; }
-  #mountnote { text-align: center; min-height: 1.4em; }
-  #mountnote.failed { color: #ff6e6e; }
+  .note { text-align: center; min-height: 1.4em; }
+  .note.failed { color: #ff6e6e; }
+  #level { display: block; width: min(60vw, 230px); margin: 10px auto 0; }
+  #level text { font-size: 9px; }
+  #tilt { margin: 4px 0 0; text-align: center; font-size: 26px; font-weight: 600; }
+  #tilt.good, #total.good { color: #6fcf7c; }
+  .centre { text-align: center; margin: 4px 0; }
+  #parts { display: flex; margin-bottom: 16px; border-bottom: 1px solid #484848; }
+  #parts button { flex: 1; min-height: 44px; font-size: 16px; background: none; color: #969696; border-radius: 0; border-bottom: 3px solid transparent; }
+  #parts button[aria-selected=true] { color: #fff; border-color: #6cb2f7; }
+  #correct { grid-template-columns: 1fr 1fr; margin: 0 0 10px; padding: 0; background: none; text-align: center; }
+  #correct div { padding: 14px 6px; background: #282828; border-radius: 6px; }
+  #correct dt { font-size: 15px; }
+  #correct dd { font-size: clamp(34px, 11vw, 60px); line-height: 1.2; font-weight: 600; color: #fff; }
+  #correct dd.good { color: #6fcf7c; }
+  #correct p { margin: 0; min-height: 1.4em; }
+  #total { text-align: center; font-size: 18px; margin: 0 0 14px; }
+  #polar .row button { min-width: 126px; }
+  .row #done:enabled { background: #2f7d3b; color: #fff; }
   #log { font-size: 13px; padding: 8px 0; }
   #log span { color: #969696; margin-right: 8px; }
   a { color: #969696; }
@@ -100,12 +138,18 @@
   <div id="refused" role="alert"></div>
 </form>
 <div id="app" hidden>
-  <nav><div>
-    <button data-tab="mount">Mount</button>
-    <button data-tab="live">Live</button>
-    <button data-tab="status">Status</button>
-    <button data-tab="review">Observations</button>
+  <nav><div id="bar">
+    <button id="open" aria-label="Menu" aria-expanded="false" aria-controls="menu"><svg viewBox="0 0 40 34"><path d="M4 5h32M4 17h32M4 29h32"/></svg></button>
+    <h1 id="title"></h1>
     <button id="stop" disabled>Stop</button>
+    <div id="menu" hidden>
+      <button data-tab="live">Live</button>
+      <button data-tab="status">Status</button>
+      <button data-tab="mount">Mount</button>
+      <button data-tab="alignment">Alignment</button>
+      <button data-tab="device">Device</button>
+      <button data-tab="review">Observations</button>
+    </div>
   </div></nav>
   <main>
     <div id="stopped" role="alert" hidden></div>
@@ -122,14 +166,49 @@
         </div>
         <p class="dim">Hold to move</p>
         <div class="row" id="speeds" role="group" aria-label="Speed"><button data-speed="0">Slow</button><button data-speed="1">Medium</button><button data-speed="2">Fast</button></div>
-        <div class="row" id="align" hidden><button data-mount="align">Polar align</button><button data-mount="measure">Re-measure</button></div>
       </fieldset>
+      <p class="note" role="status"></p>
+    </section>
+    <section id="alignment" hidden>
+      <div id="parts" role="tablist">
+        <button role="tab" id="tab-leveling" data-part="leveling" aria-controls="leveling">Level</button>
+        <button role="tab" id="tab-polar" data-part="polar" aria-controls="polar">Alignment</button>
+      </div>
+      <div id="leveling" role="tabpanel" aria-labelledby="tab-leveling">
+      <svg id="level" viewBox="-60 -60 120 120" role="img" aria-label="Bubble level">
+        <circle r="56" fill="#141414" stroke="#6e6e6e"/><circle r="28" fill="none" stroke="#3e3e3e"/>
+        <path d="M-56 0H56M0-56V56" stroke="#3e3e3e"/>
+        <circle r="13" fill="none" stroke="#d2d2d2"/><circle id="bubble" r="9" fill="#969696" visibility="hidden"/>
+      </svg>
+      <p id="tilt">-</p>
+      <p id="leveltext" class="dim centre"></p>
+      </div>
+      <div id="polar" role="tabpanel" aria-labelledby="tab-polar" hidden>
+        <dl id="correct">
+          <div><dt>Azimuth</dt><dd id="azimuth">-</dd><p id="turn"></p></div>
+          <div><dt>Altitude</dt><dd id="altitude">-</dd><p id="tip"></p></div>
+        </dl>
+        <p id="total">Total error: -</p>
+        <p id="polartext" class="dim centre"></p>
+        <fieldset id="aligning" disabled>
+          <div class="row"><button data-mount="align">Polar align</button><button data-mount="measure">Re-measure</button></div>
+        </fieldset>
+        <div class="row"><button id="done" data-mount="aligned" disabled>Done</button><button id="cancel" data-mount="cancel" disabled>Cancel</button></div>
+        <p class="note" role="status"></p>
+      </div>
+    </section>
+    <section id="device" hidden>
       <div class="row"><button data-switch="heater" disabled>Dew Heater</button><button data-switch="volume" disabled>Volume</button><button data-switch="indicator" disabled>Indicator</button></div>
-      <p id="mountnote" role="status"></p>
+      <div class="row" id="power"><button data-power="restart" disabled>Restart</button><button data-power="poweroff" disabled>Power off</button></div>
+      <div id="sure" role="alertdialog" aria-labelledby="question" hidden>
+        <h2 id="question"></h2><p id="effect"></p>
+        <div class="row"><button id="no">Cancel</button><button id="yes"></button></div>
+      </div>
+      <p class="note" role="status"></p>
     </section>
     <section id="live" hidden>
-    <div id="view"><img id="picture" alt="Live view" hidden><span id="none" class="dim">No image yet</span>
-      <pre id="overlay" hidden></pre></div>
+    <div id="view"><img id="picture" alt="Live view" hidden><div id="none" class="dim"><span id="why">No image yet</span><button id="camera" data-mount="camera" hidden>Turn on camera</button></div>
+      <div id="object" class="over"></div><div id="optics" class="over"></div><div id="frames" class="over"></div></div>
     <div id="caption" class="dim"><span id="progress"></span><span id="age"></span></div>
     <div id="trend" hidden>
       <div id="chart"></div>
@@ -138,7 +217,7 @@
     </div>
     </section>
     <section id="status" hidden>
-    <header><h1 id="name"></h1><small id="model"></small></header>
+    <header><h2 id="name"></h2><small id="model"></small></header>
     <dl id="readings"></dl>
     <dl id="details"></dl>
     <details><summary>Log</summary><div id="log"></div></details>
@@ -153,7 +232,7 @@
 </div>
 <script>
 const $ = id => document.getElementById(id);
-const TABS = ["mount", "live", "status", "review"];
+const TABS = ["mount", "alignment", "device", "live", "status", "review"];
 let timer, failures = 0, shown = null, wanted = null, loading = false;
 // Until when the outcome of a stop is shown, and whether it was sent.
 let stopNote = 0, stopSent = false, stopping = false, reviews = 0;
@@ -165,18 +244,35 @@ function make(tag, text, color) {
   return e;
 }
 function list(id, rows) {
-  $(id).replaceChildren(...rows.map(([label, value, color]) => {
+  $(id).replaceChildren(...rows.map(([label, value, color, change]) => {
     const div = document.createElement("div");
     div.append(make("dt", label), make("dd", value ?? "-", value ? color : "#969696"));
+    if (value && change) {
+      const arrow = make("span", change === "up" ? "↑" : "↓");
+      arrow.className = change === "up" ? "rise" : "fall";
+      arrow.setAttribute("role", "img");
+      arrow.ariaLabel = arrow.title = (change === "up" ? "Rising" : "Falling") + " over the last 5 minutes";
+      div.lastChild.append(arrow);
+    }
     return div;
   }));
 }
 function warn(text) { $("warning").textContent = text; $("warning").hidden = !text; }
 function ago(s) { return s < 60 ? s + " s ago" : Math.floor(s / 60) + " min ago"; }
 
-function showPicture(p, off) {
+// On the image, while the camera is on. What is not known is left out.
+function showOver(details, on) {
+  const known = Object.fromEntries(details);
+  const text = (...names) => on ? names.map(n => known[n]).filter(Boolean).join("\n") : "";
+  $("object").textContent = text("Target");
+  $("optics").textContent = text("Exposure", "Filter");
+  $("frames").textContent = text("Frames", "Integration");
+}
+function showPicture(p, off, ready) {
   wanted = p?.id;
-  $("none").textContent = off ? "The camera is off" : "No image yet";
+  $("camera").hidden = !off;
+  $("camera").disabled = !ready;
+  $("why").textContent = off ? "The camera is off" : "No image yet";
   $("age").textContent = p ? (p.stacked ? "Stacked, " : "Single exposure, ") + ago(p.age) : "";
   if (!p) {
     shown = null;
@@ -199,8 +295,13 @@ function showPicture(p, off) {
   }
 }
 
+// Below the buttons of the mount and of the device.
+function note(text, kind) {
+  for (const p of document.querySelectorAll(".note")) { p.textContent = text; p.className = "note " + kind; }
+}
+
 // The direction button that is held, and until when a problem is shown.
-let hold = null, speed = 1, mountNote = 0, asking = 0;
+let hold = null, speed = 1, mountNote = 0, refusal = "", asking = 0;
 
 // Each move lasts a second, so losing the connection stops the telescope too.
 async function mount(command, patience) {
@@ -216,8 +317,8 @@ async function mount(command, patience) {
   asking--;
   if (problem) {
     mountNote = Date.now() + 5000;
-    $("mountnote").textContent = problem;
-    $("mountnote").className = "failed";
+    refusal = problem;
+    note(problem, "failed");
   }
   return !problem;
 }
@@ -267,6 +368,30 @@ for (const b of SWITCHES) {
     mount(name + " " + next, 8000).then(poll);
   };
 }
+// Asked first, because these end whatever the telescope is doing.
+const POWER = {
+  restart: ["Restart the telescope?", "This ends whatever it is doing, also a stack or a plan. It can take a few minutes until it is back.", "Restart"],
+  poweroff: ["Power off the telescope?", "This ends whatever it is doing, also a stack or a plan. Park it first. It can only be switched on again by hand.", "Power off"],
+};
+let asked = null;
+function askPower(command) {
+  asked = command;
+  $("sure").hidden = !command;
+  $("power").hidden = !!command;
+  if (command) [$("question").textContent, $("effect").textContent, $("yes").textContent] = POWER[command];
+}
+const POWERS = [...document.querySelectorAll("[data-power]")];
+for (const b of POWERS) b.onclick = () => askPower(b.dataset.power);
+$("no").onclick = () => askPower(null);
+$("yes").onclick = () => {
+  const command = asked;
+  askPower(null);
+  if (command) mount(command, 8000).then(poll);
+};
+function showPower(usable) {
+  for (const b of POWERS) b.disabled = !usable;
+  if (!usable) askPower(null);
+}
 function showMount({ ready, eq, ...device }, progress) {
   // All but the tracking can also be switched while the telescope is busy.
   for (const b of SWITCHES) {
@@ -278,25 +403,110 @@ function showMount({ ready, eq, ...device }, progress) {
   }
   $("controls").disabled = !ready;
   if (!ready) release();
-  $("align").hidden = !eq;
-  if (Date.now() > mountNote) {
-    $("mountnote").textContent = progress ?? "";
-    $("mountnote").className = "dim";
-  }
+  $("aligning").disabled = !ready || !eq;
+  if (Date.now() > mountNote) note(progress ?? "", "dim");
 }
+
+// Below these many degrees it is good enough.
+const LEVEL = 0.5, ALIGNED = 0.5;
+// The edge of the bubble level, and from where it is a tilt on purpose.
+const EDGE = 2, WEDGE = 10;
+let aligned = null, leveling = false;
+
+function showLevel(level) {
+  const tilted = level && level.angle >= WEDGE;
+  $("tilt").textContent = level ? level.angle.toFixed(level.angle < WEDGE ? 2 : 1) + "°" : "-";
+  $("tilt").className = level && level.angle <= LEVEL ? "good" : "";
+  $("bubble").setAttribute("visibility", level && !tilted ? "visible" : "hidden");
+  const pole = aligned?.tilt_for_pole;
+  $("leveltext").textContent = !level ? "The level is not known"
+    : level.angle <= LEVEL ? "Level"
+    : !tilted ? "Adjust the tripod until the bubble is in the middle"
+    : aligned?.eq && pole != null ? "Tilted for EQ mode. At your latitude it should be about " + pole.toFixed(1) + "°."
+    : "Tilted too far for the bubble level";
+  if (!level || tilted) return;
+  // The sensor counts up and the drawing down.
+  const scale = 47 / Math.max(EDGE, level.angle);
+  $("bubble").setAttribute("cx", level.x * scale);
+  $("bubble").setAttribute("cy", -level.y * scale);
+  $("bubble").setAttribute("fill", level.angle <= LEVEL ? "#6fcf7c" : "#f0cf7a");
+}
+async function pollLevel() {
+  if (leveling || document.hidden || $("alignment").hidden || $("leveling").hidden || $("app").hidden) return;
+  leveling = true;
+  try {
+    const r = await fetch("/level", { signal: AbortSignal.timeout(5000) });
+    showLevel(r.ok ? await r.json() : null);
+  } catch (e) {
+    showLevel(null);
+  }
+  leveling = false;
+}
+setInterval(pollLevel, 1000);
+
+// The two tabs of the page. The chosen one is kept for a reload.
+const PARTS = [...document.querySelectorAll("[data-part]")];
+function openPart(name) {
+  for (const b of PARTS) {
+    b.setAttribute("aria-selected", b.dataset.part === name);
+    $(b.dataset.part).hidden = b.dataset.part !== name;
+  }
+  sessionStorage.setItem("part", name);
+  pollLevel();
+}
+for (const b of PARTS) b.onclick = () => openPart(b.dataset.part);
+openPart(sessionStorage.getItem("part") === "polar" ? "polar" : "leveling");
+
+// The telescope tells where the mount points, so the correction is the other way.
+function correction(value, text, degrees, more, less) {
+  const good = degrees != null && Math.abs(degrees) < 0.05;
+  $(value).textContent = degrees == null ? "-" : Math.abs(degrees).toFixed(2) + "°";
+  $(value).className = good ? "good" : "";
+  $(text).textContent = degrees == null ? "" : good ? "Good" : degrees > 0 ? less : more;
+}
+function showAlignment(a, age) {
+  aligned = a;
+  // Without a result there is nothing to correct.
+  const last = a.measured, total = last?.total ?? a.accepted;
+  const measured = last && last.age + age;
+  $("polartext").textContent = a.eq === false ? "Only for EQ mode. In ALT/AZ mode the level is all it needs."
+    : last ? "Measured " + ago(measured) + ". Adjust the tripod without moving the arm. Tap Done when the error is small enough."
+    : a.accepted != null ? "Alignment is done." : "The telescope moves and measures three points in the sky. Keep its surroundings clear.";
+  const good = total != null && (!last || total <= ALIGNED);
+  $("total").textContent = "Total error: " + (total != null ? total.toFixed(2) + "°" : "-") + (!good ? "" : last ? ", good enough" : ", accepted");
+  $("total").className = good ? "good" : "";
+  // Clockwise as seen from above.
+  correction("azimuth", "turn", last?.azimuth, "↻ Turn clockwise", "↺ Turn counterclockwise");
+  correction("altitude", "tip", last?.altitude, "↑ Raise", "↓ Lower");
+  $("done").disabled = !last;
+  $("cancel").disabled = !a.running;
+}
+
+function openMenu(open) {
+  $("menu").hidden = !open;
+  $("open").setAttribute("aria-expanded", open);
+}
+$("open").onclick = () => openMenu($("menu").hidden);
+document.addEventListener("pointerdown", e => { if (!e.target.closest("#menu, #open")) openMenu(false); });
+document.addEventListener("keydown", e => { if (e.key === "Escape") openMenu(false); });
 
 function openTab(name) {
   release();
+  openMenu(false);
+  askPower(null);
   for (const tab of TABS) $(tab).hidden = tab !== name;
   $("app").classList.toggle("fit", name === "live");
   for (const b of document.querySelectorAll("[data-tab]")) {
-    if (b.dataset.tab === name) b.setAttribute("aria-current", "page");
-    else b.removeAttribute("aria-current");
+    if (b.dataset.tab === name) {
+      b.setAttribute("aria-current", "page");
+      $("title").textContent = b.textContent;
+    } else b.removeAttribute("aria-current");
   }
   // Still there after a reload.
   history.replaceState(null, "", "#" + name);
   scrollTo(0, 0);
   if (name === "review") loadReview();
+  if (name === "alignment") pollLevel();
 }
 
 function svg(tag, attributes, text) {
@@ -369,7 +579,7 @@ async function loadReview() {
     const review = await r.json();
     if (asked === reviews) showReview(review);
   } catch (e) {
-    if (asked === reviews) $("note").textContent = "Could not load the stacks. Open this tab again to retry.";
+    if (asked === reviews) $("note").textContent = "Could not load the stacks. Open this page again to retry.";
   }
 }
 
@@ -405,9 +615,8 @@ function show({ age, picture, state: s }) {
   else if (stopSent && !stopping && s.progress) $("stopped").textContent = s.progress;
   $("name").textContent = s.name ?? "Scopsy";
   $("model").textContent = s.name ? s.model ?? "" : "";
-  $("overlay").textContent = s.overlay ?? "";
-  $("overlay").hidden = !s.overlay;
-  $("progress").textContent = s.progress ?? "";
+  // The live page has no note of its own.
+  $("progress").textContent = Date.now() < mountNote ? refusal : s.progress ?? "";
   list("readings", s.readings);
   list("details", s.details);
   $("log").replaceChildren(...s.log.map(([time, text, color]) => {
@@ -416,8 +625,11 @@ function show({ age, picture, state: s }) {
     return line;
   }));
   showMount(s.mount, s.progress);
+  showAlignment(s.alignment, age);
+  showPower(s.online && !s.problem);
   showTrend(s.trend);
-  showPicture(picture, s.online && !s.camera);
+  showPicture(picture, s.online && !s.camera, s.mount.ready);
+  showOver(s.details, s.online && s.camera);
   warn(age > 20 ? "Scopsy last updated these values " + ago(age) + "." : s.problem ?? "");
 }
 async function poll() {
@@ -439,13 +651,14 @@ async function poll() {
     }
   } catch (e) {
     if (++failures > 1) {
-      for (const b of [$("controls"), ...SWITCHES]) b.disabled = true;
+      for (const b of [$("controls"), $("aligning"), $("done"), $("cancel"), $("camera"), ...SWITCHES]) b.disabled = true;
+      showPower(false);
       release();
       $("app").hidden = false;
       warn("Cannot reach Scopsy. What you see may be out of date.");
     }
   }
-  if (!document.hidden) timer = setTimeout(poll, 2000);
+  if (!document.hidden) timer = setTimeout(poll, aligned?.running ? 1000 : 2000);
 }
 $("login").onsubmit = async e => {
   e.preventDefault();

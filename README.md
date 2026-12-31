@@ -75,18 +75,27 @@ to `scopsy.1.log` and a new one is started; the last five are kept.
 
 Switch on **☰ / Preferences... / Let phones on this network watch and move the
 mount**, open the address
-shown there in the phone's browser, and enter the PIN (123456 unless you change it). The page has these tabs:
+shown there in the phone's browser, and enter the PIN (123456 unless you change it). The ☰ menu of the page has:
 
+- **Live** shows the latest preview image with the target, the exposure, the filter, the frames
+  and the integration time on it, and below it the trend. While the camera is off it has a button that turns it on.
+- **Status** shows the readings, the details (also exposure, filter and gain) and the log. An arrow
+  beside the scope and sensor temperatures tells that they went up or down in the last 5 minutes.
 - **Mount** has the same controls as the window of the mount. Hold an arrow to move: the
   telescope stops within about a second after you let go, or if the phone loses the network.
-  **Dew Heater** switches between on and off, and **Volume** and **Indicator** go through their
-  levels with every tap, at any time, also while the telescope is busy.
-- **Live** shows the latest preview image, and below it the trend.
-- **Status** shows the readings, the details (also exposure, filter and gain) and the log.
+- **Alignment** has two tabs. **Level** is a bubble level for adjusting the tripod, read every second. On **Alignment**, in EQ mode,
+  **Polar align** moves the telescope to measure three points in the sky, and shows at the top how far to turn
+  the tripod (azimuth, clockwise as seen from above) and to raise or lower it (altitude), or - without a result. It then measures again and again in place, without
+  moving the arm, while you adjust the tripod. The page is updated every second, but a new error comes only
+  when the telescope has finished a measurement. **Done** accepts the error and **Cancel** gives up; both end the
+  alignment. **Re-measure** goes on with measuring in place later.
+- **Device** has **Dew Heater**, which switches between on and off, and **Volume** and **Indicator**,
+  which go through their levels with every tap, also while the telescope is busy. **Restart** and **Power off** ask first,
+  because they end whatever the telescope is doing. It can only be switched on again by hand.
 - **Observations** lists the stacks that have ended. It is updated when you open it.
 
-**Stop**, next to the tabs, does the same as **STOP** in the window, without asking. Anyone
-with the PIN, or on your network if you switch the PIN off, can stop the telescope and move its mount, but nothing else.
+**Stop**, at the top of every page, does the same as **STOP** in the window, without asking. Anyone
+with the PIN, or on your network if you switch the PIN off, can do all of this, also move the telescope and switch it off.
 
 - The computer has to stay on, with Scopsy running. Windows may ask to let Scopsy through
   its firewall the first time: allow it on private networks.
@@ -137,6 +146,8 @@ with the PIN, or on your network if you switch the PIN off, can stop the telesco
   Things that differ only in colour, such as the lines of the trend, then look alike.
 - **☰ / Device Management** has the dew heater, the volume, the brightness of the
   indicator light, and **Set Clock**. The telescope keeps the volume and the brightness.
+- **Stealth**, beside **Dew heater** in **Live View**, turns off the volume and the indicator
+  light. Switching it off sets both to low, whatever they were before.
 - The window has no title bar: its buttons are in the menu bar.
   Drag the free part of the menu bar to move the window, and double-click it to maximize.
 - **☰ / Seestar / Restart...** restarts the telescope's computer, after asking. It ends whatever

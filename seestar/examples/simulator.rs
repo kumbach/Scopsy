@@ -173,7 +173,7 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             "mount": {"close": s.parked, "tracking": s.tracking, "equ_mode": s.eq_mode},
             "pi_status": {"battery_capacity": 81, "charge_online": false, "temp": 21.5},
             "storage": {"storage_volume": [{"free_mb": 98_304}]},
-            "balance_sensor": {"data": {"angle": 0.4}},
+            "balance_sensor": {"data": {"angle": 0.4, "x": 0.0042, "y": -0.0056, "z": 1.0}},
             "setting": {"isp_gain": -9990.0, "heater_enable": s.heater,
                 "beep_volume": s.volume, "light_brightness": s.indicator, "preview":
                 {"image_transfer_mode": if s.raw_images { "Raw" } else { "Jpg" }}},
@@ -404,6 +404,10 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             }
             let mut done = ev("EqModePA", "complete");
             (done["total"], done["x"], done["y"]) = (json!(0.42), json!(-0.31), json!(0.28));
+            // In place, after the tripod was adjusted.
+            if p["restart"] == false {
+                (done["total"], done["x"], done["y"]) = (json!(0.21), json!(-0.15), json!(0.14));
+            }
             run(
                 &mut s,
                 vec![

@@ -36,6 +36,8 @@ pub enum Ask {
     Stop,
     /// The stacks that have ended.
     Review,
+    /// How level the telescope is, now.
+    Level,
     Mount(Mount),
 }
 
@@ -60,9 +62,20 @@ pub enum Mount {
     /// These two as well.
     Volume(Volume),
     Indicator(Indicator),
+    /// Turn it on, for a view of wherever the telescope is pointing.
+    Camera,
+    /// The telescope's computer. The page has asked first.
+    Restart,
+    PowerOff,
     /// From the beginning, or else only measure again.
     PolarAlign {
         restart: bool,
+        /// Measure again until it is ended.
+        live: bool,
+    },
+    /// End it, with an error that is good enough or not.
+    EndAlign {
+        accept: bool,
     },
     /// For a second. `speed` is the number of one of the speeds in the window.
     Move {
@@ -85,8 +98,13 @@ impl Mount {
             ["indicator", name] => {
                 Mount::Indicator(Indicator::ALL.into_iter().find(|i| i.name() == name)?)
             }
-            ["align"] => Mount::PolarAlign { restart: true },
-            ["measure"] => Mount::PolarAlign { restart: false },
+            ["camera"] => Mount::Camera,
+            ["restart"] => Mount::Restart,
+            ["poweroff"] => Mount::PowerOff,
+            ["align"] => Mount::PolarAlign { restart: true, live: true },
+            ["measure"] => Mount::PolarAlign { restart: false, live: true },
+            ["aligned"] => Mount::EndAlign { accept: true },
+            ["cancel"] => Mount::EndAlign { accept: false },
             ["move", angle @ ("0" | "90" | "180" | "270"), speed @ ("0" | "1" | "2")] => {
                 Mount::Move { angle: angle.parse().ok()?, speed: speed.parse().ok()? }
             }
@@ -266,7 +284,8 @@ impl Board {
                 let read = request.as_reader().take(64).read_to_string(&mut pin);
                 self.login(read.map_or("", |_| pin.trim()))
             }
-            (Method::Get, "/state" | "/image" | "/review") | (Method::Post, "/stop" | "/mount")
+            (Method::Get, "/state" | "/image" | "/review" | "/level")
+            | (Method::Post, "/stop" | "/mount")
                 if !self.knows(&request) =>
             {
                 text(401, "PIN needed")
@@ -293,6 +312,10 @@ impl Board {
                 }
             }
             (Method::Get, "/review") => match self.ask(Ask::Review) {
+                Some((status, body)) => reply(status, "application/json", body),
+                None => text(503, "no answer"),
+            },
+            (Method::Get, "/level") => match self.ask(Ask::Level) {
                 Some((status, body)) => reply(status, "application/json", body),
                 None => text(503, "no answer"),
             },
@@ -558,6 +581,11 @@ pub mod tests {
         assert_eq!(Mount::parse("heater On"), Some(Mount::Heater(true)));
         assert_eq!(Mount::parse("volume Mute"), Some(Mount::Volume(Volume::Mute)));
         assert_eq!(Mount::parse("indicator High"), Some(Mount::Indicator(Indicator::High)));
+        assert_eq!(Mount::parse("camera"), Some(Mount::Camera));
+        assert_eq!(Mount::parse("restart"), Some(Mount::Restart));
+        assert_eq!(Mount::parse("poweroff"), Some(Mount::PowerOff));
+        assert_eq!(Mount::parse("aligned"), Some(Mount::EndAlign { accept: true }));
+        assert_eq!(Mount::parse("cancel"), Some(Mount::EndAlign { accept: false }));
         assert_eq!(Mount::parse("volume High"), None);
         for wrong in ["", "move", "move 45 1", "move 90 3", "move 90 1 1", "track", "park "] {
             assert_eq!(Mount::parse(wrong), None, "{wrong:?}");
