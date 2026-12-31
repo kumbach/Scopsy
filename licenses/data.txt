@@ -1,0 +1,18 @@
+=== seestarpy
+The library that controls the telescope is derived from seestarpy by Kieran Leschinski.
+https://github.com/astronomyk/seestarpy
+GNU General Public License, version 3 (at the end of this list)
+
+=== Stellarium
+The deep-sky objects are from the catalogue of Stellarium 3.23, Copyright (c) the Stellarium developers. Scopsy adds the best filter, sorts the types and leaves some of the data out.
+https://stellarium.org
+GNU General Public License, version 2 or later; used here under version 3 (at the end of this list)
+
+=== Open-Meteo
+Weather data by Open-Meteo.com, shown as charts and rounded.
+https://open-meteo.com
+Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/
+
+=== SQLite
+The database engine for the catalogue is SQLite, which its authors have put in the public domain.
+https://sqlite.org

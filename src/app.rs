@@ -15,6 +15,7 @@ use seestar::{Filter, Indicator, OutcomeState, Status, Volume};
 
 use serde_json::{json, Value};
 
+use crate::about::About;
 use crate::align::{self, Alignment};
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
@@ -158,8 +159,7 @@ pub struct App {
     connect_dialog: Option<ConnectDialog>,
     /// Set while Preferences... is open.
     preferences: Option<Preferences>,
-    /// Whether About is open.
-    about: bool,
+    about: Option<About>,
     /// Set by STOP, for operations of more than one step.
     stopped: Arc<AtomicBool>,
     /// The window title as last set.
@@ -289,7 +289,7 @@ impl App {
             searching: false,
             connect_dialog: None,
             preferences: None,
-            about: false,
+            about: None,
             stopped: Default::default(),
             title: String::new(),
             window: Place::load(&saved["window"]),
@@ -2349,7 +2349,7 @@ impl App {
             if ui.button("About").clicked() {
                 ui.close_menu();
                 self.close_dialogs();
-                self.about = true;
+                self.about = Some(About::default());
             }
         });
         ui.separator();
@@ -2364,7 +2364,7 @@ impl App {
         self.target_dialog = false;
         self.capture_dialog = false;
         self.preferences = None;
-        self.about = false;
+        self.about = None;
         self.confirm = None;
     }
 
@@ -2397,7 +2397,7 @@ impl App {
             self.target_dialog = false;
             self.capture_dialog = false;
             self.preferences = None;
-            self.about = false;
+            self.about = None;
             self.open_connect_dialog();
         }
         // Stays available while connecting or reconnecting, as the way to
@@ -2677,21 +2677,10 @@ impl App {
     }
 
     fn show_about(&mut self, ctx: &egui::Context, below_menu: f32) {
-        if !self.about {
-            return;
+        let Some(about) = &mut self.about else { return };
+        if about.show(ctx, below_menu, self.view, GITHUB) {
+            self.about = None;
         }
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        style::dialog(ctx, below_menu, egui::vec2(360.0, 170.0), "About", |ui| {
-            ui.label(RichText::new("Scopsy").size(24.0).strong());
-            ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
-            ui.add_space(8.0);
-            ui.hyperlink(GITHUB);
-            ui.add_space(12.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close |= ui.add(primary("Close")).clicked();
-            });
-        });
-        self.about = !close;
     }
 
     fn show_preferences(&mut self, ctx: &egui::Context, below_menu: f32) {
@@ -2960,7 +2949,7 @@ impl App {
         if self.tab != Tab::Review
             || self.connect_dialog.is_some()
             || self.preferences.is_some()
-            || self.about
+            || self.about.is_some()
             || self.confirm.is_some()
         {
             self.stacks.stop_asking();
@@ -2974,7 +2963,7 @@ impl App {
         if self.tab != Tab::Files
             || self.connect_dialog.is_some()
             || self.preferences.is_some()
-            || self.about
+            || self.about.is_some()
             || self.confirm.is_some()
         {
             self.files.stop_asking();
@@ -2982,7 +2971,7 @@ impl App {
         // Keeps the keyboard, too, away from what is behind the dialog.
         let modal = self.connect_dialog.is_some()
             || self.preferences.is_some()
-            || self.about
+            || self.about.is_some()
             || self.target_dialog
             || self.capture_dialog
             || self.stacks.asking()
@@ -3863,9 +3852,13 @@ mod tests {
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.menu(&["Preferences..."]);
         b.menu(&["Help", "About"]);
-        assert!(b.app.about && b.app.preferences.is_none(), "one at a time");
+        assert!(b.app.about.is_some() && b.app.preferences.is_none(), "one at a time");
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-        assert!(b.find("Scopsy").is_some() && b.find(&version).is_some());
+        let subtitle = "A desktop application for Seestar telescopes";
+        for text in ["Scopsy", subtitle, "Acknowledgements", "seestarpy", "Stellarium"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        assert!(b.find(&version).is_some());
         let pos = b.find(GITHUB).expect("a link");
         let button = |pressed| Input::PointerButton {
             pos,
@@ -3878,7 +3871,7 @@ mod tests {
         let opened = b.frame(vec![button(false)]).platform_output.open_url;
         assert_eq!(opened.map(|o| o.url).as_deref(), Some(GITHUB));
         b.click("Close");
-        assert!(!b.app.about && b.find(GITHUB).is_none());
+        assert!(b.app.about.is_none() && b.find(GITHUB).is_none());
     }
 
     #[test]

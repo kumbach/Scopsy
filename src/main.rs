@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window
 
+mod about;
 mod align;
 mod app;
 mod catalog;

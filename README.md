@@ -217,4 +217,8 @@ Scopsy is free software under the GNU General Public License, version 3 only
 GPL-2.0-or-later) by `examples/catalog.rs`, which adds the best filter and sorts the types. The stars and
 constellations in it are from [d3-celestial](https://github.com/ofrohn/d3-celestial) (commit 7e720a3,
 [BSD](licenses/d3-celestial.txt)).
+**Help > About** lists these, the libraries and the fonts with their licences. The list is
+[licenses/acknowledgements.txt](licenses/acknowledgements.txt), made by `cargo run --example acknowledgements`; run it
+after changing the dependencies.
+
 Not affiliated with ZWO.
