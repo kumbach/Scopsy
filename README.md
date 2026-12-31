@@ -6,14 +6,18 @@ same network. Written in Rust with egui, as a companion to
 
 ![Live view, connected to the simulator](docs/live_view.png)
 
-**Not yet used with a real telescope**, only with the included simulator. Stay
-next to the telescope for the first few sessions.
+**Scopsy is currently in development.** Expect bugs and changes, and stay near your telescope while you use it.
+
+I am not looking for contributors at this time, but feel free to submit suggestions for improvement, and to report
+problems, as [issues](https://github.com/kumbach/Scopsy/issues).
 
 ## Run
 
 ```
 cargo run --release
 ```
+
+Each start begins with a reminder that this is a test version, to stay near the telescope, and where to report issues.
 
 1. Firmware 7.18 and later needs a signing key file, which is not included. See
    [seestarpy's guide](https://seestarpy.readthedocs.io/en/latest/info/authentication.html),

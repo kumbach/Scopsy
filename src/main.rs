@@ -71,6 +71,7 @@ fn main() -> eframe::Result<()> {
             for problem in [unmoved.flatten(), unread].into_iter().flatten() {
                 app.warn(problem);
             }
+            app.show_test_notice();
             Ok(Box::new(app))
         }),
     )

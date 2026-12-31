@@ -73,9 +73,12 @@ const QUIET: [&str; 10] = [
 ];
 
 const GITHUB: &str = "https://github.com/kumbach/Scopsy";
+const ISSUES: &str = "https://github.com/kumbach/Scopsy/issues";
 const USER_GUIDE: &str = "https://github.com/kumbach/Scopsy/wiki";
 /// Of the name in the bar: a quiet blue that still stands out from the grey.
 const TITLE: Color32 = Color32::from_rgb(110, 160, 215);
+
+const TEST_NOTICE: &str = "This is a test version";
 
 /// The preferences as chosen in the dialog, not saved yet.
 #[derive(Default)]
@@ -163,6 +166,8 @@ pub struct App {
     /// Set while Preferences... is open.
     preferences: Option<Preferences>,
     about: Option<About>,
+    /// The reminder after starting that this is a test version.
+    test_notice: bool,
     align_dialog: Option<Page>,
     /// Set by STOP, for operations of more than one step.
     stopped: Arc<AtomicBool>,
@@ -294,6 +299,7 @@ impl App {
             connect_dialog: None,
             preferences: None,
             about: None,
+            test_notice: false,
             align_dialog: None,
             stopped: Default::default(),
             title: String::new(),
@@ -380,6 +386,11 @@ impl App {
             app.connect_last();
         }
         app
+    }
+
+    /// Remind the user after starting that this is a test version.
+    pub fn show_test_notice(&mut self) {
+        self.test_notice = true;
     }
 
     /// Tell the user about a problem from before there was a window.
@@ -2381,6 +2392,7 @@ impl App {
         self.capture_dialog = false;
         self.preferences = None;
         self.about = None;
+        self.test_notice = false;
         self.close_align_dialog();
         self.confirm = None;
     }
@@ -2415,6 +2427,7 @@ impl App {
             self.capture_dialog = false;
             self.preferences = None;
             self.about = None;
+            self.test_notice = false;
             self.close_align_dialog();
             self.open_connect_dialog();
         }
@@ -2754,6 +2767,34 @@ impl App {
         }
     }
 
+    fn test_notice_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        if !self.test_notice {
+            return;
+        }
+        let mut close =
+            ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
+        style::dialog(ctx, below_menu, egui::vec2(440.0, 250.0), TEST_NOTICE, |ui| {
+            let version = concat!("Scopsy ", env!("CARGO_PKG_VERSION"), " is still being tested,");
+            ui.label(format!("{version} and may not always do what you expect."));
+            ui.add_space(10.0);
+            let near = "Stay near your telescope while you use Scopsy, so that you can step in \
+                        if it moves in a way it should not.";
+            ui.label(RichText::new(near).size(15.0).color(style::AMBER));
+            ui.add_space(10.0);
+            ui.label("STOP at the top of the window stops the telescope.");
+            ui.add_space(10.0);
+            ui.label("Please report any issues, also small ones:");
+            ui.hyperlink(ISSUES);
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close |= ui.add(primary("I understand")).clicked();
+            });
+        });
+        if close {
+            self.test_notice = false;
+        }
+    }
+
     fn show_preferences(&mut self, ctx: &egui::Context, below_menu: f32) {
         let Some(mut prefs) = self.preferences.take() else { return };
         let current = self.session().and(self.status.raw_images);
@@ -3065,6 +3106,7 @@ impl App {
         let modal = self.connect_dialog.is_some()
             || self.preferences.is_some()
             || self.about.is_some()
+            || self.test_notice
             || self.align_dialog.is_some()
             || self.target_dialog
             || self.capture_dialog
@@ -3113,6 +3155,7 @@ impl App {
         self.show_connect_dialog(ctx);
         self.show_preferences(ctx, below_menu);
         self.show_about(ctx, below_menu);
+        self.test_notice_dialog(ctx, below_menu);
         self.show_align_dialog(ctx, below_menu);
         self.show_target_dialog(ctx, below_menu);
         self.show_capture_dialog(ctx, below_menu);
@@ -4335,6 +4378,23 @@ mod tests {
         assert!(b.app.tab == Tab::Tonight && b.app.preferences.is_some());
         b.click("Save");
         assert!(b.app.preferences.is_none() && b.app.operation.is_none());
+    }
+
+    #[test]
+    fn starts_with_a_reminder_that_it_is_a_test_version() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.show_test_notice();
+        b.frame(vec![]);
+        assert!(b.find(TEST_NOTICE).is_some() && b.find(ISSUES).is_some());
+        b.drag(pos2(30.0, 160.0), pos2(30.0, 160.0));
+        assert!(b.app.test_notice, "only its button closes it");
+        b.click("I understand");
+        assert!(!b.app.test_notice && b.find(TEST_NOTICE).is_none());
+        // Another dialog takes its place.
+        b.app.show_test_notice();
+        b.menu(&["Preferences..."]);
+        assert!(!b.app.test_notice && b.app.preferences.is_some());
     }
 
     #[test]
