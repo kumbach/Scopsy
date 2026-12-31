@@ -30,7 +30,7 @@ pub const DUSK: Color32 = Color32::from_rgb(35, 38, 44);
 pub const DARK: Color32 = Color32::from_rgb(18, 20, 25);
 pub const GRID: Color32 = Color32::from_rgb(74, 78, 87);
 pub const AXIS_TEXT: Color32 = Color32::from_gray(196);
-pub const LOW_TEXT: Color32 = Color32::from_rgb(219, 167, 143);
+const LOW_TEXT: Color32 = Color32::from_rgb(219, 167, 143);
 const SELECTED: Color32 = Color32::from_rgb(29, 71, 120);
 /// Closer to the Moon than this is worth a warning, and a stronger one.
 const MOON_CLOSE_DEG: f64 = 30.0;

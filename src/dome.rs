@@ -13,7 +13,7 @@ use crate::night::{self, clock, Night, Track};
 use crate::sky;
 use crate::style::{self, AMBER, DIM};
 use crate::tip::Tip;
-use crate::tonight::{AXIS_TEXT, DARK, DAY, DUSK, GRID, LOW_TEXT};
+use crate::tonight::{AXIS_TEXT, DARK, DAY, DUSK, GRID};
 
 /// Magnitudes to choose from, and the usual one.
 const FAINTEST: std::ops::RangeInclusive<f64> = 4.0..=14.0;
@@ -35,8 +35,14 @@ fn bright(o: &Shown, faintest: f64) -> bool {
 
 /// The time moves in steps of this.
 const STEP: i64 = 300;
-const LINES: Color32 = Color32::from_rgb(62, 82, 116);
-const NAMES: Color32 = Color32::from_rgb(112, 134, 172);
+/// The dome by day, at dusk and when it is dark, and at the horizon what is too low.
+const SKY_DAY: Color32 = Color32::from_rgb(34, 54, 92);
+const SKY_DUSK: Color32 = Color32::from_rgb(17, 27, 52);
+const SKY_DARK: Color32 = Color32::from_rgb(7, 11, 24);
+const HORIZON: Color32 = Color32::from_rgb(46, 108, 190);
+const LOW: Color32 = Color32::from_rgb(158, 194, 240);
+const LINES: Color32 = Color32::from_rgb(92, 122, 172);
+const NAMES: Color32 = Color32::from_rgb(150, 175, 216);
 const LABELS: usize = 45;
 /// How near the pointer has to be to an object.
 const NEAR: f32 = 12.0;
@@ -107,6 +113,21 @@ fn draw_sign(p: &egui::Painter, at: Pos2, r: f32, kind: Kind, strength: f32) {
             p.circle_filled(at, 0.5 * r, c);
         }
     }
+}
+
+/// The ring of the sky below the minimum altitude, bluer towards the horizon.
+fn low_sky(dome: Dome, min_altitude: f64) -> egui::Mesh {
+    const PARTS: u32 = 180;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..PARTS {
+        let az = i as f64 * 360.0 / PARTS as f64;
+        mesh.colored_vertex(dome.at(min_altitude, az), HORIZON.gamma_multiply(0.12));
+        mesh.colored_vertex(dome.at(0.0, az), HORIZON.gamma_multiply(0.75));
+        let (a, b) = (2 * i, 2 * ((i + 1) % PARTS));
+        mesh.add_triangle(a, a + 1, b);
+        mesh.add_triangle(a + 1, b, b + 1);
+    }
+    mesh
 }
 
 /// Where north is up, east is left as when looking up, and the zenith in the middle.
@@ -202,6 +223,8 @@ pub enum Action {
 pub struct SkyView {
     hidden: Vec<Kind>,
     constellations: bool,
+    /// Of the constellations, in percent: 0 is invisible.
+    opacity: f32,
     faintest: f64,
     /// Chosen by the user. Otherwise it is now, or the start of the darkness by day.
     time: Option<i64>,
@@ -229,6 +252,7 @@ impl SkyView {
             hidden: hidden.filter_map(|k| Kind::from_name(k.as_str()?)).collect(),
             faintest: faintest.clamp(*FAINTEST.start(), *FAINTEST.end()),
             constellations: v["constellations"] != false,
+            opacity: v["constellation_opacity"].as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as f32,
             time: None,
             objects: None,
             places: Vec::new(),
@@ -253,6 +277,7 @@ impl SkyView {
         let hidden: Vec<_> = self.hidden.iter().map(|k| k.name()).collect();
         json!({
             "hidden": Some(hidden).filter(|h| !h.is_empty()),
+            "constellation_opacity": (self.opacity < 100.0).then_some(self.opacity),
             "constellations": (!self.constellations).then_some(false),
             "faintest_magnitude": Some(self.faintest).filter(|&f| f != USUAL),
         })
@@ -397,7 +422,13 @@ impl SkyView {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.checkbox(&mut self.constellations, "Constellations");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.constellations, "Constellations");
+            ui.spacing_mut().slider_width = 58.0;
+            let slider = egui::Slider::new(&mut self.opacity, 0.0..=100.0);
+            let slider = slider.step_by(5.0).fixed_decimals(0).suffix("%");
+            ui.add_enabled(self.constellations, slider).tip("Opacity of the constellations");
+        });
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
@@ -538,17 +569,15 @@ impl SkyView {
         let small = FontId::proportional(12.0);
         let during = |span: Option<(i64, i64)>| span.is_some_and(|(a, b)| (a..=b).contains(&t));
         let back = match () {
-            _ if during(n.dark) => DARK,
-            _ if during(n.dusk) => DUSK,
-            _ => DAY,
+            _ if during(n.dark) => SKY_DARK,
+            _ if during(n.dusk) => SKY_DUSK,
+            _ => SKY_DAY,
         };
         p.circle_filled(dome.center, dome.radius, back);
         if min_altitude > 0.0 {
-            // As wide as the part of the sky that is too low.
-            let width = dome.radius - dome.ring(min_altitude);
-            let low = Color32::from_rgba_unmultiplied(90, 48, 32, 90);
-            // The line of a circle is drawn outside of it.
-            p.circle_stroke(dome.center, dome.radius - width, Stroke::new(width, low));
+            p.add(low_sky(dome, min_altitude));
+            let line = Stroke::new(1.0_f32, HORIZON.gamma_multiply(0.7));
+            p.circle_stroke(dome.center, dome.ring(min_altitude), line);
         }
         for az in [0.0, 45.0, 90.0, 135.0] {
             let line = [dome.at(0.0, az), dome.at(0.0, az + 180.0)];
@@ -567,18 +596,24 @@ impl SkyView {
             taken.push(p.text(at, Align2::CENTER_CENTER, compass(az), font, AXIS_TEXT));
         }
 
+        // Of the constellations, with their names and stars.
+        let strength = self.opacity / 100.0;
         if self.constellations {
             for line in &self.placed.lines {
                 for ends in line.windows(2) {
                     let [a, b] = [ends[0], ends[1]].map(|(alt, az)| dome.at(alt, az));
                     if let Some(part) = dome.visible(a, b) {
-                        p.line_segment(part, Stroke::new(1.0_f32, LINES));
+                        p.line_segment(part, Stroke::new(1.0_f32, LINES.gamma_multiply(strength)));
                     }
                 }
             }
             for &((alt, az), magnitude) in self.placed.stars.iter().filter(|s| s.0 .0 > 0.0) {
                 let size = (2.6 - 0.42 * magnitude as f32).max(0.7);
-                p.circle_filled(dome.at(alt, az), size, Color32::from_gray(225));
+                p.circle_filled(
+                    dome.at(alt, az),
+                    size,
+                    Color32::from_gray(225).gamma_multiply(strength),
+                );
             }
         }
 
@@ -622,7 +657,7 @@ impl SkyView {
             let at = dome.center + vec2(3.0, dome.ring(min_altitude) + 1.0);
             let text = format!("Below {min_altitude:.0}°");
             let font = FontId::proportional(11.0);
-            taken.push(p.text(at, Align2::LEFT_TOP, text, font, LOW_TEXT));
+            taken.push(p.text(at, Align2::LEFT_TOP, text, font, LOW));
         }
         let free = |taken: &[Rect], rect: Rect| {
             area.contains_rect(rect)
@@ -645,13 +680,18 @@ impl SkyView {
             }
         };
         label(&mut taken, true);
-        let names = self.placed.names.iter().filter(|n| self.constellations && n.0 .0 > 4.0);
+        let names = self
+            .placed
+            .names
+            .iter()
+            .filter(|n| self.constellations && strength > 0.0 && n.0 .0 > 4.0);
         for ((alt, az), name) in names {
-            let text = p.layout_no_wrap(name.to_uppercase(), FontId::proportional(10.5), NAMES);
+            let color = NAMES.gamma_multiply(strength);
+            let text = p.layout_no_wrap(name.to_uppercase(), FontId::proportional(10.5), color);
             let middle = Rect::from_center_size(dome.at(*alt, *az), text.size());
             let places = [0.0, 14.0, -14.0, 28.0, -28.0].map(|y| middle.translate(vec2(0.0, y)));
             if let Some(rect) = places.into_iter().find(|r| free(&taken, *r)) {
-                p.galley(rect.min, text, NAMES);
+                p.galley(rect.min, text, color);
                 taken.push(rect);
             }
         }
@@ -789,7 +829,7 @@ fn visibility(ui: &mut egui::Ui, n: &Night, track: &Track, color: Color32, min: 
             inside.rect_filled(part, 0.0, color);
         }
     }
-    let low = Color32::from_rgba_unmultiplied(90, 48, 32, 90);
+    let low = HORIZON.gamma_multiply(0.45);
     inside.rect_filled(plot.with_min_y(y_at(min)), 0.0, low);
     let font = FontId::proportional(10.5);
     for alt in [0.0, 30.0, 60.0, 90.0] {
@@ -949,7 +989,7 @@ mod tests {
             json!({})
         );
         let saved = json!({"hidden": ["Dark nebula", "Other"], "constellations": false,
-                           "faintest_magnitude": 8.5});
+                           "constellation_opacity": 40.0, "faintest_magnitude": 8.5});
         assert_eq!(SkyView::load(&saved).settings(), saved);
         let odd = json!({"hidden": ["Comet", 3], "faintest_magnitude": 99});
         assert_eq!(SkyView::load(&odd).settings()["faintest_magnitude"], 14.0);

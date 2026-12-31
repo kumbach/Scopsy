@@ -66,11 +66,11 @@ north up and east on the left, as when you lie on your back and look up. It has 
 the horizon at the time of the slider below it, which covers the same hours as the chart in **Plan**.
 Until you move the slider it follows the clock, or by day shows the start of the darkness; **Now** goes back to that.
 
-The constellations have their lines, names and stars down to magnitude 5; a checkbox hides them.
+The constellations have their lines, names and stars down to magnitude 5; a checkbox hides them, and the slider beside it fades them, from 100% down to invisible at 0%.
 
 The panel on the left chooses the types of objects, with how many of them are up, and the faintest
 magnitude. Objects without a magnitude, mostly nebulae, are shown if they have a name or are large;
-fainter magnitudes bring smaller ones too. The reddish band is lower than the minimum altitude of **Plan**. Point at an object to see its name,
+fainter magnitudes bring smaller ones too. The blue band is lower than the minimum altitude of **Plan**. Point at an object to see its name,
 type, magnitude, size and place in the sky. Click it for **Object Details** at the bottom left, with its
 coordinates, best filter, when it is highest and how high it is through the night. The line in that chart is the
 time of the slider, and the dashed one is the Moon. A click on empty sky clears it.
