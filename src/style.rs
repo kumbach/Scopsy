@@ -219,6 +219,10 @@ pub enum Icon {
     Capture {
         running: bool,
     },
+    /// An arrow that goes back around a star.
+    ResetView,
+    /// A magnifying glass.
+    Find,
 }
 
 /// A button that fits in a header, with an arrow that goes round. Its `name` is shown
@@ -250,7 +254,16 @@ pub fn refresh_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
     response.tip(name)
 }
 
+pub const ICON_BUTTON: egui::Vec2 = egui::vec2(28.0, 26.0);
+
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
+    let (_, response) = ui.allocate_exact_size(ICON_BUTTON, egui::Sense::click());
+    draw_icon(ui, response, icon)
+}
+
+/// The look of an icon button for what is there already, such as the button of a menu.
+pub fn draw_icon(ui: &egui::Ui, response: egui::Response, icon: Icon) -> egui::Response {
+    let rect = response.rect;
     let name = match icon {
         Icon::Target => "Goto target",
         Icon::Fit => "Fit to view",
@@ -260,8 +273,9 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
         Icon::Mount => "Mount",
         Icon::Capture { running: false } => "Capture",
         Icon::Capture { running: true } => "Stop the capture",
+        Icon::ResetView => "Reset view: show the whole sky",
+        Icon::Find => "Find an object",
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
     let look = ui.style().interact(&response);
@@ -269,6 +283,32 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
     let stroke = egui::Stroke::new(1.5_f32, look.fg_stroke.color);
     let c = rect.center();
+    if icon == Icon::ResetView {
+        // Counterclockwise, with the gap at the top left, where the head is.
+        let round = |degrees: f32| {
+            let (y, x) = degrees.to_radians().sin_cos();
+            c + egui::vec2(x, y) * 8.5
+        };
+        let arc = (0..=24).map(|i| round(-120.0 + 12.0 * i as f32)).collect();
+        p.add(egui::Shape::line(arc, stroke));
+        let color = look.fg_stroke.color;
+        let head = [(-9.5, -9.5), (-3.0, -10.8), (-4.8, -4.2)].map(|(x, y)| c + egui::vec2(x, y));
+        p.add(egui::Shape::convex_polygon(head.to_vec(), color, egui::Stroke::NONE));
+        let star = if ui.is_enabled() { AMBER } else { color };
+        for (w, h) in [(1.3, 4.8), (4.8, 1.3)] {
+            let ray = [(0.0, -h), (w, 0.0), (0.0, h), (-w, 0.0)];
+            let ray = ray.map(|(x, y)| c + egui::vec2(x, y)).to_vec();
+            p.add(egui::Shape::convex_polygon(ray, star, egui::Stroke::NONE));
+        }
+        return response.tip(name);
+    }
+    if icon == Icon::Find {
+        let glass = c + egui::vec2(-2.0, -2.0);
+        p.circle_stroke(glass, 5.5, egui::Stroke::new(1.8_f32, stroke.color));
+        let handle = [glass + egui::vec2(4.6, 4.6), glass + egui::vec2(10.0, 10.0)];
+        p.line_segment(handle, egui::Stroke::new(2.8_f32, stroke.color));
+        return response.tip(name);
+    }
     if icon == Icon::Mount {
         let line = |a: (f32, f32), b: (f32, f32), width: f32| {
             let stroke = egui::Stroke::new(width, look.fg_stroke.color);

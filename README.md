@@ -69,9 +69,9 @@ beside the date at the top right show the night before or after at the same hour
 
 Turn the mouse wheel to zoom in on what is under the pointer, up to 16 times, which spreads crowded parts and makes
 room for more labels. Turn it back for the whole sky. Drag the sky to see another part.
-The magnifying glass at the top right finds any object of the catalog and brings it into view, also a faint one or one of
+The magnifying glass at the top left finds any object of the catalog and brings it into view, also a faint one or one of
 a type that is hidden. If it is not up at the time shown, the slider goes to when it is highest.
-Double-click the name of a constellation to see all of it that is above the horizon. **Reset view** at the top right, or a
+Double-click the name of a constellation to see all of it that is above the horizon. The arrow around a star at the top left, or a
 double-click on empty sky, shows the whole sky again.
 
 The constellations have their lines, names and stars down to magnitude 5; a checkbox hides them, and the slider beside it fades them, from 100% down to invisible at 0%.

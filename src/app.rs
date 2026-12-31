@@ -3300,8 +3300,16 @@ mod tests {
         for text in ["RA", "Dec", "Best filter", "Position", "Highest"] {
             assert!(b.find(text).is_some() && b.find(hint).is_none(), "{text}");
         }
+        // The buttons at the top left of the sky.
+        let icon = |b: &mut Bench, i: usize| {
+            let night = b.app.tonight.night(chrono::Utc::now().timestamp()).unwrap().darkness();
+            let row = b.find(&night).unwrap().y;
+            let gap = b.ctx.style().spacing.item_spacing.y;
+            let pos = pos2(300.0, row + 32.0 + 2.0 * gap + 32.0 * i as f32);
+            b.drag(pos, pos);
+        };
         // Without a zoom there is nothing to reset.
-        b.click("Reset view");
+        icon(&mut b, 0);
         b.drag(label, label);
         // The wheel zooms in there, and out again to the whole sky.
         let (selected, north) = (b.app.sky.selected(), b.find("N").unwrap());
@@ -3335,7 +3343,7 @@ mod tests {
             wheel(&mut b, 5.0);
             assert!(zoomed(&mut b));
             if button {
-                b.click("Reset view");
+                icon(&mut b, 0);
             } else {
                 b.app.sky.hide_all(true);
                 b.drag(middle, middle);
@@ -3352,7 +3360,7 @@ mod tests {
         b.drag(name, name);
         b.drag(name, name);
         assert!(zoomed(&mut b));
-        b.click("Reset view");
+        icon(&mut b, 0);
         b.app.sky.hide_all(false);
         b.drag(label, label);
         assert_eq!(b.app.sky.selected(), selected);
@@ -3449,7 +3457,7 @@ mod tests {
         b.click("Now");
         assert!(b.find(&tonight).is_some());
         // Finding an object.
-        b.click("🔍");
+        icon(&mut b, 1);
         assert!(b.find("Designation or name").is_some());
         b.frame(vec![Input::Text("NGC 188".into())]);
         b.frame(vec![]);

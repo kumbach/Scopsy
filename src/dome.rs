@@ -14,7 +14,7 @@ use crate::catalog::{Catalog, Figures, Kind, Object, Shown};
 use crate::night::{self, clock, Night, Track};
 use crate::search::{self, Search};
 use crate::sky;
-use crate::style::{self, AMBER, DIM};
+use crate::style::{self, Icon, AMBER, DIM};
 use crate::tip::Tip;
 use crate::tonight::{AXIS_TEXT, DARK, DAY, DUSK, GRID};
 
@@ -44,7 +44,7 @@ const SKY_DUSK: Color32 = Color32::from_rgb(17, 27, 52);
 const SKY_DARK: Color32 = Color32::from_rgb(7, 11, 24);
 const HORIZON: Color32 = Color32::from_rgb(46, 108, 190);
 const LOW: Color32 = Color32::from_rgb(158, 194, 240);
-const FIND: &str = "🔍";
+const ICON_GAP: f32 = 6.0;
 /// What the calendar has. The places of the Sun and the Moon are good enough for these.
 const YEARS: RangeInclusive<i32> = 1950..=2100;
 /// The usual height of the details of an object. They get more if they need it.
@@ -194,6 +194,12 @@ impl Zoom {
         let scale = (most / middle.length().max(1e-6)).min(1.0);
         Zoom { factor, middle: middle * scale }
     }
+}
+
+/// Where the buttons are, one below the other at the top left of the sky.
+fn icons(area: Rect) -> Rect {
+    let size = vec2(style::ICON_BUTTON.x, 2.0 * style::ICON_BUTTON.y + ICON_GAP);
+    Rect::from_min_size(area.min, size)
 }
 
 fn whole_radius(area: Rect) -> f32 {
@@ -673,37 +679,29 @@ impl SkyView {
     fn sky(&mut self, ui: &mut egui::Ui, n: &Night, app: &Context) -> Option<Action> {
         let (min_altitude, now) = (app.min_altitude, app.now);
         let t = self.time(n, now);
-        ui.horizontal(|ui| {
+        let date_row = ui.horizontal(|ui| {
             let title = night::local(n.noon).format("%A night").to_string();
             ui.label(RichText::new(title).size(22.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(date) = self.date_buttons(ui, night::local(n.noon).date_naive()) {
                     self.go_to(date, n, t);
                 }
-            });
+                ui.min_rect().center().x
+            })
+            .inner
         });
-        let mut found = None;
         ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
             ui.spacing_mut().item_spacing.x = 24.0;
             ui.label(n.darkness());
             ui.label(RichText::new(n.moon_text()).color(AMBER));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(clock(t)).size(22.0).strong());
-                let reset = egui::Button::new("Reset view");
-                let reset = ui.add_enabled(self.zoom.factor > 1.0, reset);
-                if reset.tip("Show the whole sky").clicked() {
-                    self.zoom = Zoom::WHOLE;
-                }
-                ui.add_space(-16.0);
-                found = self.find_button(ui, app.catalog);
-            });
+            // Below the middle of the date.
+            let at = pos2(date_row.inner, ui.min_rect().center().y);
+            let color = ui.visuals().strong_text_color();
+            let font = FontId::proportional(22.0);
+            ui.painter().text(at, Align2::CENTER_CENTER, clock(t), font, color);
         });
         let mut action = None;
-        if let Some(o) = found {
-            action = self.bring_into_view(app.catalog, &o, n, t).map(Action::Note);
-            // From the next frame on.
-            ui.ctx().request_repaint();
-        }
         ui.add_space(6.0);
         let space = ui.available_size() - vec2(0.0, 62.0);
         let (area, r) =
@@ -739,6 +737,22 @@ impl SkyView {
                 action = action.take().or(actions(ui, o, blocked, self.chosen_time(n, now)));
             });
         }
+        let icons = egui::UiBuilder::new().max_rect(icons(area));
+        let found = ui.allocate_new_ui(icons, |ui| {
+            ui.spacing_mut().item_spacing.y = ICON_GAP;
+            let zoomed = self.zoom.factor > 1.0;
+            let reset = ui.add_enabled_ui(zoomed, |ui| style::icon_button(ui, Icon::ResetView));
+            if reset.inner.clicked() {
+                self.zoom = Zoom::WHOLE;
+            }
+            self.find_button(ui, app.catalog)
+        });
+        if let Some(o) = found.inner {
+            action = self.bring_into_view(app.catalog, &o, n, t).map(Action::Note);
+            // From the next frame on.
+            ui.ctx().request_repaint();
+        }
+        ui.advance_cursor_after_rect(area);
         ui.add_space(6.0);
         self.time_slider(ui, n, now, t);
         action
@@ -781,7 +795,7 @@ impl SkyView {
     /// A button with a field and a list to find an object.
     fn find_button(&mut self, ui: &mut egui::Ui, catalog: &Catalog) -> Option<Object> {
         let (mut open, mut chosen) = (false, None);
-        let button = egui::Button::new(RichText::new(FIND).size(15.0));
+        let button = egui::Button::new("").min_size(style::ICON_BUTTON);
         let r = egui::menu::menu_custom_button(ui, button, |ui| {
             open = true;
             ui.set_width(300.0);
@@ -801,8 +815,8 @@ impl SkyView {
                 ui.close_menu();
             }
         });
+        style::draw_icon(ui, r.response, Icon::Find);
         if !open {
-            r.response.tip("Find an object");
             self.find.clear();
         }
         self.finding = open;
@@ -905,7 +919,7 @@ impl SkyView {
             p.circle_stroke(dome.center, dome.ring(alt), Stroke::new(1.0_f32, GRID));
         }
         p.circle_stroke(dome.center, dome.radius, Stroke::new(1.5_f32, Color32::from_gray(138)));
-        let mut taken: Vec<Rect> = Vec::new();
+        let mut taken = vec![icons(area)];
         for i in 0..8 {
             let az = i as f64 * 45.0;
             let outside =
@@ -1435,7 +1449,7 @@ mod tests {
     fn has_the_signs_of_the_calendar() {
         let ctx = egui::Context::default();
         drop(ctx.run(Default::default(), |ctx| {
-            assert!(ctx.fonts(|f| f.has_glyphs(&FontId::proportional(14.0), "⏪⏴⏵⏩🔍")));
+            assert!(ctx.fonts(|f| f.has_glyphs(&FontId::proportional(14.0), "⏪⏴⏵⏩")));
         }));
     }
 
