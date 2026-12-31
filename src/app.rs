@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 
 use crate::about::About;
 use crate::align::{self, Alignment};
+use crate::align_dialog::{self, Page};
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
 use crate::dome::{self, SkyView};
@@ -160,6 +161,7 @@ pub struct App {
     /// Set while Preferences... is open.
     preferences: Option<Preferences>,
     about: Option<About>,
+    align_dialog: Option<Page>,
     /// Set by STOP, for operations of more than one step.
     stopped: Arc<AtomicBool>,
     /// The window title as last set.
@@ -290,6 +292,7 @@ impl App {
             connect_dialog: None,
             preferences: None,
             about: None,
+            align_dialog: None,
             stopped: Default::default(),
             title: String::new(),
             window: Place::load(&saved["window"]),
@@ -419,14 +422,7 @@ impl App {
                     question.answer(200, self.stacks.completed(planned.as_deref()).to_string());
                 }
                 Ask::Level => {
-                    let now = Instant::now();
-                    let online = self.session().is_some() && !self.reconnecting;
-                    if online && self.alignment.ask_level(now) {
-                        if let Some(s) = self.session() {
-                            s.read_level();
-                        }
-                    }
-                    question.answer(200, self.alignment.level(now).to_string());
+                    question.answer(200, self.level_now().to_string());
                 }
                 Ask::Mount(mount) => match self.mount_problem(mount) {
                     Some(problem) => question.answer(409, problem),
@@ -437,6 +433,30 @@ impl App {
                 },
             }
         }
+    }
+
+    /// The level as it is known, and a newer one is on its way if it is due.
+    fn level_now(&mut self) -> Value {
+        let now = Instant::now();
+        let online = self.session().is_some() && !self.reconnecting;
+        if online && self.alignment.ask_level(now) {
+            if let Some(s) = self.session() {
+                s.read_level();
+            }
+        }
+        self.alignment.level(now)
+    }
+
+    /// How the polar alignment is, for the web page and the dialogs.
+    fn alignment_state(&self) -> Value {
+        let usable = self.session().is_some() && !self.reconnecting;
+        json!({
+            "eq": self.status.eq_mode.filter(|_| usable),
+            "tilt_for_pole": self.tonight.site().map(|s| align::tilt_for_pole(s.lat)),
+            "running": self.aligning(),
+            "measured": self.alignment.measured(self.aligning(), Instant::now()),
+            "accepted": self.alignment.accepted(),
+        })
     }
 
     /// Why a phone cannot do this now. The window locks its own buttons.
@@ -521,13 +541,7 @@ impl App {
                 "volume": self.status.volume.filter(|_| usable).map(Volume::name),
                 "indicator": self.status.indicator.filter(|_| usable).map(Indicator::name),
             },
-            "alignment": {
-                "eq": self.status.eq_mode.filter(|_| usable),
-                "tilt_for_pole": self.tonight.site().map(|s| align::tilt_for_pole(s.lat)),
-                "running": self.aligning(),
-                "measured": self.alignment.measured(self.aligning(), Instant::now()),
-                "accepted": self.alignment.accepted(),
-            },
+            "alignment": self.alignment_state(),
             "problem": problem,
             "readings": readings,
             "details": self.details(),
@@ -2365,6 +2379,7 @@ impl App {
         self.capture_dialog = false;
         self.preferences = None;
         self.about = None;
+        self.close_align_dialog();
         self.confirm = None;
     }
 
@@ -2398,6 +2413,7 @@ impl App {
             self.capture_dialog = false;
             self.preferences = None;
             self.about = None;
+            self.close_align_dialog();
             self.open_connect_dialog();
         }
         // Stays available while connecting or reconnecting, as the way to
@@ -2451,6 +2467,15 @@ impl App {
             self.set_indicator(indicator);
         }
         ui.separator();
+        ui.menu_button("Alignment", |ui| {
+            for page in Page::ALL {
+                if ui.button(page.name()).clicked() {
+                    ui.close_menu();
+                    self.close_dialogs();
+                    self.align_dialog = Some(page);
+                }
+            }
+        });
         let tip = "Set the telescope's clock from this computer";
         let set_clock = ui.add_enabled(online, egui::Button::new("Set Clock"));
         if set_clock.tip(tip).clicked() {
@@ -2594,10 +2619,11 @@ impl App {
                 (self.target, self.lp_filter) = (o.designation, o.lp_filter);
                 self.goto(false);
             }
-            Some(dome::Action::Plan(o)) => match self.tonight.plan_object(&o, now) {
+            Some(dome::Action::Plan(o, at)) => match self.tonight.plan_object(&o, at, now) {
                 Ok(text) => self.say(GREEN, text),
                 Err(text) => self.say(style::AMBER, text),
             },
+            Some(dome::Action::Note(text)) => self.say(style::AMBER, text),
             None => {}
         }
         // It follows the time.
@@ -2674,6 +2700,46 @@ impl App {
         add(model, 11.0, DIM);
         ui.add_space(6.0);
         ui.add(egui::Label::new(text).halign(egui::Align::Max).extend());
+    }
+
+    /// An alignment ends with its dialog, or it would go on measuring unseen.
+    fn close_align_dialog(&mut self) {
+        if self.align_dialog.take() == Some(Page::Polar) && self.aligning() {
+            self.mount(Mount::EndAlign { accept: false });
+        }
+    }
+
+    fn show_align_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        let Some(page) = self.align_dialog else { return };
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let level = if page == Page::Leveling { self.level_now() } else { Value::Null };
+        let state = self.alignment_state();
+        let note = match &self.operation {
+            Some(o) => Some((DIM, format!("{}: {}", o.name, o.progress))),
+            None => self.message.clone(),
+        };
+        let mut chosen = None;
+        style::dialog(ctx, below_menu, page.size(), page.title(), |ui| {
+            match page {
+                Page::Leveling => align_dialog::leveling(ui, &level, &state),
+                Page::Polar => {
+                    let can = |mount| self.mount_problem(mount).is_none();
+                    chosen = align_dialog::polar(ui, &state, note, can);
+                }
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close |= ui.button("Close").clicked();
+            });
+        });
+        if let Some(mount) = chosen {
+            self.mount(mount);
+        }
+        if close {
+            self.close_align_dialog();
+        }
+        // For the next level, and the age of the result.
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     fn show_about(&mut self, ctx: &egui::Context, below_menu: f32) {
@@ -2972,6 +3038,7 @@ impl App {
         let modal = self.connect_dialog.is_some()
             || self.preferences.is_some()
             || self.about.is_some()
+            || self.align_dialog.is_some()
             || self.target_dialog
             || self.capture_dialog
             || self.stacks.asking()
@@ -3019,6 +3086,7 @@ impl App {
         self.show_connect_dialog(ctx);
         self.show_preferences(ctx, below_menu);
         self.show_about(ctx, below_menu);
+        self.show_align_dialog(ctx, below_menu);
         self.show_target_dialog(ctx, below_menu);
         self.show_capture_dialog(ctx, below_menu);
         if let Err(e) = self.stacks.removing_dialog(ctx, below_menu) {
@@ -3232,6 +3300,9 @@ mod tests {
         for text in ["RA", "Dec", "Best filter", "Position", "Highest"] {
             assert!(b.find(text).is_some() && b.find(hint).is_none(), "{text}");
         }
+        // Without a zoom there is nothing to reset.
+        b.click("Reset view");
+        b.drag(label, label);
         // The wheel zooms in there, and out again to the whole sky.
         let (selected, north) = (b.app.sky.selected(), b.find("N").unwrap());
         assert!(selected.is_some());
@@ -3257,6 +3328,34 @@ mod tests {
         b.drag(label, label);
         assert_eq!(b.app.sky.selected(), selected);
         assert!(b.find("N").unwrap().distance(north) < 1.0);
+        // So do the button, and a double click where there is nothing.
+        let zoomed = |b: &mut Bench| b.find("N").is_none_or(|n| n.distance(north) > 1.0);
+        for button in [true, false] {
+            b.drag(label, label);
+            wheel(&mut b, 5.0);
+            assert!(zoomed(&mut b));
+            if button {
+                b.click("Reset view");
+            } else {
+                b.app.sky.hide_all(true);
+                b.drag(middle, middle);
+                assert!(zoomed(&mut b), "not with one click");
+                b.drag(middle, middle);
+                b.app.sky.hide_all(false);
+            }
+            assert!(!zoomed(&mut b), "{button}");
+        }
+        // One on the name of a constellation shows all of it. Ursa Minor is always up here.
+        b.app.sky.hide_all(true);
+        (0..60).for_each(|_| drop(b.frame(vec![]))); // or it would be a third click
+        let name = b.find("URSA MINOR").expect("nothing is in its way");
+        b.drag(name, name);
+        b.drag(name, name);
+        assert!(zoomed(&mut b));
+        b.click("Reset view");
+        b.app.sky.hide_all(false);
+        b.drag(label, label);
+        assert_eq!(b.app.sky.selected(), selected);
         b.click("Goto");
         assert!(b.app.operation.is_none() && b.app.target.is_empty(), "not without a telescope");
         // The menu is the same, and only for objects.
@@ -3287,7 +3386,7 @@ mod tests {
         b.click("Add to Plan");
         assert_eq!((b.app.tonight.targets.len(), count(&mut b, "Add to Plan")), (1, 1));
         b.click("Add to Plan");
-        assert!(b.app.tonight.targets.len() == 1 && b.app.tonight.blocks.len() <= 1, "only once");
+        assert!(b.app.tonight.targets.len() == 1, "only once in the list");
         let nothing = b.find("NE").unwrap() - egui::vec2(40.0, 0.0);
         b.drag(nothing, nothing);
         assert!(b.find(hint).is_some());
@@ -3304,6 +3403,68 @@ mod tests {
             });
             assert!(shown, "{time}");
         }
+        // The plan gets an object at the time of the slider.
+        b.app.tonight.blocks.clear();
+        b.drag(bar, bar);
+        let at = b.app.sky.time_of_slider().unwrap();
+        b.app.sky.select("NGC 188"); // always up
+        b.click("Add to Plan");
+        assert_eq!(b.app.tonight.blocks[0].start, at, "also if it has passed");
+        b.click("Add to Plan");
+        let blocks = &b.app.tonight.blocks;
+        assert!(blocks.len() == 2 && blocks[1].start == blocks[0].end, "once more");
+        assert_eq!(blocks[0].target, blocks[1].target);
+        // Another night, at the same hour.
+        let date = |t: i64| crate::night::local(t).format("%-d %B %Y").to_string();
+        let noon = crate::night::noon_before(chrono::Utc::now().timestamp());
+        let (tonight, next) = (date(noon), date(noon + 24 * 3600));
+        let (day, time) = (b.find(&tonight).unwrap(), b.find(&crate::night::clock(at)).unwrap());
+        assert!(day.y < time.y && (day.x - time.x).abs() < 150.0, "above the time");
+        b.drag(day + egui::vec2(110.0, 0.0), day + egui::vec2(110.0, 0.0));
+        assert!(b.find(&next).is_some() && b.find(&crate::night::clock(at)).is_some());
+        b.app.tonight.blocks.clear();
+        b.click("Add to Plan");
+        assert_eq!(b.app.tonight.blocks[0].start, at, "the plan is for tonight");
+        b.click(&next);
+        b.click("Tonight");
+        assert!(b.find(&tonight).is_some() && b.find("Tonight").is_none());
+        // The months and years of the calendar.
+        let month = |months: u32| {
+            let first = chrono::Datelike::with_day(&crate::night::local(noon).date_naive(), 1);
+            let then = first.unwrap() + chrono::Months::new(months);
+            then.format("%B %Y").to_string()
+        };
+        b.click(&tonight);
+        for (at, sign, to) in [(0, "⏵", 1), (1, "⏩", 13), (13, "⏪", 1), (1, "⏴", 0)] {
+            // The arrows beside the date are the same.
+            let head = b.find(&month(at)).unwrap();
+            let x = [("⏪", -108.0), ("⏴", -78.0), ("⏵", 82.0), ("⏩", 112.0)];
+            let x = x.iter().find(|x| x.0 == sign).unwrap().1;
+            b.drag(head + egui::vec2(x, 0.0), head + egui::vec2(x, 0.0));
+            assert!(b.find(&month(to)).is_some(), "{sign}");
+        }
+        b.click("15");
+        let shown = date(noon).split_once(' ').map(|d| format!("15 {}", d.1)).unwrap();
+        assert!(b.find(&shown).is_some());
+        b.click("Now");
+        assert!(b.find(&tonight).is_some());
+        // Finding an object.
+        b.click("🔍");
+        assert!(b.find("Designation or name").is_some());
+        b.frame(vec![Input::Text("NGC 188".into())]);
+        b.frame(vec![]);
+        let enter = |pressed| Input::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        b.frame(vec![enter(true), enter(false)]);
+        b.frame(vec![]);
+        assert!(b.find("Best filter").is_some() && zoomed(&mut b), "selected and in view");
+        b.app.sky.select("M 31");
+        assert_ne!(b.app.sky.selected(), None);
         b.click("Live View");
         assert!(b.find("Galaxies").is_none());
     }
@@ -3965,11 +4126,81 @@ mod tests {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
         b.menu(&["Device Management"]);
-        for item in ["Dew Heater", "Volume", "Indicator Brightness", "Set Clock"] {
+        for item in ["Dew Heater", "Volume", "Indicator Brightness", "Alignment", "Set Clock"] {
             assert!(b.find(item).is_some(), "{item}");
         }
         b.click("Volume");
         assert!(b.find("Loud").is_none());
+    }
+
+    #[test]
+    fn the_alignment_dialogs_open_without_a_telescope() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.menu(&["Device Management", "Alignment", "Leveling"]);
+        assert!(b.find("Device Management").is_none(), "the menu closes");
+        assert!(b.find("The level is not known").is_some());
+        b.menu(&["Device Management", "Alignment", "Polar"]);
+        assert!(b.find("The level is not known").is_none(), "one at a time");
+        for text in ["Azimuth", "Altitude", "Total error: -"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        b.click("Polar align");
+        assert!(b.app.operation.is_none() && b.app.align_dialog.is_some());
+        b.click("Close");
+        assert!(b.app.align_dialog.is_none() && b.find("Azimuth").is_none());
+    }
+
+    /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn levels_and_aligns_in_the_dialogs() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.connect("127.0.0.1".into());
+        b.wait("the connection", |a| a.session().is_some() && a.idle());
+        b.menu(&["Device Management", "Alignment", "Leveling"]);
+        b.wait("the level", |a| !a.alignment.level(Instant::now()).is_null());
+        assert!(b.find("0.40°").is_some() && b.find("Level").is_some());
+        b.click("Close");
+        b.wait("the mode", |a| a.status.eq_mode.is_some());
+        b.menu(&["Device Management", "Alignment", "Polar"]);
+        if b.app.status.eq_mode == Some(false) {
+            b.click("Polar align");
+            assert!(b.app.operation.is_none(), "only in EQ mode");
+            b.app.status.eq_mode = Some(true);
+        }
+        let total = |a: &App| a.alignment_state()["measured"]["total"].as_f64();
+        for (start, end) in [("Polar align", "Done"), ("Re-measure", "Cancel")] {
+            b.app.status.eq_mode = Some(true);
+            b.click(start);
+            assert!(b.app.aligning());
+            b.click("Done");
+            assert!(b.app.aligning(), "the error is not known yet");
+            b.wait("a result", |a| total(a) == Some(0.21));
+            assert!(b.find("Total error: 0.21°, good enough").is_some());
+            b.click(end);
+            b.wait("the end", |a| a.idle());
+            let accepted = b.find("Total error: 0.21°, accepted").is_some();
+            assert_eq!(accepted, end == "Done");
+        }
+        // Closing the dialog ends it too, also by opening another one.
+        for other in [false, true] {
+            b.app.status.eq_mode = Some(true);
+            b.click("Re-measure");
+            b.wait("a result", |a| total(a) == Some(0.21));
+            match other {
+                false => b.click("Close"),
+                true => b.menu(&["Device Management", "Alignment", "Leveling"]),
+            }
+            assert!(!b.app.aligning() && b.find("Azimuth").is_none());
+            let at = Instant::now();
+            b.wait("the stop", |a| a.idle() && at.elapsed() > Duration::from_secs(2));
+            b.menu(&["Device Management", "Alignment", "Polar"]);
+            assert!(b.find("Total error: -").is_some());
+        }
+        let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     #[test]

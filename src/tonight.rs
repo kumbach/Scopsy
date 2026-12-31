@@ -672,9 +672,10 @@ impl Tonight {
         let _ = self.write_targets(); // a problem is reported by the next save
     }
 
-    /// Add an object to the list, unless it is there, and to the current plan. Says what
-    /// came of it.
-    pub fn plan_object(&mut self, o: &Shown, now: i64) -> Result<String, String> {
+    /// Add an object to the list, unless it is there, and to the current plan, also if it is
+    /// planned already: at a chosen time, which may have passed, or in the next free time. Says what came of it, as an error if the user should
+    /// look at it.
+    pub fn plan_object(&mut self, o: &Shown, at: Option<i64>, now: i64) -> Result<String, String> {
         let name = &o.designation;
         let known = self.targets.iter().position(|t| has_designation(&t.name, name));
         let i = known.unwrap_or_else(|| {
@@ -684,14 +685,34 @@ impl Tonight {
         self.selected = Some(i);
         self.reveal = true;
         self.refresh(now);
-        if let Some(b) = self.blocks.iter().find(|b| b.target == i) {
-            return Ok(format!("{name} is already in the plan, from {}", clock(b.start)));
-        }
-        let fitted = self.night.as_ref().and_then(|n| {
-            night::fit(&mut self.blocks, i, &self.tracks[i], self.min_altitude, now, n)
-        });
+        let (blocks, lowest) = (&mut self.blocks, self.min_altitude);
+        let Some((n, track)) = self.night.as_ref().zip(self.tracks.get(i)) else {
+            return Err(format!(
+                "{name} is in My targets, but there is no plan without a location"
+            ));
+        };
+        let fitted = match at {
+            Some(t) => night::fit_at(blocks, i, t, n),
+            None => night::fit(blocks, i, track, lowest, now, n),
+        };
+        let (dark, light) = n.usable();
         match fitted {
-            Some(b) => Ok(format!("{name} is in the plan, {} to {}", clock(b.start), clock(b.end))),
+            Some(b) => {
+                let text = format!("{name} is in the plan, {} to {}", clock(b.start), clock(b.end));
+                match () {
+                    _ if b.start < dark || b.end > light => {
+                        Err(text + ", but it is not dark then tonight")
+                    }
+                    _ if track.range(&b).0 < lowest => Err(format!(
+                        "{text}, but it is below {lowest:.0}° for some of that tonight"
+                    )),
+                    _ => Ok(text),
+                }
+            }
+            None if at.is_some() => Err(format!(
+                "{name} is in My targets, but the plan has no free time from then on. Drag it onto \
+                 the chart in Plan"
+            )),
             None => Err(format!(
                 "{name} is in My targets, but the plan has no free time while it is dark and above \
                  {:.0}°. Drag it onto the chart in Plan",

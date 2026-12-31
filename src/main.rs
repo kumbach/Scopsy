@@ -2,6 +2,7 @@
 
 mod about;
 mod align;
+mod align_dialog;
 mod app;
 mod catalog;
 mod connect;

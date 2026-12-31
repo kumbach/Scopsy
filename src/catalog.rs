@@ -93,6 +93,21 @@ pub struct Figures {
     pub stars: Vec<((f64, f64), f64)>,
     pub names: Vec<((f64, f64), String)>,
     pub lines: Vec<Vec<(f64, f64)>>,
+    /// For each line, the place of its constellation in `names`.
+    pub line_of: Vec<usize>,
+}
+
+fn shown(r: &Row) -> rusqlite::Result<Shown> {
+    Ok(Shown {
+        designation: r.get(0)?,
+        name: r.get(1)?,
+        ra: r.get(2)?,
+        dec: r.get(3)?,
+        kind: Kind::from_name(&r.get::<_, String>(4)?).unwrap_or(Kind::Other),
+        magnitude: r.get(5)?,
+        size: r.get(6)?,
+        lp_filter: r.get(7)?,
+    })
 }
 
 impl Shown {
@@ -172,21 +187,19 @@ impl Catalog {
                  FROM objects WHERE magnitude <= ?1
                  OR magnitude IS NULL AND (size_arcmin >= ?2 OR name IS NOT NULL)",
             )?;
-            let rows = query.query_map(params![faintest, size], |r| {
-                Ok(Shown {
-                    designation: r.get(0)?,
-                    name: r.get(1)?,
-                    ra: r.get(2)?,
-                    dec: r.get(3)?,
-                    kind: Kind::from_name(&r.get::<_, String>(4)?).unwrap_or(Kind::Other),
-                    magnitude: r.get(5)?,
-                    size: r.get(6)?,
-                    lp_filter: r.get(7)?,
-                })
-            })?;
+            let rows = query.query_map(params![faintest, size], shown)?;
             rows.collect()
         };
         read().map_err(|e| format!("Could not read {FILE}: {e}"))
+    }
+
+    /// An object that was found, with what the sky shows of it.
+    pub fn shown(&self, o: &Object) -> Result<Shown, String> {
+        let db = self.0.as_ref().map_err(Clone::clone)?;
+        let query = "SELECT designation, name, ra_hours, dec_degrees, kind, magnitude, size_arcmin,
+                     best_filter = 'LP' FROM objects WHERE id = ?1";
+        let found = db.query_row(query, [o.id], shown);
+        found.map_err(|e| format!("Could not read {FILE}: {e}"))
     }
 
     pub fn figures(&self) -> Result<Figures, String> {
@@ -198,18 +211,23 @@ impl Catalog {
             for star in query.query_map([], |r| Ok((place(r)?, r.get(2)?)))? {
                 f.stars.push(star?);
             }
-            let mut query = db.prepare("SELECT ra_hours, dec_degrees, name FROM constellations")?;
+            let mut query = db
+                .prepare("SELECT ra_hours, dec_degrees, name FROM constellations ORDER BY rowid")?;
             for name in query.query_map([], |r| Ok((place(r)?, r.get(2)?)))? {
                 f.names.push(name?);
             }
             let mut query = db.prepare(
-                "SELECT ra_hours, dec_degrees, point FROM constellation_lines ORDER BY line, point",
+                "SELECT ra_hours, dec_degrees, point, constellation FROM constellation_lines \
+                 ORDER BY line, point",
             )?;
-            for point in query.query_map([], |r| Ok((place(r)?, r.get::<_, i64>(2)?)))? {
-                let (at, number) = point?;
+            for point in query.query_map([], |r| Ok((place(r)?, r.get::<_, i64>(2)?, r.get(3)?)))? {
+                let (at, number, constellation): (_, _, i64) = point?;
                 match f.lines.last_mut().filter(|_| number > 0) {
                     Some(line) => line.push(at),
-                    None => f.lines.push(vec![at]),
+                    None => {
+                        f.lines.push(vec![at]);
+                        f.line_of.push(constellation as usize - 1);
+                    }
                 }
             }
             Ok(f)
@@ -430,6 +448,16 @@ pub mod tests {
         assert!(f.stars.iter().any(|s| near(s.0, (6.752, -16.716)) && s.1 < -1.4));
         assert!(f.lines.iter().flatten().any(|p| near(*p, (5.919, 7.407))));
         assert!(f.names.iter().any(|n| n.1 == "Orion"));
+        // Each has its own lines around its name.
+        assert!(f.line_of.len() == f.lines.len());
+        for (i, ((ra, dec), name)) in f.names.iter().enumerate() {
+            let lines = f.lines.iter().zip(&f.line_of).filter(|l| *l.1 == i);
+            let nearest = lines
+                .flat_map(|l| l.0)
+                .map(|p| crate::sky::separation(*p, (*ra, *dec)))
+                .fold(f64::MAX, f64::min);
+            assert!(nearest < 20.0, "{name} {nearest}");
+        }
     }
 
     fn found_title(c: &Catalog, text: &str) -> String {

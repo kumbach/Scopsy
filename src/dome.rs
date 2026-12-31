@@ -1,22 +1,25 @@
 //! The Sky tab: the whole sky as seen when lying on your back, at any time of the night.
 
 use std::f32::consts::TAU;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
 
-use chrono::Timelike;
+use chrono::{Datelike, Months, NaiveDate, Timelike, Weekday};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 use serde_json::{json, Value};
 
-use crate::catalog::{Catalog, Figures, Kind, Shown};
+use crate::catalog::{Catalog, Figures, Kind, Object, Shown};
 use crate::night::{self, clock, Night, Track};
+use crate::search::{self, Search};
 use crate::sky;
 use crate::style::{self, AMBER, DIM};
 use crate::tip::Tip;
 use crate::tonight::{AXIS_TEXT, DARK, DAY, DUSK, GRID};
 
 /// Magnitudes to choose from, and the usual one.
-const FAINTEST: std::ops::RangeInclusive<f64> = 4.0..=14.0;
+const FAINTEST: RangeInclusive<f64> = 4.0..=14.0;
 const USUAL: f64 = 10.0;
 /// What has no magnitude is shown if it has a name or is large: from this size on, in arc
 /// minutes, with all the others, and only larger ones with fewer of them.
@@ -41,6 +44,9 @@ const SKY_DUSK: Color32 = Color32::from_rgb(17, 27, 52);
 const SKY_DARK: Color32 = Color32::from_rgb(7, 11, 24);
 const HORIZON: Color32 = Color32::from_rgb(46, 108, 190);
 const LOW: Color32 = Color32::from_rgb(158, 194, 240);
+const FIND: &str = "🔍";
+/// What the calendar has. The places of the Sun and the Moon are good enough for these.
+const YEARS: RangeInclusive<i32> = 1950..=2100;
 /// The usual height of the details of an object. They get more if they need it.
 const DETAILS: f32 = 398.0;
 const LINES: Color32 = Color32::from_rgb(92, 122, 172);
@@ -164,6 +170,24 @@ impl Zoom {
         Self::within(self.factor, self.middle - by / self.dome(area).radius)
     }
 
+    /// All of these places, from the zenith in radii of the dome, with some room around them.
+    fn showing(area: Rect, places: &[Vec2]) -> Zoom {
+        let bounds = Rect::from_points(&places.iter().map(|p| p.to_pos2()).collect::<Vec<_>>());
+        let room = area.size() / whole_radius(area) * 0.8;
+        let mut factor = (room / bounds.size().max(vec2(0.01, 0.01))).min_elem();
+        factor = factor.clamp(1.0, Self::LARGEST / 2.0);
+        // Near the horizon the middle cannot be there, so it takes a wider view.
+        loop {
+            let zoom = Self::within(factor, bounds.center().to_vec2());
+            let half = area.size() / whole_radius(area) / factor / 2.0;
+            let view = Rect::from_center_size(zoom.middle.to_pos2(), half * 2.0);
+            if factor == 1.0 || view.contains_rect(bounds) {
+                return zoom;
+            }
+            factor = (factor * 0.95).max(1.0);
+        }
+    }
+
     fn within(factor: f32, middle: Vec2) -> Zoom {
         // Nothing when it is all in view, so that zooming out ends where it began.
         let most = 1.0 - 1.0 / factor;
@@ -263,7 +287,17 @@ pub struct Context<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Goto(Shown),
-    Plan(Shown),
+    /// At this time, or without one in the next free time.
+    Plan(Shown, Option<i64>),
+    /// Only tell the user.
+    Note(String),
+}
+
+/// What is at the pointer, by its place in the lists.
+#[derive(Default)]
+struct Near {
+    object: Option<usize>,
+    constellation: Option<usize>,
 }
 
 pub struct SkyView {
@@ -274,6 +308,16 @@ pub struct SkyView {
     zoom: Zoom,
     details_height: f32,
     faintest: f64,
+    /// The night chosen by the user. Otherwise it is that of the plan, now.
+    other: Option<Arc<Night>>,
+    /// What was typed to find an object, the matches, and whether they were open.
+    find: String,
+    search: Search,
+    finding: bool,
+    /// The noon of the night of the plan.
+    plan_noon: i64,
+    /// The first day of the month in the calendar, while that is open.
+    month: Option<NaiveDate>,
     /// Chosen by the user. Otherwise it is now, or the start of the darkness by day.
     time: Option<i64>,
     /// Read when they are first shown, the best known first.
@@ -306,6 +350,12 @@ impl SkyView {
             places: Vec::new(),
             selected: None,
             menu: false,
+            other: None,
+            find: String::new(),
+            search: Search::default(),
+            finding: false,
+            plan_noon: 0,
+            month: None,
             zoom: Zoom::WHOLE,
             details_height: DETAILS,
             figures: Figures::default(),
@@ -313,6 +363,17 @@ impl SkyView {
             placed: Placed::default(),
             up_for: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn time_of_slider(&self) -> Option<i64> {
+        self.time
+    }
+
+    /// The objects, so that there is nothing but the constellations.
+    #[cfg(test)]
+    pub fn hide_all(&mut self, hide: bool) {
+        self.hidden = if hide { Kind::ALL.to_vec() } else { Vec::new() };
     }
 
     #[cfg(test)]
@@ -336,6 +397,16 @@ impl SkyView {
             "constellations": (!self.constellations).then_some(false),
             "faintest_magnitude": Some(self.faintest).filter(|&f| f != USUAL),
         })
+    }
+
+    /// The time of the slider, unless that is now or it follows the time.
+    /// On another date it is the same hour in the night of the plan, which has only hours.
+    fn chosen_time(&self, night: &Night, now: i64) -> Option<i64> {
+        if self.other.is_some() {
+            return Some(self.time(night, now) - night.noon + self.plan_noon);
+        }
+        let during = |t: &i64| (night.start..=night.end).contains(t) && (t - now).abs() >= STEP;
+        self.time.filter(during)
     }
 
     /// The time that is shown.
@@ -385,8 +456,22 @@ impl SkyView {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, app: &Context, enabled: bool) -> Option<Action> {
-        let &Context { catalog, night, min_altitude, now, .. } = app;
+        let &Context { catalog, night: plan_night, min_altitude, now, .. } = app;
         let mut action = None;
+        if let Some(n) = plan_night {
+            self.plan_noon = n.noon;
+            match &self.other {
+                // The day it was chosen for has come.
+                Some(o) if o.noon == n.noon => self.other = None,
+                Some(o) if o.site != n.site => {
+                    self.other = Some(Arc::new(Night::new(o.noon, n.site)));
+                }
+                _ => {}
+            }
+        }
+        let other = self.other.clone().filter(|_| plan_night.is_some());
+        let night = other.as_deref().or(plan_night);
+        let app = &Context { night, ..*app };
         if let Some(n) = night {
             let t = self.time(n, now);
             self.refresh(catalog, n, t);
@@ -519,7 +604,7 @@ impl SkyView {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.spacing_mut().button_padding = vec2(7.0, 5.0);
-            actions(ui, o, blocked)
+            actions(ui, o, blocked, app.night.and_then(|n| self.chosen_time(n, app.now)))
         })
         .inner
     }
@@ -589,16 +674,36 @@ impl SkyView {
         let (min_altitude, now) = (app.min_altitude, app.now);
         let t = self.time(n, now);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(n.title()).size(22.0).strong());
+            let title = night::local(n.noon).format("%A night").to_string();
+            ui.label(RichText::new(title).size(22.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(clock(t)).size(22.0).strong());
+                if let Some(date) = self.date_buttons(ui, night::local(n.noon).date_naive()) {
+                    self.go_to(date, n, t);
+                }
             });
         });
-        ui.horizontal_wrapped(|ui| {
+        let mut found = None;
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
             ui.label(n.darkness());
             ui.label(RichText::new(n.moon_text()).color(AMBER));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(clock(t)).size(22.0).strong());
+                let reset = egui::Button::new("Reset view");
+                let reset = ui.add_enabled(self.zoom.factor > 1.0, reset);
+                if reset.tip("Show the whole sky").clicked() {
+                    self.zoom = Zoom::WHOLE;
+                }
+                ui.add_space(-16.0);
+                found = self.find_button(ui, app.catalog);
+            });
         });
+        let mut action = None;
+        if let Some(o) = found {
+            action = self.bring_into_view(app.catalog, &o, n, t).map(Action::Note);
+            // From the next frame on.
+            ui.ctx().request_repaint();
+        }
         ui.add_space(6.0);
         let space = ui.available_size() - vec2(0.0, 62.0);
         let (area, r) =
@@ -615,17 +720,23 @@ impl SkyView {
             }
         }
         let near = self.dome(ui, area, &r, n, min_altitude, t);
-        if r.clicked() {
-            self.selected = near;
+        if r.clicked() && near.constellation.is_none() {
+            self.selected = near.object;
+        }
+        if r.double_clicked() {
+            match (near.object, near.constellation) {
+                (Some(_), _) => {}
+                (None, Some(i)) => self.zoom = self.zoom_to(area, i),
+                (None, None) => self.zoom = Zoom::WHOLE,
+            }
         }
         if r.secondary_clicked() {
-            self.menu = near.is_some();
-            self.selected = near.or(self.selected);
+            self.menu = near.object.is_some();
+            self.selected = near.object.or(self.selected);
         }
-        let mut action = None;
         if let (true, Some((o, blocked))) = (self.menu, self.target(app)) {
             r.context_menu(|ui| {
-                action = actions(ui, o, blocked);
+                action = action.take().or(actions(ui, o, blocked, self.chosen_time(n, now)));
             });
         }
         ui.add_space(6.0);
@@ -633,7 +744,134 @@ impl SkyView {
         action
     }
 
-    /// Returns the object at the pointer, by its place in the list.
+    /// The date with the days beside it, from the right, and a calendar behind it.
+    fn date_buttons(&mut self, ui: &mut egui::Ui, date: NaiveDate) -> Option<NaiveDate> {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let mut chosen = None;
+        if ui.button("⏵").tip("The next night").clicked() {
+            chosen = date.succ_opt();
+        }
+        let text = RichText::new(date.format("%-d %B %Y").to_string()).size(16.0);
+        let button = egui::Button::new(text).min_size(vec2(170.0, 0.0));
+        // What egui returns does not tell whether it is open.
+        let mut open = false;
+        egui::menu::menu_custom_button(ui, button, |ui| {
+            open = true;
+            let first = self.month.or(date.with_day(1)).unwrap_or(date);
+            let (month, day) = calendar(ui, first, date);
+            self.month = Some(month);
+            chosen = chosen.or(day);
+            ui.separator();
+            if ui.add_enabled(self.other.is_some(), egui::Button::new("Tonight")).clicked() {
+                chosen = Some(night::local(self.plan_noon).date_naive());
+            }
+            if chosen.is_some() {
+                ui.close_menu();
+            }
+        });
+        if !open {
+            self.month = None;
+        }
+        if ui.button("⏴").tip("The night before").clicked() {
+            chosen = date.pred_opt();
+        }
+        chosen.filter(|d| YEARS.contains(&d.year()))
+    }
+
+    /// A button with a field and a list to find an object.
+    fn find_button(&mut self, ui: &mut egui::Ui, catalog: &Catalog) -> Option<Object> {
+        let (mut open, mut chosen) = (false, None);
+        let button = egui::Button::new(RichText::new(FIND).size(15.0));
+        let r = egui::menu::menu_custom_button(ui, button, |ui| {
+            open = true;
+            ui.set_width(300.0);
+            let r = search::field(ui, &mut self.find, f32::INFINITY);
+            if !self.finding {
+                r.request_focus();
+            }
+            self.search.update(catalog, &self.find);
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                chosen = self.search.only();
+                // To type more, if it can be several.
+                r.request_focus();
+            }
+            ui.add_space(4.0);
+            chosen = self.search.list(ui, 176.0).or(chosen.take());
+            if chosen.is_some() {
+                ui.close_menu();
+            }
+        });
+        if !open {
+            r.response.tip("Find an object");
+            self.find.clear();
+        }
+        self.finding = open;
+        chosen
+    }
+
+    /// Select what was found and bring it into view, at another hour if it is not up. Returns
+    /// what the user should know about that.
+    fn bring_into_view(
+        &mut self,
+        catalog: &Catalog,
+        found: &Object,
+        n: &Night,
+        t: i64,
+    ) -> Option<String> {
+        let Some(Ok(objects)) = &mut self.objects else { return None };
+        // By its best known designation, which may not be the one that was typed.
+        let o = match catalog.shown(found) {
+            Ok(o) => o,
+            Err(e) => return Some(e),
+        };
+        let i = match objects.iter().position(|known| known.designation == o.designation) {
+            Some(i) => i,
+            // Too faint or small to be here already.
+            None => {
+                self.places.push(sky::precess((o.ra, o.dec), t as f64));
+                objects.push(o);
+                self.up_for = None;
+                objects.len() - 1
+            }
+        };
+        self.selected = Some(i);
+        let name = &found.designation;
+        let place = |t: i64| sky::altaz(self.places[i], n.site, t as f64);
+        let (mut at, mut note) = (place(t), None);
+        if at.0 <= 0.0 {
+            let (best, when) = Track::new(n, found.ra, found.dec).best;
+            if best <= 0.0 {
+                return Some(format!("{name} is not up while it is dark in this night"));
+            }
+            note = Some(format!("{name} is not up at {}, so this is {}", clock(t), clock(when)));
+            self.time = Some(when);
+            at = place(when);
+        }
+        let whole = Dome { center: Pos2::ZERO, radius: 1.0 };
+        self.zoom = Zoom::within(self.zoom.factor.max(4.0), whole.at(at.0, at.1).to_vec2());
+        note
+    }
+
+    /// Show another night at the same hour.
+    fn go_to(&mut self, date: NaiveDate, n: &Night, t: i64) {
+        let Some(noon) = night::noon_of(date).filter(|noon| *noon != n.noon) else { return };
+        let new = Night::new(noon, n.site);
+        self.time = Some((t - n.noon + noon).clamp(new.start, new.end));
+        self.other = (noon != self.plan_noon).then(|| Arc::new(new));
+    }
+
+    /// What of the constellation is above the horizon.
+    fn zoom_to(&self, area: Rect, constellation: usize) -> Zoom {
+        let whole = Zoom::WHOLE.dome(area);
+        let of = self.placed.lines.iter().zip(&self.figures.line_of);
+        let lines = of.filter(|l| *l.1 == constellation).flat_map(|l| l.0);
+        let name = &self.placed.names[constellation].0;
+        let up = lines.chain([name]).filter(|p| p.0 > 0.0);
+        let places = up.map(|p| (whole.at(p.0, p.1) - whole.center) / whole.radius);
+        Zoom::showing(area, &places.collect::<Vec<_>>())
+    }
+
+    /// Returns what is at the pointer.
     fn dome(
         &self,
         ui: &egui::Ui,
@@ -642,8 +880,8 @@ impl SkyView {
         n: &Night,
         min_altitude: f64,
         t: i64,
-    ) -> Option<usize> {
-        let Some(Ok(objects)) = &self.objects else { return None };
+    ) -> Near {
+        let Some(Ok(objects)) = &self.objects else { return Near::default() };
         let dome = self.zoom.dome(area);
         let p = ui.painter_at(area);
         let small = FontId::proportional(12.0);
@@ -705,7 +943,10 @@ impl SkyView {
             .up
             .iter()
             .map(|u| (u, &objects[u.object], dome.at(u.alt, u.az)))
-            .filter(|(_, o, at)| area.expand(20.0).contains(*at) && self.wanted(o))
+            .filter(|(u, o, at)| {
+                let wanted = self.wanted(o) || Some(u.object) == self.selected;
+                area.expand(20.0).contains(*at) && wanted
+            })
             .collect();
         let pointer = r.hover_pos();
         let near = |at: &Pos2| pointer.map(|p| p.distance(*at)).filter(|d| *d < NEAR);
@@ -768,13 +1009,21 @@ impl SkyView {
             .placed
             .names
             .iter()
-            .filter(|n| self.constellations && strength > 0.0 && n.0 .0 > 4.0);
-        for ((alt, az), name) in names {
+            .enumerate()
+            .filter(|(_, n)| self.constellations && strength > 0.0 && n.0 .0 > 4.0);
+        let mut constellation = None;
+        for (i, ((alt, az), name)) in names {
             let color = NAMES.gamma_multiply(strength);
             let text = p.layout_no_wrap(name.to_uppercase(), FontId::proportional(10.5), color);
             let middle = Rect::from_center_size(dome.at(*alt, *az), text.size());
             let places = [0.0, 14.0, -14.0, 28.0, -28.0].map(|y| middle.translate(vec2(0.0, y)));
             if let Some(rect) = places.into_iter().find(|r| free(&taken, *r)) {
+                let here =
+                    hovered.is_none() && pointer.is_some_and(|p| rect.expand(3.0).contains(p));
+                if here && !r.dragged() {
+                    constellation = Some(i);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 p.galley(rect.min, text, color);
                 taken.push(rect);
             }
@@ -794,7 +1043,7 @@ impl SkyView {
                 ui.label(format!("{place} ({})", compass(u.az)));
             });
         }
-        hovered.map(|(u, ..)| u.object)
+        Near { object: hovered.map(|(u, ..)| u.object), constellation }
     }
 
     /// As wide as the night of the chart in Plan, and with its colours.
@@ -842,16 +1091,67 @@ impl SkyView {
                 self.time = Some(n.start + (seconds + STEP / 2) / STEP * STEP);
             }
             let b = egui::Button::new("Now").min_size(vec2(50.0, 28.0));
-            let b = ui.add_enabled(is_night && self.time.is_some(), b);
-            if b.tip("Follow the time").clicked() {
-                self.time = None;
+            let b = ui.add_enabled(self.time.is_some() || self.other.is_some(), b);
+            if b.tip("Back to tonight, following the time").clicked() {
+                (self.time, self.other) = (None, None);
             }
         });
     }
 }
 
+/// A month from Sunday to Saturday. Returns the month to show next and the day clicked.
+fn calendar(
+    ui: &mut egui::Ui,
+    first: NaiveDate,
+    selected: NaiveDate,
+) -> (NaiveDate, Option<NaiveDate>) {
+    let (mut month, mut day) = (first, None);
+    ui.horizontal(|ui| {
+        let mut turn = |ui: &mut egui::Ui, text: &str, tip: &str, months: i32| {
+            let to = match months > 0 {
+                true => first.checked_add_months(Months::new(months.unsigned_abs())),
+                false => first.checked_sub_months(Months::new(months.unsigned_abs())),
+            };
+            let to = to.filter(|d| YEARS.contains(&d.year()));
+            let size = vec2(26.0, 24.0);
+            let b = ui.add_enabled(to.is_some(), egui::Button::new(text).min_size(size));
+            if b.tip(tip).clicked() {
+                month = to.unwrap_or(first);
+            }
+        };
+        ui.spacing_mut().item_spacing.x = 4.0;
+        turn(ui, "⏪", "The year before", -12);
+        turn(ui, "⏴", "The month before", -1);
+        let (area, _) = ui.allocate_exact_size(vec2(130.0, 24.0), Sense::hover());
+        let (text, font) = (first.format("%B %Y").to_string(), FontId::proportional(14.0));
+        ui.painter().text(area.center(), Align2::CENTER_CENTER, text, font, AXIS_TEXT);
+        turn(ui, "⏵", "The next month", 1);
+        turn(ui, "⏩", "The next year", 12);
+    });
+    egui::Grid::new("calendar").spacing([4.0, 4.0]).show(ui, |ui| {
+        for name in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
+            ui.vertical_centered(|ui| ui.label(RichText::new(name).size(12.0).color(DIM)));
+        }
+        ui.end_row();
+        let before = first.weekday().num_days_from_sunday();
+        for _ in 0..before {
+            ui.label("");
+        }
+        for d in first.iter_days().take_while(|d| d.month() == first.month()) {
+            let b = egui::Button::new(d.day().to_string()).min_size(vec2(30.0, 26.0));
+            if ui.add(b.selected(d == selected)).clicked() {
+                day = Some(d);
+            }
+            if d.weekday() == Weekday::Sat {
+                ui.end_row();
+            }
+        }
+    });
+    (month, day)
+}
+
 /// The same in the menu of an object and below its details.
-fn actions(ui: &mut egui::Ui, o: &Shown, blocked: Option<&str>) -> Option<Action> {
+fn actions(ui: &mut egui::Ui, o: &Shown, blocked: Option<&str>, at: Option<i64>) -> Option<Action> {
     let mut action = None;
     if ui.button("View on Web...").clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(pictures(&o.designation)));
@@ -863,7 +1163,7 @@ fn actions(ui: &mut egui::Ui, o: &Shown, blocked: Option<&str>) -> Option<Action
         ui.close_menu();
     }
     if ui.button("Add to Plan").clicked() {
-        action = Some(Action::Plan(o.clone()));
+        action = Some(Action::Plan(o.clone(), at));
         ui.close_menu();
     }
     action
@@ -1065,6 +1365,97 @@ mod tests {
             }
             assert_eq!((zoom.factor, zoom.middle), (1.0, Vec2::ZERO));
         }
+    }
+
+    #[test]
+    fn goes_to_another_night_at_the_same_hour() {
+        let noon = night::noon_before(NOON + 6 * 3600); // wherever this computer is
+        let plan = Night::new(noon, SITE);
+        let mut v = SkyView::load(&Value::Null);
+        v.plan_noon = noon;
+        let (now, t) = (noon + 9 * 3600, noon + 9 * 3600);
+        assert_eq!(v.chosen_time(&plan, now), None);
+        let date = night::local(noon).date_naive() + chrono::Days::new(30);
+        v.go_to(date, &plan, t);
+        let other = v.other.clone().unwrap();
+        assert_eq!(night::local(other.noon).date_naive(), date);
+        assert_eq!(v.time(&other, now), other.noon + 9 * 3600);
+        // The same hour in the plan.
+        assert_eq!(v.chosen_time(&other, now), Some(t));
+        v.go_to(night::local(noon).date_naive(), &other, other.noon + 7 * 3600);
+        assert!(v.other.is_none());
+        assert_eq!(v.time(&plan, now), noon + 7 * 3600);
+        // In June there is no night at that hour.
+        let june = NaiveDate::from_ymd_opt(2027, 6, 20).unwrap();
+        v.go_to(june, &plan, noon + 5 * 3600);
+        let other = v.other.clone().unwrap();
+        assert_eq!(v.time(&other, now), other.start);
+    }
+
+    #[test]
+    fn brings_what_was_found_into_view() {
+        let c = catalog();
+        let n = Night::new(night::noon_before(NOON + 6 * 3600), SITE);
+        let area = Rect::from_min_size(pos2(300.0, 100.0), vec2(900.0, 640.0));
+        let mut v = SkyView::load(&Value::Null);
+        let t = n.usable().0;
+        v.time = Some(t);
+        v.refresh(&c, &n, t);
+        let bring = |v: &mut SkyView, text: &str| {
+            let found = c.search(text).unwrap().remove(0);
+            let t = v.time(&n, t);
+            let note = v.bring_into_view(&c, &found, &n, t);
+            let t = v.time(&n, t);
+            v.refresh(&c, &n, t);
+            let up = v.up.iter().find(|u| Some(u.object) == v.selected);
+            (note, up.map(|u| area.contains(v.zoom.dome(area).at(u.alt, u.az))))
+        };
+        assert_eq!(bring(&mut v, "M 31"), (None, Some(true)));
+        assert_eq!(v.zoom.factor, 4.0);
+        let m31 = v.selected;
+        bring(&mut v, "NGC 224");
+        assert_eq!(v.selected, m31, "by another designation");
+        // Not up yet, so later.
+        let (note, seen) = bring(&mut v, "M 65");
+        assert!(note.is_some_and(|n| n.starts_with("M 65 is not up at")) && seen == Some(true));
+        assert!(v.time.unwrap() > t);
+        let (time, zoom) = (v.time, v.zoom.middle);
+        let (note, seen) = bring(&mut v, "NGC 5139");
+        assert!(note.is_some_and(|n| n.contains("not up while")) && seen.is_none());
+        assert_eq!((v.time, v.zoom.middle), (time, zoom), "nothing to go to");
+        // One that is not among those in the sky.
+        let Some(Ok(all)) = &v.objects else { panic!() };
+        let known = all.len();
+        assert_eq!(bring(&mut v, "PGC 2").1.is_some(), bring(&mut v, "PGC 2").1.is_some());
+        let Some(Ok(all)) = &v.objects else { panic!() };
+        assert!(all.len() <= known + 1 && all.len() == v.places.len(), "only once");
+    }
+
+    #[test]
+    fn has_the_signs_of_the_calendar() {
+        let ctx = egui::Context::default();
+        drop(ctx.run(Default::default(), |ctx| {
+            assert!(ctx.fonts(|f| f.has_glyphs(&FontId::proportional(14.0), "⏪⏴⏵⏩🔍")));
+        }));
+    }
+
+    #[test]
+    fn shows_all_of_a_constellation() {
+        let night = Night::new(NOON, SITE);
+        let area = Rect::from_min_size(pos2(300.0, 100.0), vec2(900.0, 640.0));
+        let mut v = SkyView::load(&Value::Null);
+        let t = night.usable().0 + 4 * 3600;
+        v.refresh(&catalog(), &night, t);
+        let mut zoomed = 0;
+        for (i, (place, name)) in v.placed.names.iter().enumerate().filter(|n| n.1 .0 .0 > 4.0) {
+            let dome = v.zoom_to(area, i).dome(area);
+            let lines = v.placed.lines.iter().zip(&v.figures.line_of).filter(|l| *l.1 == i);
+            for p in lines.flat_map(|l| l.0).chain([place]).filter(|p| p.0 > 0.0) {
+                assert!(area.contains(dome.at(p.0, p.1)), "{name}");
+            }
+            zoomed += (dome.radius > 1.9 * whole_radius(area)) as usize;
+        }
+        assert!(zoomed >= 25, "{zoomed}");
     }
 
     #[test]

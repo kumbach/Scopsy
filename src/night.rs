@@ -2,7 +2,7 @@
 //!
 //! Times are Unix seconds. Hours shown and sent are this computer's local time.
 
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Timelike};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use seestar::plan::{schedule, Plan, Slot};
 
 use crate::sky::{self, Site};
@@ -35,9 +35,13 @@ pub fn duration(seconds: i64) -> String {
 pub fn noon_before(now: i64) -> i64 {
     let now = local(now);
     let date = if now.hour() < 12 { now.date_naive().pred_opt() } else { Some(now.date_naive()) };
-    date.and_then(|d| d.and_hms_opt(12, 0, 0))
-        .and_then(|noon| Local.from_local_datetime(&noon).earliest())
-        .map_or(now.timestamp(), |t| t.timestamp())
+    date.and_then(noon_of).unwrap_or(now.timestamp())
+}
+
+/// The local noon of a day, which its night belongs to.
+pub fn noon_of(date: NaiveDate) -> Option<i64> {
+    let noon = date.and_hms_opt(12, 0, 0)?;
+    Local.from_local_datetime(&noon).earliest().map(|t| t.timestamp())
 }
 
 /// The start of the local hour that contains `t`.
@@ -244,8 +248,8 @@ pub fn place(blocks: &mut Vec<Block>, target: usize, t: i64, night: &Night) -> b
     true
 }
 
-/// Schedule a target in free time from `from` on, while it is dark and the target is at
-/// least `min_altitude` high: where it is highest, for an hour if there is room.
+/// Schedule a target in the next free time from `from` on, while it is dark and the target
+/// is at least `min_altitude` high: for an hour, or less if there is no room for that.
 pub fn fit(
     blocks: &mut Vec<Block>,
     target: usize,
@@ -257,19 +261,40 @@ pub fn fit(
     let (dark, end) = night.usable();
     let from = (from.max(dark) + SNAP - 1).div_euclid(SNAP) * SNAP;
     for length in [HOUR, HOUR / 2, MIN_BLOCK] {
-        let best = (from..=end - length)
+        let next = (from..=end - length)
             .step_by(SNAP as usize)
             .map(|start| Block { target, start, end: start + length })
             .filter(|new| blocks.iter().all(|b| b.end <= new.start || new.end <= b.start))
-            .map(|new| (track.range(&new).0, new))
-            .filter(|(lowest, _)| *lowest >= min_altitude)
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, new)) = best {
+            .find(|new| track.range(new).0 >= min_altitude);
+        if let Some(new) = next {
             blocks.insert(blocks.partition_point(|b| b.end <= new.start), new);
             return Some(new);
         }
     }
     None
+}
+
+/// Schedule a target at `t`, or when the block that is there ends. For an hour, or less if
+/// the next one is sooner. It is up to the user whether it is dark and high enough.
+pub fn fit_at(blocks: &mut Vec<Block>, target: usize, t: i64, night: &Night) -> Option<Block> {
+    let (_, dark_end) = night.usable();
+    let mut start = snap(t).clamp(night.start, night.end);
+    let mut i = blocks.partition_point(|b| b.end <= start);
+    loop {
+        if let Some(b) = blocks.get(i).filter(|b| b.start < start + MIN_BLOCK) {
+            start = start.max(b.end);
+            i += 1;
+            continue;
+        }
+        let limit = if start + MIN_BLOCK <= dark_end { dark_end } else { night.end };
+        let end = blocks.get(i).map_or(limit, |b| b.start.min(limit)).min(start + HOUR);
+        if end - start < MIN_BLOCK {
+            return None;
+        }
+        let new = Block { target, start, end };
+        blocks.insert(i, new);
+        return Some(new);
+    }
 }
 
 /// Is this edge shared with the neighbouring block?
@@ -355,6 +380,22 @@ pub mod tests {
     pub const SITE: Site = Site { lat: 53.5, lon: -113.5 };
 
     #[test]
+    fn fits_a_target_at_a_time() {
+        let n = night();
+        let (dark, end) = n.usable();
+        let mut blocks = Vec::new();
+        let mut at = |t| fit_at(&mut blocks, 1, t, &n).map(|b| (b.start, b.end - b.start));
+        let t = dark + 2 * HOUR;
+        assert_eq!(at(t), Some((t, HOUR)));
+        assert_eq!(at(t + 600), Some((t + HOUR, HOUR)), "after the one that is there");
+        assert_eq!(at(t - HOUR / 2), Some((t - HOUR / 2, HOUR / 2)), "until the next");
+        assert_eq!(at(t - HOUR / 2 - 300), Some((t + 2 * HOUR, HOUR)), "too short before");
+        assert_eq!(at(end - 1200), Some((end - 1200, 1200)), "until it is light");
+        assert_eq!(at(n.end), None);
+        assert!(blocks.windows(2).all(|w| w[0].end <= w[1].start));
+    }
+
+    #[test]
     fn fits_a_target_into_free_time() {
         let n = night();
         let track = Track::new(&n, 5.588, -5.39); // the Orion Nebula
@@ -362,12 +403,18 @@ pub mod tests {
         let mut blocks = Vec::new();
         let first = free(&mut blocks, n.start).unwrap();
         assert_eq!((first.target, first.end - first.start), (7, HOUR));
-        assert!((track.best.1 - (first.start + first.end) / 2).abs() <= SNAP, "at its highest");
+        assert!(track.range(&first).0 >= 20.0, "high enough");
+        let earlier = Block { start: first.start - SNAP, end: first.end - SNAP, ..first };
+        assert!(first.start == n.usable().0 || track.range(&earlier).0 < 20.0, "the next time");
         // Others go beside it, never over it, and stay high enough.
         while let Some(b) = free(&mut blocks, n.start) {
             assert!(track.range(&b).0 >= 20.0);
         }
-        assert!(blocks.len() > 3 && blocks.windows(2).all(|w| w[0].end <= w[1].start));
+        assert!(
+            blocks[1].start == first.end
+                && blocks.len() > 3
+                && blocks.windows(2).all(|w| w[0].end <= w[1].start)
+        );
         // Not in the past.
         let late = first.end + 600;
         assert!(free(&mut Vec::new(), late).unwrap().start >= late);

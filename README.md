@@ -64,10 +64,15 @@ The pencil renames the current one.
 **Sky** shows the sky above your site as a dome: the zenith in the middle, the horizon at the edge,
 north up and east on the left, as when you lie on your back and look up. It has only what is above
 the horizon at the time of the slider below it, which covers the same hours as the chart in **Plan**.
-Until you move the slider it follows the clock, or by day shows the start of the darkness; **Now** goes back to that.
+Until you move the slider it follows the clock, or by day shows the start of the darkness; **Now** goes back to that. The arrows
+beside the date at the top right show the night before or after at the same hour, and the date itself opens a calendar.
 
 Turn the mouse wheel to zoom in on what is under the pointer, up to 16 times, which spreads crowded parts and makes
 room for more labels. Turn it back for the whole sky. Drag the sky to see another part.
+The magnifying glass at the top right finds any object of the catalog and brings it into view, also a faint one or one of
+a type that is hidden. If it is not up at the time shown, the slider goes to when it is highest.
+Double-click the name of a constellation to see all of it that is above the horizon. **Reset view** at the top right, or a
+double-click on empty sky, shows the whole sky again.
 
 The constellations have their lines, names and stars down to magnitude 5; a checkbox hides them, and the slider beside it fades them, from 100% down to invisible at 0%.
 
@@ -83,8 +88,10 @@ The buttons below the details, and a right-click on an object, have:
 - **View on Web...** opens pictures of it on astroimg.com in the browser.
 - **Goto** sends the telescope there at once, with the filter that is best for it and the other choices last made in
   **Goto Target**, such as continuous capture. It must be above the horizon now, whatever time is shown.
-- **Add to Plan** adds it to **My targets** and to the current plan: for an hour (or less if there is no room) of free time
-  while it is dark, where the object is highest. Change it in **Plan**.
+- **Add to Plan** adds it to **My targets** and to the current plan: at the time of the slider, also if it has passed, or after what is
+  planned there already, for an hour or until the next target. If the slider follows the time, or is at the present, it gets the next free
+  time while it is dark and the object is high enough. An
+  object can be added more than once. The plan is always for tonight, so from another date an object keeps only its hour. Change it in **Plan**.
 
 ## Review your stacks
 
@@ -116,6 +123,8 @@ shown there in the phone's browser, and enter the PIN (123456 unless you change 
   moving the arm, while you adjust the tripod. The page is updated every second, but a new error comes only
   when the telescope has finished a measurement. **Done** accepts the error and **Cancel** gives up; both end the
   alignment. **Re-measure** goes on with measuring in place later.
+  The window has the same under **Device Management > Alignment**, as **Leveling** and **Polar**. Closing
+  the **Polar** dialog cancels an alignment that is running.
 - **Device** has **Dew Heater**, which switches between on and off, and **Volume** and **Indicator**,
   which go through their levels with every tap, also while the telescope is busy. **Restart** and **Power off** ask first,
   because they end whatever the telescope is doing. It can only be switched on again by hand.

@@ -139,7 +139,9 @@ fn add_figures(
          -- The points of a line belong together.
          CREATE TABLE constellation_lines (
              line INTEGER NOT NULL, point INTEGER NOT NULL,
-             ra_hours REAL NOT NULL, dec_degrees REAL NOT NULL, PRIMARY KEY (line, point)
+             ra_hours REAL NOT NULL, dec_degrees REAL NOT NULL,
+             constellation INTEGER NOT NULL, -- its rowid
+             PRIMARY KEY (line, point)
          ) WITHOUT ROWID;",
     )?;
     let features = |name: &str| -> Result<Vec<Value>, Box<dyn Error>> {
@@ -164,19 +166,26 @@ fn add_figures(
             counts[0] += 1;
         }
     }
+    let id = |c: &Value| c["id"].as_str().map(str::to_owned).ok_or("a constellation without id");
+    let mut ids = Vec::new();
     for c in features("constellations.json")? {
         let name = c["properties"]["name"].as_str().ok_or("a constellation without name")?;
         let (ra, dec) = place(&c["geometry"]["coordinates"])?;
         db.execute("INSERT INTO constellations VALUES (?1, ?2, ?3)", params![name, ra, dec])?;
+        ids.push((id(&c)?, db.last_insert_rowid()));
         counts[1] += 1;
     }
     for c in features("constellations.lines.json")? {
+        // Serpens is there twice, in the same order.
+        let id = id(&c)?;
+        let place_of = ids.iter().position(|i| i.0 == id).ok_or("lines of no constellation")?;
+        let constellation = ids.remove(place_of).1;
         for line in c["geometry"]["coordinates"].as_array().ok_or("a figure without lines")? {
             for (i, point) in line.as_array().ok_or("a line without points")?.iter().enumerate() {
                 let (ra, dec) = place(point)?;
                 db.execute(
-                    "INSERT INTO constellation_lines VALUES (?1, ?2, ?3, ?4)",
-                    params![counts[2] as i64, i as i64, ra, dec],
+                    "INSERT INTO constellation_lines VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![counts[2] as i64, i as i64, ra, dec, constellation],
                 )?;
             }
             counts[2] += 1;
