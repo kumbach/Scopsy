@@ -14,6 +14,8 @@ Scopsy is a desktop app that controls ZWO Seestar smart telescopes from a comput
 
 Scopsy runs on Windows. It is developed with a Seestar S50 Pro; other models have not been tried.
 
+Its focus is on capturing deep space objects, such as galaxies, nebulae and star clusters. It only works with the Tele camera at this time. The Moon, planets and comets are not supported at this time.
+
 ## In development
 
 **Scopsy is currently in development.** Expect bugs and changes, and stay near your telescope while you use it.

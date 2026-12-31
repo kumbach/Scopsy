@@ -47,7 +47,7 @@ const SPEEDS: [(&str, u32); 3] = [("Slow", 60), ("Medium", 240), ("Fast", 960)];
 /// Refuse to slew this close to the Sun without a confirmation.
 const SUN_LIMIT_DEG: f64 = 20.0;
 const LOG_LINES: usize = 300;
-const IR_CUT_TIP: &str = "Best for galaxies, reflection & dark nebulae, star clusters, and comets.";
+const IR_CUT_TIP: &str = "Best for galaxies, reflection & dark nebulae, and star clusters.";
 const LP_TIP: &str = "Best for emission & planetary nebulae, supernova remnants.";
 const HEATER: &str = "Dew heater";
 const STEALTH: &str = "Stealth";
