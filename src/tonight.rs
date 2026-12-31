@@ -168,7 +168,7 @@ const PROPERTIES: [&str; 7] = ["name", "ra", "dec", "notes", "color", "lp_filter
 
 /// The designation in the name of a target, for where there is little room: `M 31` for
 /// `M 31 Andromeda Galaxy`, and for `M 31 - Andromeda Galaxy` as it was called earlier.
-fn short(name: &str) -> &str {
+pub fn short(name: &str) -> &str {
     if let Some((designation, _)) = name.split_once(" - ") {
         return designation;
     }
@@ -1344,10 +1344,47 @@ impl Tonight {
         }
 
         // The plan underneath.
+        let all = all.clone();
+        let select = self.strip(ui, line, (start, end), now, "Drag a target here to schedule it");
+        if (start..end).contains(&now) {
+            let ys = plot.top()..=line.bottom();
+            all.vline(x_at(now), ys, Stroke::new(1.5_f32, Color32::from_gray(235)));
+        }
+        if let (Some((target, p)), Some(n)) = (self.dropped.take(), &self.night) {
+            if self.drop_area.contains(p) {
+                night::place(&mut self.blocks, target, t_at(p.x), n);
+                ui.ctx().request_repaint();
+            }
+        }
+        if select.is_some() {
+            (self.selected, self.reveal) = (select, true);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// What is planned, as blocks in this `line` that can be moved, resized and taken out.
+    /// It goes from `start` to `end`, which can be in another night: the plan has the same
+    /// hours there. Returns the target of the block that was clicked.
+    pub fn strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        line: Rect,
+        (start, end): (i64, i64),
+        now: i64,
+        empty: &str,
+    ) -> Option<usize> {
+        let n = self.night.as_ref()?;
+        let away = night::noon_before(start) - n.noon;
+        let (start, end) = (start - away, end - away);
+        let x_at = |t: i64| line.left() + (t - start) as f32 / (end - start) as f32 * line.width();
+        let t_at = |x: f32| {
+            start + (((x - line.left()) / line.width()) as f64 * (end - start) as f64) as i64
+        };
+        let all = ui.painter().clone();
         all.rect_filled(line, 3.0, Color32::from_gray(36));
         if self.blocks.is_empty() {
-            let text = "Drag a target here to schedule it";
-            all.text(line.center(), Align2::CENTER_CENTER, text, small.clone(), DIM);
+            let font = FontId::proportional(12.0);
+            all.text(line.center(), Align2::CENTER_CENTER, empty, font, DIM);
         }
         let mut drag_to = None;
         let (mut remove, mut select) = (None, None);
@@ -1394,26 +1431,27 @@ impl Tonight {
                 drag_to = Some(t_at(p.x));
             }
             let t = &self.targets[b.target];
-            let past = b.end <= now;
+            let past = away == 0 && b.end <= now;
             let fill = COLORS[t.color].gamma_multiply(if past { 0.4 } else { 1.0 });
             all.rect_filled(rect, 3.0, fill);
-            all.with_clip_rect(rect.shrink2(vec2(4.0, 0.0)).intersect(ui.clip_rect())).text(
-                rect.left_center() + vec2(8.0, 0.0),
-                Align2::LEFT_CENTER,
-                format!("{}, {}", short(&t.name), duration(b.end - b.start)),
-                FontId::proportional(13.0),
-                Color32::from_gray(16),
-            );
+            // With the duration if there is room for it.
+            let (name, ink) = (short(&t.name), Color32::from_gray(16));
+            let layout = |text| all.layout_no_wrap(text, FontId::proportional(13.0), ink);
+            let mut text = layout(format!("{name}, {}", duration(b.end - b.start)));
+            let mut margin = 8.0;
+            if text.size().x > rect.width() - 2.0 * margin {
+                text = layout(name.to_owned());
+                margin = ((rect.width() - text.size().x) / 2.0).clamp(2.0, 8.0);
+            }
+            let at = rect.left_center() + vec2(margin, -text.size().y / 2.0);
+            let inside = rect.shrink2(vec2(1.0, 0.0)).intersect(ui.clip_rect());
+            all.with_clip_rect(inside).galley(at, text, ink);
             r.context_menu(|ui| {
                 if ui.button("Take out of the plan").clicked() {
                     ui.close_menu();
                     remove = Some(i);
                 }
             });
-        }
-        if (start..end).contains(&now) {
-            let ys = plot.top()..=line.bottom();
-            all.vline(x_at(now), ys, Stroke::new(1.5_f32, Color32::from_gray(235)));
         }
 
         // Changes last, now that nothing is being drawn from the plan.
@@ -1424,19 +1462,10 @@ impl Tonight {
             }
             _ => self.dragging = None,
         }
-        if let Some((target, p)) = self.dropped.take() {
-            if self.drop_area.contains(p) {
-                night::place(&mut self.blocks, target, t_at(p.x), n);
-                ui.ctx().request_repaint();
-            }
-        }
-        if select.is_some() {
-            (self.selected, self.reveal) = (select, true);
-            ui.ctx().request_repaint();
-        }
         if let Some(i) = remove {
             self.blocks.remove(i);
         }
+        select
     }
 
     fn table(&mut self, ui: &mut egui::Ui, app: &Context) {

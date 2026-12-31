@@ -20,7 +20,7 @@ use crate::align::{self, Alignment};
 use crate::align_dialog::{self, Page};
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
-use crate::dome::{self, SkyView};
+use crate::dome::{self, SkyView, WEB_VIEW};
 use crate::exe_dir_file;
 use crate::files::{self, Files};
 use crate::live::{lock, Latest, Live, Picture, Shared};
@@ -85,6 +85,8 @@ struct Preferences {
     raw_images: Option<bool>,
     star_minutes: Option<u64>,
     phone: Option<Phone>,
+    /// As typed.
+    web_view: Option<String>,
     show_log: Option<bool>,
 }
 
@@ -2611,13 +2613,16 @@ impl App {
         let now = chrono::Utc::now().timestamp();
         let blocked = self.goto_blocked();
         let min_altitude = self.tonight.min_altitude;
-        let night = self.tonight.night(now);
+        // The plan can change while the night is drawn.
+        let night = self.tonight.night(now).cloned();
+        let night = night.as_ref();
         let context = dome::Context { catalog: &self.catalog, night, min_altitude, now, blocked };
-        match self.sky.show(ctx, &context, enabled) {
+        match self.sky.show(ctx, &context, &mut self.tonight, enabled) {
             Some(dome::Action::Goto(o)) => {
+                self.close_dialogs();
                 (self.ra, self.dec) = (sky::format_ra(o.ra), sky::format_dec(o.dec));
                 (self.target, self.lp_filter) = (o.designation, o.lp_filter);
-                self.goto(false);
+                self.target_dialog = true;
             }
             Some(dome::Action::Plan(o, at)) => match self.tonight.plan_object(&o, at, now) {
                 Ok(text) => self.say(GREEN, text),
@@ -2755,6 +2760,7 @@ impl App {
         prefs.raw_images = prefs.raw_images.or(current);
         let star_minutes = prefs.star_minutes.get_or_insert(self.star_minutes);
         let show_log = prefs.show_log.get_or_insert(self.show_log);
+        let web_view = prefs.web_view.get_or_insert_with(|| self.sky.web_view.clone());
         let phone = prefs.phone.get_or_insert_with(|| Phone {
             on: self.web_on,
             ask_pin: self.access.ask_pin,
@@ -2763,7 +2769,7 @@ impl App {
         });
         let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
         let mut pin_missing = false;
-        style::dialog(ctx, below_menu, egui::vec2(420.0, 404.0), "Preferences", |ui| {
+        style::dialog(ctx, below_menu, egui::vec2(420.0, 476.0), "Preferences", |ui| {
             ui.add_enabled_ui(current.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Live Preview");
@@ -2833,10 +2839,28 @@ impl App {
                         encrypted: use it on your own network only.";
             ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label("Object Web View URL");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let usual = ui.add_enabled(web_view != WEB_VIEW, egui::Button::new("Default"));
+                    if usual.clicked() {
+                        *web_view = WEB_VIEW.to_owned();
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.add(egui::TextEdit::singleline(web_view).desired_width(f32::INFINITY));
+            let url_wrong = !dome::is_web_view(web_view.trim());
+            let (text, color) = match url_wrong {
+                true => ("Needs to start with https:// or http://, and to have %ID% in it", RED),
+                false => ("For View on Web... in Sky. %ID% becomes the designation.", DIM),
+            };
+            ui.label(RichText::new(text).size(12.0).color(color));
+            ui.add_space(14.0);
             ui.checkbox(show_log, "Show Log");
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                save = ui.add_enabled(!pin_missing, primary("Save")).clicked();
+                save = ui.add_enabled(!pin_missing && !url_wrong, primary("Save")).clicked();
                 cancel |= ui.button("Cancel").clicked();
             });
         });
@@ -2855,6 +2879,9 @@ impl App {
         }
         self.star_minutes = prefs.star_minutes.unwrap_or(self.star_minutes);
         self.show_log = prefs.show_log.unwrap_or(self.show_log);
+        if let Some(url) = prefs.web_view {
+            self.sky.web_view = url.trim().to_owned();
+        }
         let Some(phone) = prefs.phone else { return };
         self.access = self.access.change(&phone.pin, phone.ask_pin);
         self.web_on = phone.on;
@@ -3279,7 +3306,7 @@ mod tests {
         assert!(b.find("Where are you observing from?").is_some());
         b.app.tonight = Tonight::load(&json!({"lat": "53.5", "lon": "-113.5"}), None);
         b.frame(vec![]);
-        for text in ["Galaxies", "Open clusters", "Object Details", "N", "NE", "W", "Now"] {
+        for text in ["Galaxies", "Open clusters", "Object Details", "N", "NE", "W"] {
             assert!(b.find(text).is_some(), "{text}");
         }
         b.click("Galaxies");
@@ -3308,6 +3335,8 @@ mod tests {
             let pos = pos2(300.0, row + 32.0 + 2.0 * gap + 32.0 * i as f32);
             b.drag(pos, pos);
         };
+        // On the slider, above the hours and right of this one.
+        let slider = |b: &mut Bench| b.find("02:00").unwrap() + egui::vec2(200.0, -21.0);
         // Without a zoom there is nothing to reset.
         icon(&mut b, 0);
         b.drag(label, label);
@@ -3325,7 +3354,7 @@ mod tests {
         b.drag(label, label);
         assert_eq!(b.app.sky.selected(), selected);
         // Dragging takes the sky along and selects nothing else.
-        let middle = b.find("Now").unwrap() - egui::vec2(400.0, 300.0);
+        let middle = slider(&mut b) - egui::vec2(80.0, 295.0);
         let to = middle + (middle - label).normalized() * 90.0;
         b.drag(middle, to);
         assert_eq!(b.app.sky.selected(), selected);
@@ -3401,7 +3430,7 @@ mod tests {
         // The slider reaches from the first to the last hour of the chart.
         let night = b.app.tonight.night(chrono::Utc::now().timestamp()).unwrap();
         let (start, end) = (crate::night::clock(night.start), crate::night::clock(night.end));
-        let bar = b.find("Now").unwrap() - egui::vec2(300.0, 6.0);
+        let bar = slider(&mut b);
         for (by, time) in [(-3000.0, start), (3000.0, end)] {
             b.drag(bar, bar + egui::vec2(by, 0.0));
             // Above the dome, not on the bar.
@@ -3422,6 +3451,28 @@ mod tests {
         let blocks = &b.app.tonight.blocks;
         assert!(blocks.len() == 2 && blocks[1].start == blocks[0].end, "once more");
         assert_eq!(blocks[0].target, blocks[1].target);
+        // The plan is below the slider, where it can be changed.
+        assert_eq!(b.app.tonight.blocks.len(), 2);
+        b.app.tonight.blocks.pop();
+        // An hour has no room for more than the name.
+        let name = "NGC 188";
+        let block = b.find(name).unwrap();
+        assert!(block.y > slider(&mut b).y);
+        b.app.sky.select("M 31");
+        let before = b.app.sky.selected();
+        b.drag(block, block);
+        assert_ne!(b.app.sky.selected(), before, "clicking it selects the object");
+        assert_eq!(
+            (b.app.tonight.blocks[0].start, b.app.sky.time_of_slider()),
+            (at, Some(at)),
+            "nothing moves"
+        );
+        let by = egui::vec2(if block.x > 800.0 { -150.0 } else { 150.0 }, 0.0);
+        b.drag(block, block + by);
+        assert_ne!(b.app.tonight.blocks[0].start, at, "dragged");
+        assert_eq!(b.app.sky.time_of_slider(), Some(at), "the slider stays");
+        b.app.tonight.blocks[0].end += at - b.app.tonight.blocks[0].start;
+        b.app.tonight.blocks[0].start = at;
         // Another night, at the same hour.
         let date = |t: i64| crate::night::local(t).format("%-d %B %Y").to_string();
         let noon = crate::night::noon_before(chrono::Utc::now().timestamp());
@@ -3430,6 +3481,8 @@ mod tests {
         assert!(day.y < time.y && (day.x - time.x).abs() < 150.0, "above the time");
         b.drag(day + egui::vec2(110.0, 0.0), day + egui::vec2(110.0, 0.0));
         assert!(b.find(&next).is_some() && b.find(&crate::night::clock(at)).is_some());
+        let there = b.find(name).unwrap();
+        assert!((there.x - block.x).abs() < 15.0, "the plan has the same hours there");
         b.app.tonight.blocks.clear();
         b.click("Add to Plan");
         assert_eq!(b.app.tonight.blocks[0].start, at, "the plan is for tonight");
@@ -3454,7 +3507,11 @@ mod tests {
         b.click("15");
         let shown = date(noon).split_once(' ').map(|d| format!("15 {}", d.1)).unwrap();
         assert!(b.find(&shown).is_some());
-        b.click("Now");
+        // The clock beside the time.
+        let date = b.find(&shown).unwrap();
+        let now = pos2(date.x + 50.0, time.y);
+        b.drag(now, now);
+        assert_eq!(b.app.sky.time_of_slider(), None);
         assert!(b.find(&tonight).is_some());
         // Finding an object.
         icon(&mut b, 1);
@@ -4281,6 +4338,39 @@ mod tests {
     }
 
     #[test]
+    fn the_web_view_can_be_another_page() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.tonight = Tonight::load(&json!({"lat": "53.5", "lon": "-113.5"}), None);
+        b.menu(&["Preferences..."]);
+        assert!(b.find(WEB_VIEW).is_some());
+        for (url, saved) in [("https://a.b/none", false), (" https://a.b/%ID%.html ", true)] {
+            b.app.preferences.as_mut().unwrap().web_view = Some(url.into());
+            b.click("Save");
+            assert_eq!(b.app.preferences.is_none(), saved, "{url}");
+        }
+        assert_eq!(b.app.settings()["sky"]["web_view_url"], "https://a.b/%ID%.html");
+        b.click("Sky");
+        b.app.sky.select("NGC 188");
+        let button = b.find("View on Web...").unwrap();
+        let press = |pressed| Input::PointerButton {
+            pos: button,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        b.frame(vec![Input::PointerMoved(button)]);
+        b.frame(vec![press(true)]);
+        let out = b.frame(vec![press(false)]);
+        let opened = out.platform_output.open_url.expect("a page");
+        assert_eq!(opened.url, "https://a.b/NGC%20188.html");
+        b.menu(&["Preferences..."]);
+        b.click("Default");
+        b.click("Save");
+        assert!(b.app.settings()["sky"].is_null());
+    }
+
+    #[test]
     fn settings_are_short_and_survive_a_restart() {
         let temp = store::tests::Temp::new("app-settings");
         let read = || settings::read(&temp.0, &temp.0).0;
@@ -4681,9 +4771,16 @@ mod tests {
         b.click("Sky");
         b.app.sky.select("NGC 5139");
         b.click("Goto");
-        assert!(b.app.operation.is_none(), "never up there");
+        assert!(!b.app.target_dialog && b.app.operation.is_none(), "never up there");
         b.app.sky.select("NGC 188");
         b.click("Goto");
+        assert!(b.app.target_dialog && b.app.operation.is_none(), "it asks first");
+        assert_eq!(b.app.target, "NGC 188");
+        b.click("Close");
+        assert!(!b.app.target_dialog && b.app.operation.is_none());
+        b.click("Goto");
+        b.click("Go to target");
+        assert!(!b.app.target_dialog);
         assert_eq!(b.app.operation.as_ref().unwrap().name, "Go to NGC 188");
         b.wait("the target", |a| {
             a.operation.is_none() && a.status.target_name.as_deref() == Some("NGC 188")

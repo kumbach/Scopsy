@@ -64,7 +64,7 @@ The pencil renames the current one.
 **Sky** shows the sky above your site as a dome: the zenith in the middle, the horizon at the edge,
 north up and east on the left, as when you lie on your back and look up. It has only what is above
 the horizon at the time of the slider below it, which covers the same hours as the chart in **Plan**.
-Until you move the slider it follows the clock, or by day shows the start of the darkness; **Now** goes back to that. The arrows
+Until you move the slider it follows the clock, or by day shows the start of the darkness; the clock beside the time goes back to that. The arrows
 beside the date at the top right show the night before or after at the same hour, and the date itself opens a calendar.
 
 Turn the mouse wheel to zoom in on what is under the pointer, up to 16 times, which spreads crowded parts and makes
@@ -85,13 +85,16 @@ time of the slider, and the dashed one is the Moon. A click on empty sky clears 
 
 The buttons below the details, and a right-click on an object, have:
 
-- **View on Web...** opens pictures of it on astroimg.com in the browser.
-- **Goto** sends the telescope there at once, with the filter that is best for it and the other choices last made in
-  **Goto Target**, such as continuous capture. It must be above the horizon now, whatever time is shown.
+- **View on Web...** opens pictures of it on astroimg.com in the browser. For another service, change **Object Web View URL** in
+  **☰ / Preferences...**; `%ID%` in it becomes the designation of the object.
+- **Goto** opens **Goto Target** with the object and its best filter filled in, to check or change before the telescope goes there. It must be above the horizon now, whatever time is shown.
 - **Add to Plan** adds it to **My targets** and to the current plan: at the time of the slider, also if it has passed, or after what is
   planned there already, for an hour or until the next target. If the slider follows the time, or is at the present, it gets the next free
   time while it is dark and the object is high enough. An
   object can be added more than once. The plan is always for tonight, so from another date an object keeps only its hour. Change it in **Plan**.
+
+Below the slider is the plan, with the same hours. As in **Plan**, drag a block to move it, drag its edges to change its times,
+and right-click it to take it out. Click it to see the object in **Object Details**. On another date the plan is at the same hours.
 
 ## Review your stacks
 

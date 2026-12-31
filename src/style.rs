@@ -223,6 +223,8 @@ pub enum Icon {
     ResetView,
     /// A magnifying glass.
     Find,
+    /// A clock.
+    Now,
 }
 
 /// A button that fits in a header, with an arrow that goes round. Its `name` is shown
@@ -275,6 +277,7 @@ pub fn draw_icon(ui: &egui::Ui, response: egui::Response, icon: Icon) -> egui::R
         Icon::Capture { running: true } => "Stop the capture",
         Icon::ResetView => "Reset view: show the whole sky",
         Icon::Find => "Find an object",
+        Icon::Now => "Now: back to tonight, following the time",
     };
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
@@ -300,6 +303,12 @@ pub fn draw_icon(ui: &egui::Ui, response: egui::Response, icon: Icon) -> egui::R
             let ray = ray.map(|(x, y)| c + egui::vec2(x, y)).to_vec();
             p.add(egui::Shape::convex_polygon(ray, star, egui::Stroke::NONE));
         }
+        return response.tip(name);
+    }
+    if icon == Icon::Now {
+        p.circle_stroke(c, 8.5, stroke);
+        let hands = [(0.0, -5.5), (0.0, 0.0), (4.0, 2.4)].map(|(x, y)| c + egui::vec2(x, y));
+        p.add(egui::Shape::line(hands.to_vec(), stroke));
         return response.tip(name);
     }
     if icon == Icon::Find {

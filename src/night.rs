@@ -50,6 +50,7 @@ fn hour_floor(t: i64) -> i64 {
     (t + offset).div_euclid(HOUR) * HOUR - offset
 }
 
+#[derive(Clone)]
 pub struct Night {
     pub noon: i64,
     pub site: Site,

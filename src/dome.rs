@@ -10,13 +10,13 @@ use eframe::egui::{
 };
 use serde_json::{json, Value};
 
-use crate::catalog::{Catalog, Figures, Kind, Object, Shown};
+use crate::catalog::{self, Catalog, Figures, Kind, Object, Shown};
 use crate::night::{self, clock, Night, Track};
 use crate::search::{self, Search};
 use crate::sky;
 use crate::style::{self, Icon, AMBER, DIM};
 use crate::tip::Tip;
-use crate::tonight::{AXIS_TEXT, DARK, DAY, DUSK, GRID};
+use crate::tonight::{self, Tonight, AXIS_TEXT, DARK, DAY, DUSK, GRID};
 
 /// Magnitudes to choose from, and the usual one.
 const FAINTEST: RangeInclusive<f64> = 4.0..=14.0;
@@ -45,6 +45,8 @@ const SKY_DARK: Color32 = Color32::from_rgb(7, 11, 24);
 const HORIZON: Color32 = Color32::from_rgb(46, 108, 190);
 const LOW: Color32 = Color32::from_rgb(158, 194, 240);
 const ICON_GAP: f32 = 6.0;
+/// The height of the plan below the slider.
+const PLAN: f32 = 34.0;
 /// What the calendar has. The places of the Sun and the Moon are good enough for these.
 const YEARS: RangeInclusive<i32> = 1950..=2100;
 /// The usual height of the details of an object. They get more if they need it.
@@ -307,6 +309,8 @@ struct Near {
 }
 
 pub struct SkyView {
+    /// See [`WEB_VIEW`].
+    pub web_view: String,
     hidden: Vec<Kind>,
     constellations: bool,
     /// Of the constellations, in percent: 0 is invisible.
@@ -346,7 +350,9 @@ impl SkyView {
     pub fn load(v: &Value) -> Self {
         let hidden = v["hidden"].as_array().into_iter().flatten();
         let faintest = v["faintest_magnitude"].as_f64().unwrap_or(USUAL);
+        let web_view = v["web_view_url"].as_str().filter(|url| is_web_view(url));
         SkyView {
+            web_view: web_view.unwrap_or(WEB_VIEW).to_owned(),
             hidden: hidden.filter_map(|k| Kind::from_name(k.as_str()?)).collect(),
             faintest: faintest.clamp(*FAINTEST.start(), *FAINTEST.end()),
             constellations: v["constellations"] != false,
@@ -402,6 +408,7 @@ impl SkyView {
             "constellation_opacity": (self.opacity < 100.0).then_some(self.opacity),
             "constellations": (!self.constellations).then_some(false),
             "faintest_magnitude": Some(self.faintest).filter(|&f| f != USUAL),
+            "web_view_url": Some(&self.web_view).filter(|url| *url != WEB_VIEW),
         })
     }
 
@@ -461,7 +468,13 @@ impl SkyView {
         };
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, app: &Context, enabled: bool) -> Option<Action> {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        app: &Context,
+        plan: &mut Tonight,
+        enabled: bool,
+    ) -> Option<Action> {
         let &Context { catalog, night: plan_night, min_altitude, now, .. } = app;
         let mut action = None;
         if let Some(n) = plan_night {
@@ -526,7 +539,7 @@ impl SkyView {
                         message(ui, "Where are you observing from?", text);
                     }
                     (_, Some(Err(e))) => message(ui, "There is nothing to show", e),
-                    (Some(n), _) => action = action.take().or(self.sky(ui, n, app)),
+                    (Some(n), _) => action = action.take().or(self.sky(ui, n, app, plan)),
                 }
             });
         action
@@ -610,7 +623,8 @@ impl SkyView {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.spacing_mut().button_padding = vec2(7.0, 5.0);
-            actions(ui, o, blocked, app.night.and_then(|n| self.chosen_time(n, app.now)))
+            let at = app.night.and_then(|n| self.chosen_time(n, app.now));
+            actions(ui, o, blocked, at, &self.web_view)
         })
         .inner
     }
@@ -676,7 +690,13 @@ impl SkyView {
         shown.content_size.y - shown.inner_rect.height()
     }
 
-    fn sky(&mut self, ui: &mut egui::Ui, n: &Night, app: &Context) -> Option<Action> {
+    fn sky(
+        &mut self,
+        ui: &mut egui::Ui,
+        n: &Night,
+        app: &Context,
+        plan: &mut Tonight,
+    ) -> Option<Action> {
         let (min_altitude, now) = (app.min_altitude, app.now);
         let t = self.time(n, now);
         let date_row = ui.horizontal(|ui| {
@@ -699,11 +719,20 @@ impl SkyView {
             let at = pos2(date_row.inner, ui.min_rect().center().y);
             let color = ui.visuals().strong_text_color();
             let font = FontId::proportional(22.0);
-            ui.painter().text(at, Align2::CENTER_CENTER, clock(t), font, color);
+            let time = ui.painter().text(at, Align2::CENTER_CENTER, clock(t), font, color);
+            let place = pos2(time.right() + 10.0 + style::ICON_BUTTON.x / 2.0, at.y);
+            let place = Rect::from_center_size(place, style::ICON_BUTTON);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(place), |ui| {
+                let chosen = self.time.is_some() || self.other.is_some();
+                let b = ui.add_enabled_ui(chosen, |ui| style::icon_button(ui, Icon::Now));
+                if b.inner.clicked() {
+                    (self.time, self.other) = (None, None);
+                }
+            });
         });
         let mut action = None;
         ui.add_space(6.0);
-        let space = ui.available_size() - vec2(0.0, 62.0);
+        let space = ui.available_size() - vec2(0.0, 62.0 + PLAN + ui.spacing().item_spacing.y);
         let (area, r) =
             ui.allocate_exact_size(space.max(vec2(200.0, 200.0)), Sense::click_and_drag());
         if r.dragged_by(egui::PointerButton::Primary) && self.zoom.factor > 1.0 {
@@ -734,7 +763,8 @@ impl SkyView {
         }
         if let (true, Some((o, blocked))) = (self.menu, self.target(app)) {
             r.context_menu(|ui| {
-                action = action.take().or(actions(ui, o, blocked, self.chosen_time(n, now)));
+                let at = self.chosen_time(n, now);
+                action = action.take().or(actions(ui, o, blocked, at, &self.web_view));
             });
         }
         let icons = egui::UiBuilder::new().max_rect(icons(area));
@@ -754,7 +784,26 @@ impl SkyView {
         }
         ui.advance_cursor_after_rect(area);
         ui.add_space(6.0);
-        self.time_slider(ui, n, now, t);
+        let bar = self.time_slider(ui, n, now, t);
+        // The plan, with the same hours as the slider.
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), PLAN), Sense::hover());
+        let line = Rect::from_x_y_ranges(bar.x_range(), row.y_range());
+        let clicked = plan.strip(ui, line, (n.start, n.end), now, "Nothing in the plan yet");
+        let x = bar.left() + (t - n.start) as f32 / (n.end - n.start) as f32 * bar.width();
+        ui.painter().vline(x, line.y_range(), Stroke::new(1.5_f32, Color32::WHITE));
+        if let Some(target) = clicked.and_then(|i| plan.targets.get(i)) {
+            let name = tonight::short(&target.name);
+            let found = app.catalog.search(name);
+            match found.map(|found| catalog::only(&found).cloned()) {
+                Ok(Some(o)) => match self.place_of(app.catalog, &o, t) {
+                    Ok(i) => self.selected = Some(i),
+                    Err(e) => action = Some(Action::Note(e)),
+                },
+                Ok(None) => action = Some(Action::Note(format!("{name} is not in the catalog"))),
+                Err(e) => action = Some(Action::Note(e)),
+            }
+            ui.ctx().request_repaint();
+        }
         action
     }
 
@@ -823,6 +872,24 @@ impl SkyView {
         chosen
     }
 
+    /// Where it is among the objects of the sky. It is added if it was too faint or small.
+    fn place_of(&mut self, catalog: &Catalog, found: &Object, t: i64) -> Result<usize, String> {
+        // By its best known designation, which may not be the one that was typed.
+        let o = catalog.shown(found)?;
+        let objects = match &mut self.objects {
+            Some(Ok(objects)) => objects,
+            Some(Err(e)) => return Err(e.clone()),
+            None => return Err("The sky is not there yet".into()),
+        };
+        if let Some(i) = objects.iter().position(|known| known.designation == o.designation) {
+            return Ok(i);
+        }
+        self.places.push(sky::precess((o.ra, o.dec), t as f64));
+        objects.push(o);
+        self.up_for = None;
+        Ok(objects.len() - 1)
+    }
+
     /// Select what was found and bring it into view, at another hour if it is not up. Returns
     /// what the user should know about that.
     fn bring_into_view(
@@ -832,21 +899,9 @@ impl SkyView {
         n: &Night,
         t: i64,
     ) -> Option<String> {
-        let Some(Ok(objects)) = &mut self.objects else { return None };
-        // By its best known designation, which may not be the one that was typed.
-        let o = match catalog.shown(found) {
-            Ok(o) => o,
+        let i = match self.place_of(catalog, found, t) {
+            Ok(i) => i,
             Err(e) => return Some(e),
-        };
-        let i = match objects.iter().position(|known| known.designation == o.designation) {
-            Some(i) => i,
-            // Too faint or small to be here already.
-            None => {
-                self.places.push(sky::precess((o.ra, o.dec), t as f64));
-                objects.push(o);
-                self.up_for = None;
-                objects.len() - 1
-            }
         };
         self.selected = Some(i);
         let name = &found.designation;
@@ -1061,10 +1116,10 @@ impl SkyView {
     }
 
     /// As wide as the night of the chart in Plan, and with its colours.
-    fn time_slider(&mut self, ui: &mut egui::Ui, n: &Night, now: i64, t: i64) {
+    fn time_slider(&mut self, ui: &mut egui::Ui, n: &Night, now: i64, t: i64) -> Rect {
         let is_night = (n.start..=n.end).contains(&now);
         ui.horizontal(|ui| {
-            let width = ui.available_width() - 64.0;
+            let width = ui.available_width();
             let (all, r) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click_and_drag());
             let bar = Rect::from_min_max(
                 all.min + vec2(18.0, 6.0),
@@ -1104,12 +1159,9 @@ impl SkyView {
                 let seconds = (part * length) as i64;
                 self.time = Some(n.start + (seconds + STEP / 2) / STEP * STEP);
             }
-            let b = egui::Button::new("Now").min_size(vec2(50.0, 28.0));
-            let b = ui.add_enabled(self.time.is_some() || self.other.is_some(), b);
-            if b.tip("Back to tonight, following the time").clicked() {
-                (self.time, self.other) = (None, None);
-            }
-        });
+            bar
+        })
+        .inner
     }
 }
 
@@ -1165,10 +1217,16 @@ fn calendar(
 }
 
 /// The same in the menu of an object and below its details.
-fn actions(ui: &mut egui::Ui, o: &Shown, blocked: Option<&str>, at: Option<i64>) -> Option<Action> {
+fn actions(
+    ui: &mut egui::Ui,
+    o: &Shown,
+    blocked: Option<&str>,
+    at: Option<i64>,
+    web_view: &str,
+) -> Option<Action> {
     let mut action = None;
     if ui.button("View on Web...").clicked() {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(pictures(&o.designation)));
+        ui.ctx().open_url(egui::OpenUrl::new_tab(web_page(web_view, &o.designation)));
         ui.close_menu();
     }
     let go = ui.add_enabled(blocked.is_none(), egui::Button::new("Goto"));
@@ -1253,16 +1311,28 @@ fn visibility(ui: &mut egui::Ui, n: &Night, track: &Track, color: Color32, min: 
     inside.vline(x_at(t), plot.y_range(), Stroke::new(1.0_f32, Color32::from_gray(225)));
 }
 
-/// Pictures of an object by others.
-fn pictures(designation: &str) -> String {
-    let mut url = String::from("https://www.astroimg.com/search?q=");
+/// Where **View on Web** goes, with the designation in the place of [`ID`].
+pub const WEB_VIEW: &str = "https://www.astroimg.com/search?q=%ID%&type=image";
+pub const ID: &str = "%ID%";
+
+/// Is it the address of a page that depends on the object?
+pub fn is_web_view(url: &str) -> bool {
+    let start = url.to_ascii_lowercase();
+    let page = start.strip_prefix("https://").or(start.strip_prefix("http://"));
+    let site = page.and_then(|p| p.split(['/', '?', '#']).next());
+    site.is_some_and(|s| !s.is_empty()) && url.contains(ID) && !url.contains(char::is_whitespace)
+}
+
+/// The page about an object.
+fn web_page(url: &str, designation: &str) -> String {
+    let mut id = String::new();
     for b in designation.bytes() {
         match b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            true => url.push(b as char),
-            false => url += &format!("%{b:02X}"),
+            true => id.push(b as char),
+            false => id += &format!("%{b:02X}"),
         }
     }
-    url + "&type=image"
+    url.replace(ID, &id)
 }
 
 /// Kind, magnitude and size, as far as they are known.
@@ -1488,9 +1558,20 @@ mod tests {
 
     #[test]
     fn the_address_has_the_designation() {
-        let url = pictures("M 42");
+        let url = web_page(WEB_VIEW, "M 42");
         assert_eq!(url, "https://www.astroimg.com/search?q=M%2042&type=image");
-        assert!(pictures("PN G1+2&x").contains("q=PN%20G1%2B2%26x&type"));
+        assert!(web_page(WEB_VIEW, "PN G1+2&x").contains("q=PN%20G1%2B2%26x&type"));
+        assert_eq!(web_page("http://a.b/%ID%?n=%ID%", "M 1"), "http://a.b/M%201?n=M%201");
+        assert!(is_web_view(WEB_VIEW) && is_web_view("HTTP://a.b/%ID%"));
+        let wrong =
+            ["", "%ID%", "https://%20", "https:///%ID%", "file:///c:/%ID%", "https://a.b/ %ID%"];
+        assert!(wrong.iter().all(|url| !is_web_view(url)));
+        // From a settings file that was edited by hand.
+        for (url, used) in [("https://a.b/%ID%", "https://a.b/%ID%"), ("calc.exe", WEB_VIEW)] {
+            let v = SkyView::load(&json!({"web_view_url": url}));
+            assert_eq!(v.web_view, used);
+            assert_eq!(v.settings()["web_view_url"].is_null(), used == WEB_VIEW);
+        }
     }
 
     #[test]
@@ -1513,7 +1594,7 @@ mod tests {
             json!({})
         );
         let saved = json!({"hidden": ["Dark nebula", "Other"], "constellations": false,
-                           "constellation_opacity": 40.0, "faintest_magnitude": 8.5});
+                           "constellation_opacity": 40.0, "web_view_url": "https://a.b/%ID%", "faintest_magnitude": 8.5});
         assert_eq!(SkyView::load(&saved).settings(), saved);
         let odd = json!({"hidden": ["Comet", 3], "faintest_magnitude": 99});
         assert_eq!(SkyView::load(&odd).settings()["faintest_magnitude"], 14.0);
