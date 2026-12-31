@@ -515,7 +515,7 @@ impl SkyView {
                             .show_separator_line(false)
                             .show_inside(ui, |ui| self.buttons(ui, app));
                         action = action.take().or(buttons.inner);
-                        let missing = self.details_panel(ui, night, min_altitude, now);
+                        let missing = self.details_panel(ui, night, plan, min_altitude, now);
                         let needed = (height + missing).max(DETAILS);
                         if (needed - self.details_height).abs() > 0.5 {
                             self.details_height = needed;
@@ -634,6 +634,7 @@ impl SkyView {
         &self,
         ui: &mut egui::Ui,
         night: Option<&Night>,
+        plan: &Tonight,
         min_altitude: f64,
         now: i64,
     ) -> f32 {
@@ -685,7 +686,8 @@ impl SkyView {
             ui.add_space(4.0);
             let above = above(n, &track, min_altitude);
             ui.label(RichText::new(above).size(12.0).color(DIM));
-            visibility(ui, n, &track, color(o.kind), min_altitude, t);
+            let planned = plan.planned(o, n);
+            visibility(ui, n, &track, color(o.kind), min_altitude, &planned, t);
         });
         shown.content_size.y - shown.inner_rect.height()
     }
@@ -1268,8 +1270,17 @@ fn above(n: &Night, track: &Track, min_altitude: f64) -> String {
     format!("Above {min_altitude:.0}°: {times}")
 }
 
-/// The altitude through the night, as on the chart of Plan. The line is the time shown.
-fn visibility(ui: &mut egui::Ui, n: &Night, track: &Track, color: Color32, min: f64, t: i64) {
+/// The altitude through the night, as on the chart of Plan. The white line is the time shown,
+/// those in the color of the object are where it starts and ends in the plan.
+fn visibility(
+    ui: &mut egui::Ui,
+    n: &Night,
+    track: &Track,
+    color: Color32,
+    min: f64,
+    planned: &[(i64, i64)],
+    t: i64,
+) {
     let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), 112.0), Sense::hover());
     let plot =
         Rect::from_min_max(all.min + vec2(24.0, 5.0), pos2(all.right() - 4.0, all.bottom() - 17.0));
@@ -1308,6 +1319,9 @@ fn visibility(ui: &mut egui::Ui, n: &Night, track: &Track, color: Color32, min: 
     let moon = Stroke::new(1.0_f32, AMBER.gamma_multiply(0.7));
     inside.extend(egui::Shape::dashed_line(&line(&n.moon), moon, 3.0, 4.0));
     inside.add(egui::Shape::line(line(&track.altitudes), Stroke::new(2.0_f32, color)));
+    for at in planned.iter().flat_map(|&(start, end)| [start, end]) {
+        inside.vline(x_at(at), plot.y_range(), Stroke::new(1.0_f32, color));
+    }
     inside.vline(x_at(t), plot.y_range(), Stroke::new(1.0_f32, Color32::from_gray(225)));
 }
 

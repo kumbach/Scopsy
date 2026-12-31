@@ -721,6 +721,20 @@ impl Tonight {
         }
     }
 
+    /// When an object starts and ends in the plan, once for each block. In another night
+    /// than that of the plan these are the same hours, as in [`Self::strip`].
+    pub fn planned(&self, o: &Shown, shown: &Night) -> Vec<(i64, i64)> {
+        let Some(n) = &self.night else { return Vec::new() };
+        let away = shown.noon - n.noon;
+        // The target can have another of its names, but then it is at the same place.
+        let same = |t: &Target| {
+            has_designation(&t.name, &o.designation)
+                || sky::separation((t.ra, t.dec), (o.ra, o.dec)) < 0.01
+        };
+        let blocks = self.blocks.iter().filter(|b| same(&self.targets[b.target]));
+        blocks.map(|b| (b.start + away, b.end + away)).collect()
+    }
+
     fn remove(&mut self, i: usize) {
         self.targets.remove(i);
         self.blocks.retain(|b| b.target != i);
@@ -1325,6 +1339,12 @@ impl Tonight {
             let color = COLORS[self.targets[i].color];
             labels.push((top(&line), short(&self.targets[i].name), color));
             paint.add(egui::Shape::line(line, Stroke::new(width, color.gamma_multiply(strength))));
+        }
+        // Where the selected one starts and ends in the plan, as in the details in Sky.
+        for b in self.blocks.iter().filter(|b| self.selected == Some(b.target)) {
+            let line = Stroke::new(1.5_f32, COLORS[self.targets[b.target].color]);
+            paint.vline(x_at(b.start), plot.y_range(), line);
+            paint.vline(x_at(b.end), plot.y_range(), line);
         }
         labels.push((top(&moon), "Moon", AMBER));
         let mut taken: Vec<Rect> = Vec::new();
@@ -2224,6 +2244,60 @@ mod tests {
             });
             assert!(seen, "{name} is scrolled into view");
         }
+    }
+
+    #[test]
+    fn the_selected_target_has_lines_where_it_starts_and_ends() {
+        let mut b = Bench::new();
+        for (name, at) in [("M 31", 0.3), ("M 81", 0.6)] {
+            let row = b.find(name);
+            b.drag(row, b.line(at));
+        }
+        for selected in [None, Some(0), Some(1)] {
+            b.tonight.selected = selected;
+            let shapes = b.frame(vec![]).1.shapes;
+            let colors = [0, 1].map(|i| COLORS[b.tonight.targets[i].color]);
+            let drawn = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points: [p, q], stroke } if p.x == q.x => {
+                    let target = colors
+                        .iter()
+                        .position(|&c| stroke.color == egui::epaint::ColorMode::Solid(c));
+                    target.map(|i| (i, p.x))
+                }
+                _ => None,
+            });
+            let drawn: Vec<_> = drawn.collect();
+            let block = b.tonight.blocks.iter().find(|b| Some(b.target) == selected);
+            let wanted = block.map(|k| [k.start, k.end].map(|t| (k.target, b.line(b.x(t)).x)));
+            let wanted = wanted.into_iter().flatten().collect::<Vec<_>>();
+            assert_eq!(drawn.len(), wanted.len(), "{selected:?}");
+            for (d, w) in drawn.iter().zip(&wanted) {
+                assert!(d.0 == w.0 && (d.1 - w.1).abs() < 1.0, "{d:?} {w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tells_when_an_object_is_planned() {
+        let mut b = Bench::new();
+        let found = b.catalog.search("M 31").unwrap().remove(0);
+        let o = b.catalog.shown(&found).unwrap();
+        let night = b.tonight.night.clone().unwrap();
+        assert!(b.tonight.planned(&o, &night).is_empty(), "only in the list");
+        let hour = |h: i64| night.noon + h * 3600;
+        let block = |target, start, end| Block { target, start: hour(start), end: hour(end) };
+        b.tonight.blocks = vec![block(0, 7, 9), block(1, 9, 10), block(0, 11, 12)];
+        let times = vec![(hour(7), hour(9)), (hour(11), hour(12))];
+        assert_eq!(b.tonight.planned(&o, &night), times, "not those of M 81");
+        // By another of its names, at the place in the catalog.
+        let target = &mut b.tonight.targets[0];
+        (target.name, target.ra, target.dec) = ("Andromeda Galaxy".into(), o.ra, o.dec);
+        assert_eq!(b.tonight.planned(&o, &night), times);
+        // The same hours while the sky of another night is shown.
+        let week = 7 * 86400;
+        let later = Night::new(night.noon + week, night.site);
+        let moved: Vec<_> = times.iter().map(|(a, b)| (a + week, b + week)).collect();
+        assert_eq!(b.tonight.planned(&o, &later), moved);
     }
 
     #[test]
