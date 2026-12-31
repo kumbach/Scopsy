@@ -13,6 +13,11 @@ problems, as [issues](https://github.com/kumbach/Scopsy/issues).
 
 ## Run
 
+Download the zip for Windows from [Releases](https://github.com/kumbach/Scopsy/releases), extract it anywhere and
+start `scopsy.exe`. Windows may warn about it the first time, because it is not signed.
+
+Or build it from source with [Rust](https://rustup.rs):
+
 ```
 cargo run --release
 ```
