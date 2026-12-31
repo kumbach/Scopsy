@@ -4,7 +4,7 @@ use std::f32::consts::TAU;
 
 use chrono::Timelike;
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke,
+    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 use serde_json::{json, Value};
 
@@ -41,6 +41,8 @@ const SKY_DUSK: Color32 = Color32::from_rgb(17, 27, 52);
 const SKY_DARK: Color32 = Color32::from_rgb(7, 11, 24);
 const HORIZON: Color32 = Color32::from_rgb(46, 108, 190);
 const LOW: Color32 = Color32::from_rgb(158, 194, 240);
+/// The usual height of the details of an object. They get more if they need it.
+const DETAILS: f32 = 398.0;
 const LINES: Color32 = Color32::from_rgb(92, 122, 172);
 const NAMES: Color32 = Color32::from_rgb(150, 175, 216);
 const LABELS: usize = 45;
@@ -117,7 +119,7 @@ fn draw_sign(p: &egui::Painter, at: Pos2, r: f32, kind: Kind, strength: f32) {
 
 /// The ring of the sky below the minimum altitude, bluer towards the horizon.
 fn low_sky(dome: Dome, min_altitude: f64) -> egui::Mesh {
-    const PARTS: u32 = 180;
+    const PARTS: u32 = 360;
     let mut mesh = egui::Mesh::default();
     for i in 0..PARTS {
         let az = i as f64 * 360.0 / PARTS as f64;
@@ -128,6 +130,50 @@ fn low_sky(dome: Dome, min_altitude: f64) -> egui::Mesh {
         mesh.add_triangle(a + 1, b, b + 1);
     }
     mesh
+}
+
+/// The part of the sky in view.
+#[derive(Clone, Copy, Debug)]
+struct Zoom {
+    /// 1 for the whole sky.
+    factor: f32,
+    /// What is in the middle of the view, from the zenith, in radii of the dome.
+    middle: Vec2,
+}
+
+impl Zoom {
+    const WHOLE: Zoom = Zoom { factor: 1.0, middle: Vec2::ZERO };
+    const LARGEST: f32 = 16.0;
+
+    fn dome(self, area: Rect) -> Dome {
+        let radius = whole_radius(area) * self.factor;
+        Dome { center: area.center() - self.middle * radius, radius }
+    }
+
+    /// What is at the pointer stays there, as far as the dome still fills the view.
+    fn by(self, area: Rect, pointer: Pos2, change: f32) -> Zoom {
+        let old = self.dome(area);
+        let factor = (self.factor * change).clamp(1.0, Self::LARGEST);
+        let radius = whole_radius(area) * factor;
+        let place = (pointer - old.center) / old.radius;
+        Self::within(factor, place - (pointer - area.center()) / radius)
+    }
+
+    /// The sky moves with the pointer.
+    fn dragged(self, area: Rect, by: Vec2) -> Zoom {
+        Self::within(self.factor, self.middle - by / self.dome(area).radius)
+    }
+
+    fn within(factor: f32, middle: Vec2) -> Zoom {
+        // Nothing when it is all in view, so that zooming out ends where it began.
+        let most = 1.0 - 1.0 / factor;
+        let scale = (most / middle.length().max(1e-6)).min(1.0);
+        Zoom { factor, middle: middle * scale }
+    }
+}
+
+fn whole_radius(area: Rect) -> f32 {
+    area.size().min_elem() / 2.0 - 20.0
 }
 
 /// Where north is up, east is left as when looking up, and the zenith in the middle.
@@ -225,6 +271,8 @@ pub struct SkyView {
     constellations: bool,
     /// Of the constellations, in percent: 0 is invisible.
     opacity: f32,
+    zoom: Zoom,
+    details_height: f32,
     faintest: f64,
     /// Chosen by the user. Otherwise it is now, or the start of the darkness by day.
     time: Option<i64>,
@@ -258,11 +306,18 @@ impl SkyView {
             places: Vec::new(),
             selected: None,
             menu: false,
+            zoom: Zoom::WHOLE,
+            details_height: DETAILS,
             figures: Figures::default(),
             up: Vec::new(),
             placed: Placed::default(),
             up_for: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
     }
 
     #[cfg(test)]
@@ -345,8 +400,7 @@ impl SkyView {
                     ui.disable();
                 }
                 // From the bottom up: the filter scrolls in what is left.
-                let full = 398.0_f32.min(ui.available_height() * 0.65);
-                let height = if self.selected.is_some() { full } else { 60.0 };
+                let height = self.details_height.min(ui.available_height() * 0.65);
                 egui::TopBottomPanel::bottom("sky_details")
                     .exact_height(height)
                     .frame(egui::Frame::none())
@@ -357,7 +411,12 @@ impl SkyView {
                             .show_separator_line(false)
                             .show_inside(ui, |ui| self.buttons(ui, app));
                         action = action.take().or(buttons.inner);
-                        self.details_panel(ui, night, min_altitude, now);
+                        let missing = self.details_panel(ui, night, min_altitude, now);
+                        let needed = (height + missing).max(DETAILS);
+                        if (needed - self.details_height).abs() > 0.5 {
+                            self.details_height = needed;
+                            ui.ctx().request_repaint();
+                        }
                     });
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     self.filter_panel(ui, night);
@@ -465,16 +524,24 @@ impl SkyView {
         .inner
     }
 
-    fn details_panel(&self, ui: &mut egui::Ui, night: Option<&Night>, min_altitude: f64, now: i64) {
+    /// Returns how much higher it has to be to show everything, less than 0 if it has room.
+    fn details_panel(
+        &self,
+        ui: &mut egui::Ui,
+        night: Option<&Night>,
+        min_altitude: f64,
+        now: i64,
+    ) -> f32 {
         style::header(ui, "Object Details", |_| {});
         let objects = self.objects.as_ref().and_then(|o| o.as_ref().ok());
         let selected = self.selected.and_then(|i| Some((objects?.get(i)?, self.places[i])));
         let (Some((o, at)), Some(n)) = (selected, night) else {
             ui.add_space(4.0);
             ui.label(RichText::new("Click an object in the sky to see it here.").color(DIM));
-            return;
+            return f32::NEG_INFINITY;
         };
-        egui::ScrollArea::vertical().id_salt("details").auto_shrink(false).show(ui, |ui| {
+        let area = egui::ScrollArea::vertical().id_salt("details").auto_shrink(false);
+        let shown = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.add_space(2.0);
             ui.label(RichText::new(o.title()).size(16.0).strong());
@@ -515,6 +582,7 @@ impl SkyView {
             ui.label(RichText::new(above).size(12.0).color(DIM));
             visibility(ui, n, &track, color(o.kind), min_altitude, t);
         });
+        shown.content_size.y - shown.inner_rect.height()
     }
 
     fn sky(&mut self, ui: &mut egui::Ui, n: &Night, app: &Context) -> Option<Action> {
@@ -533,7 +601,19 @@ impl SkyView {
         });
         ui.add_space(6.0);
         let space = ui.available_size() - vec2(0.0, 62.0);
-        let (area, r) = ui.allocate_exact_size(space.max(vec2(200.0, 200.0)), Sense::click());
+        let (area, r) =
+            ui.allocate_exact_size(space.max(vec2(200.0, 200.0)), Sense::click_and_drag());
+        if r.dragged_by(egui::PointerButton::Primary) && self.zoom.factor > 1.0 {
+            self.zoom = self.zoom.dragged(area, r.drag_delta());
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if let Some(pointer) = r.hover_pos() {
+            // With Ctrl it comes as a zoom.
+            let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            if scroll != 0.0 || zoom != 1.0 {
+                self.zoom = self.zoom.by(area, pointer, (scroll / 150.0).exp() * zoom);
+            }
+        }
         let near = self.dome(ui, area, &r, n, min_altitude, t);
         if r.clicked() {
             self.selected = near;
@@ -564,7 +644,7 @@ impl SkyView {
         t: i64,
     ) -> Option<usize> {
         let Some(Ok(objects)) = &self.objects else { return None };
-        let dome = Dome { center: area.center(), radius: area.size().min_elem() / 2.0 - 20.0 };
+        let dome = self.zoom.dome(area);
         let p = ui.painter_at(area);
         let small = FontId::proportional(12.0);
         let during = |span: Option<(i64, i64)>| span.is_some_and(|(a, b)| (a..=b).contains(&t));
@@ -590,7 +670,11 @@ impl SkyView {
         let mut taken: Vec<Rect> = Vec::new();
         for i in 0..8 {
             let az = i as f64 * 45.0;
-            let at = dome.center + (dome.at(0.0, az) - dome.center) * (1.0 + 11.0 / dome.radius);
+            let outside =
+                dome.center + (dome.at(0.0, az) - dome.center) * (1.0 + 11.0 / dome.radius);
+            // At the edge of the view if the horizon is not in it.
+            let mut inwards = (0..=200).map(|i| outside.lerp(dome.center, i as f32 / 200.0));
+            let Some(at) = inwards.find(|at| area.shrink(8.0).contains(*at)) else { continue };
             let main = i % 2 == 0;
             let font = FontId::proportional(if main { 16.0 } else { 12.0 });
             taken.push(p.text(at, Align2::CENTER_CENTER, compass(az), font, AXIS_TEXT));
@@ -621,7 +705,7 @@ impl SkyView {
             .up
             .iter()
             .map(|u| (u, &objects[u.object], dome.at(u.alt, u.az)))
-            .filter(|(_, o, _)| self.wanted(o))
+            .filter(|(_, o, at)| area.expand(20.0).contains(*at) && self.wanted(o))
             .collect();
         let pointer = r.hover_pos();
         let near = |at: &Pos2| pointer.map(|p| p.distance(*at)).filter(|d| *d < NEAR);
@@ -634,7 +718,7 @@ impl SkyView {
         // The best known last, so that they are on top.
         for (_, o, at) in shown.iter().rev() {
             let size = 7.5 - 0.45 * o.magnitude.unwrap_or(10.0).clamp(3.0, 13.0) as f32;
-            let size = size * (dome.radius / 330.0).clamp(0.75, 1.4);
+            let size = size * (whole_radius(area) / 330.0).clamp(0.75, 1.4);
             draw_sign(&p, *at, size, o.kind, if rank(o) < 6.0 { 1.0 } else { 0.6 });
         }
 
@@ -701,7 +785,7 @@ impl SkyView {
             let at = dome.at(u.alt, u.az);
             p.circle_stroke(at, NEAR - 1.0, Stroke::new(2.0_f32, AMBER));
         }
-        if let Some((u, o, at)) = hovered.filter(|_| !r.context_menu_opened()) {
+        if let Some((u, o, at)) = hovered.filter(|_| !r.context_menu_opened() && !r.dragged()) {
             p.circle_stroke(*at, NEAR, Stroke::new(1.5_f32, Color32::WHITE));
             r.clone().tip_at_pointer(|ui| {
                 ui.label(RichText::new(o.title()).strong());
@@ -960,6 +1044,41 @@ mod tests {
         assert!(orion.starts_with("Above 20°: ") && orion.matches(" to ").count() == 1, "{orion}");
         // Low in the middle of the night, so there are two parts.
         assert_eq!(of(18.5, 45.0).matches(" to ").count(), 2, "{}", of(18.5, 45.0));
+    }
+
+    #[test]
+    fn zooms_at_the_pointer() {
+        let area = Rect::from_min_size(pos2(300.0, 100.0), vec2(900.0, 640.0));
+        let whole = Zoom::WHOLE.dome(area);
+        for (alt, az) in [(90.0, 0.0), (45.0, 100.0), (2.0, 230.0), (0.0, 0.0)] {
+            let pointer = whole.at(alt, az);
+            let mut zoom = Zoom::WHOLE;
+            for _ in 0..30 {
+                zoom = zoom.by(area, pointer, 1.3);
+                assert!(zoom.dome(area).at(alt, az).distance(pointer) < 0.1, "{alt} {az}");
+            }
+            assert_eq!(zoom.factor, Zoom::LARGEST);
+            // From elsewhere, and still back to the whole sky.
+            for _ in 0..30 {
+                zoom = zoom.by(area, area.left_top(), 1.0 / 1.3);
+                assert!(zoom.middle.length() <= 1.0);
+            }
+            assert_eq!((zoom.factor, zoom.middle), (1.0, Vec2::ZERO));
+        }
+    }
+
+    #[test]
+    fn drags_the_sky_with_the_pointer() {
+        let area = Rect::from_min_size(pos2(300.0, 100.0), vec2(900.0, 640.0));
+        let whole = Zoom::WHOLE.dragged(area, vec2(80.0, 50.0));
+        assert_eq!((whole.factor, whole.middle), (1.0, Vec2::ZERO), "it is all in view");
+        let zoom = Zoom::WHOLE.by(area, area.center(), 4.0);
+        let (before, by) = (zoom.dome(area).at(60.0, 120.0), vec2(80.0, -50.0));
+        let after = zoom.dragged(area, by).dome(area).at(60.0, 120.0);
+        assert!(after.distance(before + by) < 0.1);
+        // Never away from the sky.
+        let far = zoom.dragged(area, vec2(-9000.0, 0.0));
+        assert!((far.middle.length() - 0.75).abs() < 1e-3 && far.factor == 4.0);
     }
 
     #[test]

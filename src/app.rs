@@ -3222,7 +3222,7 @@ mod tests {
         assert!(b.find("Where are you observing from?").is_some());
         b.app.tonight = Tonight::load(&json!({"lat": "53.5", "lon": "-113.5"}), None);
         b.frame(vec![]);
-        for text in ["Galaxies", "Dark nebulae", "Supernova remnants", "N", "NE", "W", "Now"] {
+        for text in ["Galaxies", "Open clusters", "Object Details", "N", "NE", "W", "Now"] {
             assert!(b.find(text).is_some(), "{text}");
         }
         b.click("Galaxies");
@@ -3243,6 +3243,31 @@ mod tests {
         for text in ["RA", "Dec", "Best filter", "Position", "Highest"] {
             assert!(b.find(text).is_some() && b.find(hint).is_none(), "{text}");
         }
+        // The wheel zooms in there, and out again to the whole sky.
+        let (selected, north) = (b.app.sky.selected(), b.find("N").unwrap());
+        assert!(selected.is_some());
+        let wheel = |b: &mut Bench, lines: f32| {
+            let unit = egui::MouseWheelUnit::Line;
+            let delta = egui::vec2(0.0, lines);
+            b.frame(vec![Input::MouseWheel { unit, delta, modifiers: Default::default() }]);
+            (0..60).for_each(|_| drop(b.frame(vec![])));
+        };
+        wheel(&mut b, 5.0);
+        assert!(b.find("N").is_none_or(|n| n.distance(north) > 1.0), "closer");
+        b.drag(label, label);
+        assert_eq!(b.app.sky.selected(), selected);
+        // Dragging takes the sky along and selects nothing else.
+        let middle = b.find("Now").unwrap() - egui::vec2(400.0, 300.0);
+        let to = middle + (middle - label).normalized() * 90.0;
+        b.drag(middle, to);
+        assert_eq!(b.app.sky.selected(), selected);
+        b.drag(label, label);
+        assert_ne!(b.app.sky.selected(), selected, "it is elsewhere");
+        b.drag(to, middle);
+        wheel(&mut b, -20.0);
+        b.drag(label, label);
+        assert_eq!(b.app.sky.selected(), selected);
+        assert!(b.find("N").unwrap().distance(north) < 1.0);
         b.click("Goto");
         assert!(b.app.operation.is_none() && b.app.target.is_empty(), "not without a telescope");
         // The menu is the same, and only for objects.

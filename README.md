@@ -66,6 +66,9 @@ north up and east on the left, as when you lie on your back and look up. It has 
 the horizon at the time of the slider below it, which covers the same hours as the chart in **Plan**.
 Until you move the slider it follows the clock, or by day shows the start of the darkness; **Now** goes back to that.
 
+Turn the mouse wheel to zoom in on what is under the pointer, up to 16 times, which spreads crowded parts and makes
+room for more labels. Turn it back for the whole sky. Drag the sky to see another part.
+
 The constellations have their lines, names and stars down to magnitude 5; a checkbox hides them, and the slider beside it fades them, from 100% down to invisible at 0%.
 
 The panel on the left chooses the types of objects, with how many of them are up, and the faintest
