@@ -1,0 +1,55 @@
+# Development
+
+How to build Scopsy and try it out. For using it, see the [user guide](https://github.com/kumbach/Scopsy/wiki).
+
+## Build and run
+
+With [Rust](https://rustup.rs) installed:
+
+```
+cargo run --release
+```
+
+The build puts `catalog.sqlite` next to the exe, where Scopsy looks for it. If you move the exe, move both.
+
+## Without a telescope
+
+Start the simulator in another terminal, then connect to `127.0.0.1`. It only approximates the firmware.
+
+```
+cargo run --release -p seestar --example simulator
+```
+
+## Check the connection to a telescope
+
+This reads from the telescope without moving anything. It looks for `seestar.pem` in the current directory.
+
+```
+cargo run --release -p seestar --example seestar -- probe
+```
+
+## Tests
+
+```
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+Some tests are ignored because they need the simulator, started with `-- --fast`.
+
+## Layout
+
+- `src/`: the app
+- `seestar/`: the control library, usable by itself ([README](../seestar/README.md))
+
+## Catalog
+
+`catalog.sqlite` is made by `examples/catalog.rs`, which adds the best filter and sorts the types. The objects are from [Stellarium](https://github.com/Stellarium/stellarium) (version 3.23, commit 630fa82, GPL-2.0-or-later). The stars and constellations are from [d3-celestial](https://github.com/ofrohn/d3-celestial) (commit 7e720a3, [BSD](../licenses/d3-celestial.txt)).
+
+## Acknowledgements
+
+After changing the dependencies, update the list in **Help / About** and `licenses/acknowledgements.txt`:
+
+```
+cargo run --example acknowledgements
+```
