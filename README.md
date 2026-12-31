@@ -59,6 +59,30 @@ Right-click a target to edit its name, position and notes, or to remove it.
 **New Plan** starts another one; earlier plans stay in the **Select Plan** list.
 The pencil renames the current one.
 
+## See the whole sky
+
+**Sky** shows the sky above your site as a dome: the zenith in the middle, the horizon at the edge,
+north up and east on the left, as when you lie on your back and look up. It has only what is above
+the horizon at the time of the slider below it, which covers the same hours as the chart in **Plan**.
+Until you move the slider it follows the clock, or by day shows the start of the darkness; **Now** goes back to that.
+
+The constellations have their lines, names and stars down to magnitude 5; a checkbox hides them.
+
+The panel on the left chooses the types of objects, with how many of them are up, and the faintest
+magnitude. Objects without a magnitude, mostly nebulae, are shown if they have a name or are large;
+fainter magnitudes bring smaller ones too. The reddish band is lower than the minimum altitude of **Plan**. Point at an object to see its name,
+type, magnitude, size and place in the sky. Click it for **Object Details** at the bottom left, with its
+coordinates, best filter, when it is highest and how high it is through the night. The line in that chart is the
+time of the slider, and the dashed one is the Moon. A click on empty sky clears it.
+
+The buttons below the details, and a right-click on an object, have:
+
+- **View on Web...** opens pictures of it on astroimg.com in the browser.
+- **Goto** sends the telescope there at once, with the filter that is best for it and the other choices last made in
+  **Goto Target**, such as continuous capture. It must be above the horizon now, whatever time is shown.
+- **Add to Plan** adds it to **My targets** and to the current plan: for an hour (or less if there is no room) of free time
+  while it is dark, where the object is highest. Change it in **Plan**.
+
 ## Review your stacks
 
 **Observations** lists every stack that ran while Scopsy was connected, the newest first, with
@@ -187,5 +211,7 @@ Scopsy is free software under the GNU General Public License, version 3 only
 
 `catalog.sqlite` is made from the deep-sky catalogue of
 [Stellarium](https://github.com/Stellarium/stellarium) (version 3.23, commit 630fa82,
-GPL-2.0-or-later) by `examples/catalog.rs`, which adds the best filter.
+GPL-2.0-or-later) by `examples/catalog.rs`, which adds the best filter and sorts the types. The stars and
+constellations in it are from [d3-celestial](https://github.com/ofrohn/d3-celestial) (commit 7e720a3,
+[BSD](licenses/d3-celestial.txt)).
 Not affiliated with ZWO.

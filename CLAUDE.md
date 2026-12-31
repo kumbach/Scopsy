@@ -4,6 +4,7 @@ Windows desktop app (Rust, egui/eframe 0.29) that controls a ZWO Seestar S50 Pro
 over the local network. Companion to github.com/kumbach/fitsy; same visual family.
 
 ## Layout
+- `src/dome.rs` the Sky tab, the objects of the catalogue on a dome of the whole sky
 - `src/app.rs` window and state, `session.rs` connection threads and messages,
   `live.rs` image stream, `sky.rs` coordinates, Sun and Moon, `style.rs` look,
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,

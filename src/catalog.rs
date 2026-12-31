@@ -10,6 +10,105 @@ pub const FILE: &str = "catalog.sqlite";
 /// More are no help in choosing.
 const MOST: usize = 30;
 
+/// What an object is, as people sort them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Galaxy,
+    GalaxyCluster,
+    OpenCluster,
+    GlobularCluster,
+    EmissionNebula,
+    ReflectionNebula,
+    PlanetaryNebula,
+    DarkNebula,
+    SupernovaRemnant,
+    Other,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 10] = [
+        Kind::Galaxy,
+        Kind::GalaxyCluster,
+        Kind::OpenCluster,
+        Kind::GlobularCluster,
+        Kind::EmissionNebula,
+        Kind::ReflectionNebula,
+        Kind::PlanetaryNebula,
+        Kind::DarkNebula,
+        Kind::SupernovaRemnant,
+        Kind::Other,
+    ];
+
+    /// Also how it is written in the file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Galaxy => "Galaxy",
+            Kind::GalaxyCluster => "Galaxy cluster",
+            Kind::OpenCluster => "Open cluster",
+            Kind::GlobularCluster => "Globular cluster",
+            Kind::EmissionNebula => "Emission nebula",
+            Kind::ReflectionNebula => "Reflection nebula",
+            Kind::PlanetaryNebula => "Planetary nebula",
+            Kind::DarkNebula => "Dark nebula",
+            Kind::SupernovaRemnant => "Supernova remnant",
+            Kind::Other => "Other",
+        }
+    }
+
+    pub fn plural(self) -> String {
+        match self {
+            Kind::Galaxy => "Galaxies".into(),
+            Kind::Other => "Other".into(),
+            _ => format!("{}s", self.name()).replace("nebulas", "nebulae"),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// An object for the view of the sky.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    pub designation: String,
+    pub name: Option<String>,
+    /// J2000, in hours and degrees.
+    pub ra: f64,
+    pub dec: f64,
+    pub kind: Kind,
+    /// Most nebulae have none.
+    pub magnitude: Option<f64>,
+    /// The longer side, in arc minutes.
+    pub size: Option<f64>,
+    /// Best with the LP filter, or else with IR-cut.
+    pub lp_filter: bool,
+}
+
+/// The constellations and the stars that show them. All places are J2000, in hours and
+/// degrees.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Figures {
+    /// With the magnitude.
+    pub stars: Vec<((f64, f64), f64)>,
+    pub names: Vec<((f64, f64), String)>,
+    pub lines: Vec<Vec<(f64, f64)>>,
+}
+
+impl Shown {
+    /// Designation and name, such as `M 31 - Andromeda Galaxy`.
+    pub fn title(&self) -> String {
+        title(&self.designation, self.name.as_deref())
+    }
+}
+
+fn title(designation: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) if name != designation => format!("{designation} - {name}"),
+        _ => designation.to_owned(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     id: i64,
@@ -28,10 +127,7 @@ pub struct Object {
 impl Object {
     /// Designation and name, such as `M 31 - Andromeda Galaxy`.
     pub fn title(&self) -> String {
-        match &self.name {
-            Some(name) if *name != self.designation => format!("{} - {name}", self.designation),
-            _ => self.designation.clone(),
-        }
+        title(&self.designation, self.name.as_deref())
     }
 }
 
@@ -61,6 +157,64 @@ impl Catalog {
         found.retain(|o| seen.insert(o.id));
         found.truncate(MOST);
         Ok(found)
+    }
+}
+
+impl Catalog {
+    /// Everything as bright as `faintest`. Of what has no magnitude, only what is
+    /// at least `size` arc minutes large or has a name.
+    pub fn bright(&self, faintest: f64, size: f64) -> Result<Vec<Shown>, String> {
+        let db = self.0.as_ref().map_err(Clone::clone)?;
+        let read = || -> rusqlite::Result<Vec<Shown>> {
+            let mut query = db.prepare(
+                "SELECT designation, name, ra_hours, dec_degrees, kind, magnitude, size_arcmin,
+                 best_filter = 'LP'
+                 FROM objects WHERE magnitude <= ?1
+                 OR magnitude IS NULL AND (size_arcmin >= ?2 OR name IS NOT NULL)",
+            )?;
+            let rows = query.query_map(params![faintest, size], |r| {
+                Ok(Shown {
+                    designation: r.get(0)?,
+                    name: r.get(1)?,
+                    ra: r.get(2)?,
+                    dec: r.get(3)?,
+                    kind: Kind::from_name(&r.get::<_, String>(4)?).unwrap_or(Kind::Other),
+                    magnitude: r.get(5)?,
+                    size: r.get(6)?,
+                    lp_filter: r.get(7)?,
+                })
+            })?;
+            rows.collect()
+        };
+        read().map_err(|e| format!("Could not read {FILE}: {e}"))
+    }
+
+    pub fn figures(&self) -> Result<Figures, String> {
+        let db = self.0.as_ref().map_err(Clone::clone)?;
+        let read = || -> rusqlite::Result<Figures> {
+            let place = |r: &Row| -> rusqlite::Result<(f64, f64)> { Ok((r.get(0)?, r.get(1)?)) };
+            let mut f = Figures::default();
+            let mut query = db.prepare("SELECT ra_hours, dec_degrees, magnitude FROM stars")?;
+            for star in query.query_map([], |r| Ok((place(r)?, r.get(2)?)))? {
+                f.stars.push(star?);
+            }
+            let mut query = db.prepare("SELECT ra_hours, dec_degrees, name FROM constellations")?;
+            for name in query.query_map([], |r| Ok((place(r)?, r.get(2)?)))? {
+                f.names.push(name?);
+            }
+            let mut query = db.prepare(
+                "SELECT ra_hours, dec_degrees, point FROM constellation_lines ORDER BY line, point",
+            )?;
+            for point in query.query_map([], |r| Ok((place(r)?, r.get::<_, i64>(2)?)))? {
+                let (at, number) = point?;
+                match f.lines.last_mut().filter(|_| number > 0) {
+                    Some(line) => line.push(at),
+                    None => f.lines.push(vec![at]),
+                }
+            }
+            Ok(f)
+        };
+        read().map_err(|e| format!("Could not read {FILE}: {e}"))
     }
 }
 
@@ -232,6 +386,50 @@ pub mod tests {
             assert_eq!((o.designation.as_str(), o.lp_filter), (designation, lp), "{text}");
             assert!((o.ra - ra).abs() < 0.03 && (o.dec - dec).abs() < 0.3, "{text}: {o:?}");
         }
+    }
+
+    #[test]
+    fn knows_what_the_objects_are() {
+        let shown = catalog().bright(14.0, 30.0).unwrap();
+        for (designation, kind, magnitude) in [
+            ("M 31", Kind::Galaxy, Some(3.4)),
+            ("M 13", Kind::GlobularCluster, Some(5.8)),
+            ("M 45", Kind::OpenCluster, Some(1.2)),
+            ("M 11", Kind::OpenCluster, Some(5.8)),
+            ("M 42", Kind::EmissionNebula, Some(4.0)),
+            ("M 16", Kind::EmissionNebula, Some(6.0)),
+            ("M 57", Kind::PlanetaryNebula, Some(8.8)),
+            ("M 20", Kind::EmissionNebula, Some(8.5)),
+            ("NGC 7023", Kind::ReflectionNebula, Some(6.8)),
+            ("M 78", Kind::ReflectionNebula, Some(8.0)),
+            ("M 1", Kind::SupernovaRemnant, Some(8.4)),
+            ("M 40", Kind::Other, Some(9.65)),
+            // The source has its opacity in the place of a magnitude.
+            ("B 33", Kind::DarkNebula, None),
+        ] {
+            let o = shown.iter().find(|o| o.designation == designation);
+            let o = o.unwrap_or_else(|| panic!("{designation}"));
+            assert_eq!((o.kind, o.magnitude), (kind, magnitude), "{designation}");
+        }
+        for k in Kind::ALL {
+            assert!(Kind::from_name(k.name()) == Some(k) && shown.iter().any(|o| o.kind == k));
+        }
+        assert!(shown.iter().all(|o| o.magnitude.is_none_or(|m| m <= 14.0)));
+        assert!(Catalog::open(Path::new("no/such/file")).bright(9.0, 30.0).is_err());
+    }
+
+    #[test]
+    fn has_the_constellations() {
+        let f = catalog().figures().unwrap();
+        // Serpens has two parts.
+        assert!((88..=89).contains(&f.names.len()), "{}", f.names.len());
+        assert!(f.lines.len() >= 88 && f.lines.iter().all(|l| l.len() > 1));
+        // Sirius, and Betelgeuse as a part of Orion.
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.05;
+        assert!(f.stars.iter().any(|s| near(s.0, (6.752, -16.716)) && s.1 < -1.4));
+        assert!(f.lines.iter().flatten().any(|p| near(*p, (5.919, 7.407))));
+        assert!(f.names.iter().any(|n| n.1 == "Orion"));
     }
 
     fn found_title(c: &Catalog, text: &str) -> String {

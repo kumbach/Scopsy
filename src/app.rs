@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use crate::align::{self, Alignment};
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
+use crate::dome::{self, SkyView};
 use crate::exe_dir_file;
 use crate::files::{self, Files};
 use crate::live::{lock, Latest, Live, Picture, Shared};
@@ -99,6 +100,7 @@ struct Phone {
 enum Tab {
     Live,
     Tonight,
+    Sky,
     Review,
     Files,
 }
@@ -230,6 +232,7 @@ pub struct App {
     stop_pressed: Option<Instant>,
 
     tab: Tab,
+    sky: SkyView,
     tonight: Tonight,
     /// The app's folder.
     home: Option<PathBuf>,
@@ -338,6 +341,7 @@ impl App {
             stop_pressed: None,
             tab: Tab::Live,
             stacks: Stacks::load(folder.as_deref()),
+            sky: SkyView::load(&saved["sky"]),
             tonight: Tonight::load(&saved["plan"], folder.clone()),
             home: folder,
             save_problem: None,
@@ -1946,6 +1950,7 @@ impl App {
             "log": {"show": self.show_log},
             "phone_page": phones,
             "plan": self.tonight.settings(),
+            "sky": self.sky.settings(),
             "star_measurement_minutes": self.star_minutes,
             "telescope": {
                 "address": Some(&self.host).filter(|h| !h.is_empty()),
@@ -2489,6 +2494,7 @@ impl App {
             for (tab, name) in [
                 (Tab::Live, "Live View"),
                 (Tab::Tonight, "Plan"),
+                (Tab::Sky, "Sky"),
                 (Tab::Review, "Observations"),
                 (Tab::Files, "Captures"),
             ] {
@@ -2566,13 +2572,40 @@ impl App {
         }
     }
 
-    fn tonight_screen(&mut self, ctx: &egui::Context, enabled: bool) {
-        let blocked = match () {
+    /// Why neither a plan nor a goto can start now, if so.
+    fn goto_blocked(&self) -> Option<&'static str> {
+        match () {
             _ if self.session().is_none() => Some("Connect to the telescope first"),
             _ if self.reconnecting => Some("The connection is down"),
             _ if !self.idle() => Some("The telescope is busy"),
             _ => None,
-        };
+        }
+    }
+
+    fn sky_screen(&mut self, ctx: &egui::Context, enabled: bool) {
+        let now = chrono::Utc::now().timestamp();
+        let blocked = self.goto_blocked();
+        let min_altitude = self.tonight.min_altitude;
+        let night = self.tonight.night(now);
+        let context = dome::Context { catalog: &self.catalog, night, min_altitude, now, blocked };
+        match self.sky.show(ctx, &context, enabled) {
+            Some(dome::Action::Goto(o)) => {
+                (self.ra, self.dec) = (sky::format_ra(o.ra), sky::format_dec(o.dec));
+                (self.target, self.lp_filter) = (o.designation, o.lp_filter);
+                self.goto(false);
+            }
+            Some(dome::Action::Plan(o)) => match self.tonight.plan_object(&o, now) {
+                Ok(text) => self.say(GREEN, text),
+                Err(text) => self.say(style::AMBER, text),
+            },
+            None => {}
+        }
+        // It follows the time.
+        ctx.request_repaint_after(Duration::from_secs(30));
+    }
+
+    fn tonight_screen(&mut self, ctx: &egui::Context, enabled: bool) {
+        let blocked = self.goto_blocked();
         let exposure = self.exposure_s.filter(|_| self.session().is_some());
         let firmware = self.status.device.firmware_int;
         let context = tonight::Context {
@@ -2984,6 +3017,8 @@ impl App {
         }
         if self.tab == Tab::Tonight {
             self.tonight_screen(ctx, !modal);
+        } else if self.tab == Tab::Sky {
+            self.sky_screen(ctx, !modal);
         } else {
             self.telescope_screen(ctx, modal);
         }
@@ -3177,6 +3212,86 @@ mod tests {
                 assert_eq!(b.find("something happened").is_some(), shown, "{tab}");
             }
         }
+    }
+
+    #[test]
+    fn the_sky_has_a_filter_and_a_time() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.click("Sky");
+        assert!(b.find("Where are you observing from?").is_some());
+        b.app.tonight = Tonight::load(&json!({"lat": "53.5", "lon": "-113.5"}), None);
+        b.frame(vec![]);
+        for text in ["Galaxies", "Dark nebulae", "Supernova remnants", "N", "NE", "W", "Now"] {
+            assert!(b.find(text).is_some(), "{text}");
+        }
+        b.click("Galaxies");
+        assert_eq!(b.app.settings()["sky"], json!({"hidden": ["Galaxy"]}));
+        b.click("All");
+        assert!(b.app.settings()["sky"].is_null());
+        // A click selects what is there, and one on nothing ends that.
+        let hint = "Click an object in the sky to see it here.";
+        assert!(b.find("Object Details").is_some() && b.find(hint).is_some());
+        let label = b.frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("M ") => {
+                Some(t.visual_bounding_rect().left_center() - egui::vec2(8.0, 0.0))
+            }
+            _ => None,
+        });
+        let label = label.expect("there is always one of Messier");
+        b.drag(label, label);
+        for text in ["RA", "Dec", "Best filter", "Position", "Highest"] {
+            assert!(b.find(text).is_some() && b.find(hint).is_none(), "{text}");
+        }
+        b.click("Goto");
+        assert!(b.app.operation.is_none() && b.app.target.is_empty(), "not without a telescope");
+        // The menu is the same, and only for objects.
+        let count = |b: &mut Bench, text: &str| {
+            let shapes = b.frame(vec![]).shapes;
+            let is = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text() == text,
+                _ => false,
+            };
+            shapes.iter().filter(|s| is(s)).count()
+        };
+        let right_click = |b: &mut Bench, pos| {
+            for pressed in [true, false] {
+                let button = PointerButton::Secondary;
+                let modifiers = Default::default();
+                b.frame(vec![
+                    Input::PointerMoved(pos),
+                    Input::PointerButton { pos, button, pressed, modifiers },
+                ]);
+            }
+        };
+        let nothing = b.find("NE").unwrap() - egui::vec2(40.0, 0.0);
+        right_click(&mut b, nothing);
+        assert_eq!(count(&mut b, "Add to Plan"), 1);
+        right_click(&mut b, label);
+        assert_eq!(["View on Web...", "Goto", "Add to Plan"].map(|t| count(&mut b, t)), [2; 3]);
+        assert!(b.app.tonight.targets.is_empty());
+        b.click("Add to Plan");
+        assert_eq!((b.app.tonight.targets.len(), count(&mut b, "Add to Plan")), (1, 1));
+        b.click("Add to Plan");
+        assert!(b.app.tonight.targets.len() == 1 && b.app.tonight.blocks.len() <= 1, "only once");
+        let nothing = b.find("NE").unwrap() - egui::vec2(40.0, 0.0);
+        b.drag(nothing, nothing);
+        assert!(b.find(hint).is_some());
+        // The slider reaches from the first to the last hour of the chart.
+        let night = b.app.tonight.night(chrono::Utc::now().timestamp()).unwrap();
+        let (start, end) = (crate::night::clock(night.start), crate::night::clock(night.end));
+        let bar = b.find("Now").unwrap() - egui::vec2(300.0, 6.0);
+        for (by, time) in [(-3000.0, start), (3000.0, end)] {
+            b.drag(bar, bar + egui::vec2(by, 0.0));
+            // Above the dome, not on the bar.
+            let shown = b.frame(vec![]).shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text() == time && t.pos.y < 200.0,
+                _ => false,
+            });
+            assert!(shown, "{time}");
+        }
+        b.click("Live View");
+        assert!(b.find("Galaxies").is_none());
     }
 
     #[test]
@@ -4294,6 +4409,30 @@ mod tests {
         }
         scope.iscope_stop_view(None).unwrap();
         scope.park(|_| {}).unwrap(); // as the other tests expect it
+    }
+
+    /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn goes_to_an_object_of_the_sky() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.tonight =
+            Tonight::load(&json!({"lat": "53.5", "lon": "-113.5", "own_site": true}), None);
+        b.app.connect("127.0.0.1".into());
+        b.wait("the connection", |a| a.session().is_some() && a.idle());
+        b.click("Sky");
+        b.app.sky.select("NGC 5139");
+        b.click("Goto");
+        assert!(b.app.operation.is_none(), "never up there");
+        b.app.sky.select("NGC 188");
+        b.click("Goto");
+        assert_eq!(b.app.operation.as_ref().unwrap().name, "Go to NGC 188");
+        b.wait("the target", |a| {
+            a.operation.is_none() && a.status.target_name.as_deref() == Some("NGC 188")
+        });
+        let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.

@@ -4,6 +4,7 @@ mod align;
 mod app;
 mod catalog;
 mod connect;
+mod dome;
 mod files;
 mod live;
 mod logfile;

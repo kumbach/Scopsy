@@ -1,0 +1,957 @@
+//! The Sky tab: the whole sky as seen when lying on your back, at any time of the night.
+
+use std::f32::consts::TAU;
+
+use chrono::Timelike;
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke,
+};
+use serde_json::{json, Value};
+
+use crate::catalog::{Catalog, Figures, Kind, Shown};
+use crate::night::{self, clock, Night, Track};
+use crate::sky;
+use crate::style::{self, AMBER, DIM};
+use crate::tip::Tip;
+use crate::tonight::{AXIS_TEXT, DARK, DAY, DUSK, GRID, LOW_TEXT};
+
+/// Magnitudes to choose from, and the usual one.
+const FAINTEST: std::ops::RangeInclusive<f64> = 4.0..=14.0;
+const USUAL: f64 = 10.0;
+/// What has no magnitude is shown if it has a name or is large: from this size on, in arc
+/// minutes, with all the others, and only larger ones with fewer of them.
+const LARGE: f64 = 30.0;
+
+fn large(faintest: f64) -> f64 {
+    LARGE * 2_f64.powf((FAINTEST.end() - faintest) / 2.0)
+}
+
+fn bright(o: &Shown, faintest: f64) -> bool {
+    match o.magnitude {
+        Some(m) => m <= faintest,
+        None => o.name.is_some() || o.size.is_some_and(|s| s >= large(faintest)),
+    }
+}
+
+/// The time moves in steps of this.
+const STEP: i64 = 300;
+const LINES: Color32 = Color32::from_rgb(62, 82, 116);
+const NAMES: Color32 = Color32::from_rgb(112, 134, 172);
+const LABELS: usize = 45;
+/// How near the pointer has to be to an object.
+const NEAR: f32 = 12.0;
+
+fn color(kind: Kind) -> Color32 {
+    match kind {
+        Kind::Galaxy => Color32::from_rgb(255, 157, 118),
+        Kind::GalaxyCluster => Color32::from_rgb(214, 120, 150),
+        Kind::OpenCluster => Color32::from_rgb(111, 177, 255),
+        Kind::GlobularCluster => Color32::from_rgb(240, 215, 120),
+        Kind::EmissionNebula => Color32::from_rgb(240, 95, 95),
+        Kind::ReflectionNebula => Color32::from_rgb(130, 160, 240),
+        Kind::PlanetaryNebula => Color32::from_rgb(90, 215, 200),
+        Kind::DarkNebula => Color32::from_rgb(150, 140, 130),
+        Kind::SupernovaRemnant => Color32::from_rgb(200, 130, 235),
+        Kind::Other => Color32::from_gray(200),
+    }
+}
+
+/// The usual signs of star charts, more or less.
+fn draw_sign(p: &egui::Painter, at: Pos2, r: f32, kind: Kind, strength: f32) {
+    let c = color(kind).gamma_multiply(strength);
+    let line = Stroke::new(1.3_f32, c);
+    let square = Rect::from_center_size(at, egui::Vec2::splat(1.8 * r));
+    let cross = |from: f32, to: f32| {
+        for d in [vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0)] {
+            p.line_segment([at + d * from, at + d * to], line);
+        }
+    };
+    match kind {
+        Kind::Galaxy => {
+            let size = vec2(1.25 * r, 0.65 * r);
+            p.add(egui::epaint::EllipseShape { center: at, radius: size, fill: c, stroke: line });
+        }
+        Kind::GalaxyCluster => {
+            for d in [vec2(-0.6, 0.45), vec2(0.6, 0.45), vec2(0.0, -0.6)] {
+                p.circle_filled(at + d * r, 0.42 * r, c);
+            }
+        }
+        Kind::OpenCluster => {
+            for i in 0..6 {
+                let d = egui::Vec2::angled(i as f32 / 6.0 * TAU);
+                p.circle_filled(at + d * r, 0.26 * r, c);
+            }
+        }
+        Kind::GlobularCluster => {
+            p.circle_stroke(at, r, line);
+            cross(0.0, r);
+        }
+        Kind::EmissionNebula => {
+            p.rect(square, 1.0, c.gamma_multiply(0.35), line);
+        }
+        Kind::ReflectionNebula => {
+            p.rect_stroke(square, 1.0, line);
+        }
+        Kind::PlanetaryNebula => {
+            p.circle_stroke(at, 0.6 * r, line);
+            cross(0.6 * r, 1.3 * r);
+        }
+        Kind::DarkNebula => {
+            p.rect_filled(square, 1.0, c.gamma_multiply(0.45));
+        }
+        Kind::SupernovaRemnant => {
+            p.circle_stroke(at, r, line);
+            p.circle_filled(at, 0.3 * r, c);
+        }
+        Kind::Other => {
+            p.circle_filled(at, 0.5 * r, c);
+        }
+    }
+}
+
+/// Where north is up, east is left as when looking up, and the zenith in the middle.
+#[derive(Clone, Copy)]
+struct Dome {
+    center: Pos2,
+    radius: f32,
+}
+
+impl Dome {
+    fn at(self, alt: f64, az: f64) -> Pos2 {
+        let r = self.ring(alt);
+        let (sin, cos) = (az.to_radians().sin() as f32, az.to_radians().cos() as f32);
+        self.center - vec2(sin, cos) * r
+    }
+
+    /// The part of a line that is above the horizon.
+    fn visible(self, a: Pos2, b: Pos2) -> Option<[Pos2; 2]> {
+        let up = |p: Pos2| p.distance(self.center) <= self.radius;
+        let (a, mut low) = match (up(a), up(b)) {
+            (true, true) => return Some([a, b]),
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => return None,
+        };
+        let mut high = a;
+        for _ in 0..12 {
+            let middle = high.lerp(low, 0.5);
+            *(if up(middle) { &mut high } else { &mut low }) = middle;
+        }
+        Some([a, high])
+    }
+
+    /// How far from the middle this altitude is.
+    fn ring(self, alt: f64) -> f32 {
+        (1.0 - alt / 90.0) as f32 * self.radius
+    }
+}
+
+/// `SE` for 135 degrees.
+fn compass(az: f64) -> &'static str {
+    const NAMES: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    NAMES[(az / 45.0).round() as usize % 8]
+}
+
+fn minutes(size: f64) -> String {
+    if size >= 60.0 {
+        format!("{:.1}°", size / 60.0)
+    } else {
+        format!("{size:.1}'")
+    }
+}
+
+/// The best known first: bright ones, and those that have a name.
+fn rank(o: &Shown) -> f64 {
+    let messier = if o.designation.starts_with("M ") { 4.0 } else { 0.0 };
+    let named = if o.name.is_some() { 3.0 } else { 0.0 };
+    o.magnitude.unwrap_or(12.0) - messier - named
+}
+
+/// An object above the horizon, by its place in the list.
+struct Up {
+    object: usize,
+    alt: f64,
+    az: f64,
+}
+
+/// The altitude and azimuth of everything in [`Figures`].
+#[derive(Default)]
+struct Placed {
+    stars: Vec<((f64, f64), f64)>,
+    names: Vec<((f64, f64), String)>,
+    lines: Vec<Vec<(f64, f64)>>,
+}
+
+/// What the rest of the app knows that matters here.
+pub struct Context<'a> {
+    pub catalog: &'a Catalog,
+    pub night: Option<&'a Night>,
+    pub min_altitude: f64,
+    pub now: i64,
+    /// Why the telescope cannot go anywhere now, if so.
+    pub blocked: Option<&'static str>,
+}
+
+/// What the app has to do with an object.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Goto(Shown),
+    Plan(Shown),
+}
+
+pub struct SkyView {
+    hidden: Vec<Kind>,
+    constellations: bool,
+    faintest: f64,
+    /// Chosen by the user. Otherwise it is now, or the start of the darkness by day.
+    time: Option<i64>,
+    /// Read when they are first shown, the best known first.
+    objects: Option<Result<Vec<Shown>, String>>,
+    /// Where they are for the equinox of the night.
+    places: Vec<(f64, f64)>,
+    /// Its place in the list. It stays when it sets or its kind is hidden.
+    selected: Option<usize>,
+    /// The menu is that of an object, not of the empty sky.
+    menu: bool,
+    /// Read together with them.
+    figures: Figures,
+    up: Vec<Up>,
+    placed: Placed,
+    /// The night, site and time that these two are for.
+    up_for: Option<(i64, sky::Site, i64)>,
+}
+
+impl SkyView {
+    pub fn load(v: &Value) -> Self {
+        let hidden = v["hidden"].as_array().into_iter().flatten();
+        let faintest = v["faintest_magnitude"].as_f64().unwrap_or(USUAL);
+        SkyView {
+            hidden: hidden.filter_map(|k| Kind::from_name(k.as_str()?)).collect(),
+            faintest: faintest.clamp(*FAINTEST.start(), *FAINTEST.end()),
+            constellations: v["constellations"] != false,
+            time: None,
+            objects: None,
+            places: Vec::new(),
+            selected: None,
+            menu: false,
+            figures: Figures::default(),
+            up: Vec::new(),
+            placed: Placed::default(),
+            up_for: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn select(&mut self, designation: &str) {
+        let Some(Ok(objects)) = &self.objects else { panic!("not shown yet") };
+        self.selected = objects.iter().position(|o| o.designation == designation);
+        assert!(self.selected.is_some(), "{designation}");
+    }
+
+    /// Only what differs from the usual.
+    pub fn settings(&self) -> Value {
+        let hidden: Vec<_> = self.hidden.iter().map(|k| k.name()).collect();
+        json!({
+            "hidden": Some(hidden).filter(|h| !h.is_empty()),
+            "constellations": (!self.constellations).then_some(false),
+            "faintest_magnitude": Some(self.faintest).filter(|&f| f != USUAL),
+        })
+    }
+
+    /// The time that is shown.
+    fn time(&self, night: &Night, now: i64) -> i64 {
+        let during = |t: &i64| (night.start..=night.end).contains(t);
+        self.time.filter(during).unwrap_or(match during(&now) {
+            true => now.div_euclid(60) * 60,
+            false => night.usable().0,
+        })
+    }
+
+    fn wanted(&self, o: &Shown) -> bool {
+        !self.hidden.contains(&o.kind) && bright(o, self.faintest)
+    }
+
+    fn refresh(&mut self, catalog: &Catalog, night: &Night, t: i64) {
+        let objects = self.objects.get_or_insert_with(|| {
+            let mut all = catalog.bright(*FAINTEST.end(), LARGE)?;
+            let mut f = catalog.figures()?;
+            let places = f.stars.iter_mut().map(|s| &mut s.0);
+            let places = places.chain(f.names.iter_mut().map(|n| &mut n.0));
+            for place in places.chain(f.lines.iter_mut().flatten()) {
+                *place = sky::precess(*place, t as f64);
+            }
+            self.figures = f;
+            all.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
+            self.places = all.iter().map(|o| sky::precess((o.ra, o.dec), t as f64)).collect();
+            Ok(all)
+        });
+        let current = Some((night.noon, night.site, t));
+        if objects.is_err() || self.up_for == current {
+            return;
+        }
+        self.up_for = current;
+        let place = |(object, at): (usize, &(f64, f64))| {
+            let (alt, az) = sky::altaz(*at, night.site, t as f64);
+            (alt > 0.0).then_some(Up { object, alt, az })
+        };
+        self.up = self.places.iter().enumerate().filter_map(place).collect();
+        let place = |at: &(f64, f64)| sky::altaz(*at, night.site, t as f64);
+        let f = &self.figures;
+        self.placed = Placed {
+            stars: f.stars.iter().map(|(at, m)| (place(at), *m)).collect(),
+            names: f.names.iter().map(|(at, name)| (place(at), name.clone())).collect(),
+            lines: f.lines.iter().map(|l| l.iter().map(place).collect()).collect(),
+        };
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, app: &Context, enabled: bool) -> Option<Action> {
+        let &Context { catalog, night, min_altitude, now, .. } = app;
+        let mut action = None;
+        if let Some(n) = night {
+            let t = self.time(n, now);
+            self.refresh(catalog, n, t);
+        }
+        egui::SidePanel::left("sky_filter")
+            .resizable(false)
+            .exact_width(270.0)
+            .frame(egui::Frame::none().fill(style::SIDE_BG).inner_margin(16.0))
+            .show(ctx, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                // From the bottom up: the filter scrolls in what is left.
+                let full = 398.0_f32.min(ui.available_height() * 0.65);
+                let height = if self.selected.is_some() { full } else { 60.0 };
+                egui::TopBottomPanel::bottom("sky_details")
+                    .exact_height(height)
+                    .frame(egui::Frame::none())
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        let buttons = egui::TopBottomPanel::bottom("sky_actions")
+                            .frame(egui::Frame::none())
+                            .show_separator_line(false)
+                            .show_inside(ui, |ui| self.buttons(ui, app));
+                        action = action.take().or(buttons.inner);
+                        self.details_panel(ui, night, min_altitude, now);
+                    });
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    self.filter_panel(ui, night);
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(style::SCREEN_BG).inner_margin(16.0))
+            .show(ctx, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                match (night, &self.objects) {
+                    (None, _) => {
+                        let text = "Connect to the telescope to use its location, or type yours \
+                                    in Plan.";
+                        message(ui, "Where are you observing from?", text);
+                    }
+                    (_, Some(Err(e))) => message(ui, "There is nothing to show", e),
+                    (Some(n), _) => action = action.take().or(self.sky(ui, n, app)),
+                }
+            });
+        action
+    }
+
+    fn filter_panel(&mut self, ui: &mut egui::Ui, night: Option<&Night>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Show").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("None").clicked() {
+                    self.hidden = Kind::ALL.to_vec();
+                }
+                if ui.small_button("All").clicked() {
+                    self.hidden.clear();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        // Those above the horizon, whether their kind is shown or not.
+        let mut counts = [0; Kind::ALL.len()];
+        if let (Some(_), Some(Ok(objects))) = (night, &self.objects) {
+            for o in self.up.iter().map(|u| &objects[u.object]) {
+                counts[o.kind as usize] += usize::from(bright(o, self.faintest));
+            }
+        }
+        for kind in Kind::ALL {
+            ui.horizontal(|ui| {
+                let mut on = !self.hidden.contains(&kind);
+                let (at, _) = ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
+                draw_sign(ui.painter(), at.center(), 6.0, kind, if on { 1.0 } else { 0.4 });
+                if ui.checkbox(&mut on, kind.plural()).changed() {
+                    self.hidden.retain(|k| *k != kind);
+                    if !on {
+                        self.hidden.push(kind);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let count = counts[kind as usize].to_string();
+                    ui.label(RichText::new(count).size(12.0).color(DIM));
+                });
+            });
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.constellations, "Constellations");
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Faintest magnitude").strong());
+        ui.add_space(4.0);
+        ui.add(egui::Slider::new(&mut self.faintest, FAINTEST).step_by(0.5).fixed_decimals(1));
+        let text =
+            "Nebulae often have no magnitude. They are shown if they have a name or are large.";
+        ui.label(RichText::new(text).size(12.0).color(DIM));
+        if let Some(n) = night {
+            ui.add_space(8.0);
+            let site = format!("Seen from {:.3}, {:.3}, as set in Plan", n.site.lat, n.site.lon);
+            ui.label(RichText::new(site).size(12.0).color(DIM));
+        }
+    }
+
+    /// The selected object, and why the telescope cannot go there now.
+    fn target(&self, app: &Context) -> Option<(&Shown, Option<&'static str>)> {
+        let (i, n) = (self.selected?, app.night?);
+        let o = self.objects.as_ref()?.as_ref().ok()?.get(i)?;
+        // Whatever time is shown.
+        let up = sky::altaz(self.places[i], n.site, app.now as f64).0 > 0.0;
+        Some((o, app.blocked.or((!up).then_some("It is below the horizon now"))))
+    }
+
+    fn buttons(&self, ui: &mut egui::Ui, app: &Context) -> Option<Action> {
+        let (o, blocked) = self.target(app)?;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding = vec2(7.0, 5.0);
+            actions(ui, o, blocked)
+        })
+        .inner
+    }
+
+    fn details_panel(&self, ui: &mut egui::Ui, night: Option<&Night>, min_altitude: f64, now: i64) {
+        style::header(ui, "Object Details", |_| {});
+        let objects = self.objects.as_ref().and_then(|o| o.as_ref().ok());
+        let selected = self.selected.and_then(|i| Some((objects?.get(i)?, self.places[i])));
+        let (Some((o, at)), Some(n)) = (selected, night) else {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Click an object in the sky to see it here.").color(DIM));
+            return;
+        };
+        egui::ScrollArea::vertical().id_salt("details").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.add_space(2.0);
+            ui.label(RichText::new(o.title()).size(16.0).strong());
+            let t = self.time(n, now);
+            let (alt, az) = sky::altaz(at, n.site, t as f64);
+            let track = Track::new(n, o.ra, o.dec);
+            let mut rows = vec![("Type", o.kind.name().to_owned())];
+            rows.extend(o.magnitude.map(|m| ("Magnitude", format!("{m:.1}"))));
+            rows.extend(o.size.map(|s| ("Size", minutes(s))));
+            rows.extend([
+                ("RA", sky::format_ra(o.ra)),
+                ("Dec", sky::format_dec(o.dec)),
+                ("Best filter", if o.lp_filter { "LP" } else { "IR-cut" }.into()),
+                (
+                    "Position",
+                    match alt > 0.0 {
+                        true => format!("{alt:.0}° high in the {}", compass(az)),
+                        false => "Below the horizon".into(),
+                    },
+                ),
+                (
+                    "Highest",
+                    match track.best {
+                        (best, when) if best > 0.0 => format!("{best:.0}° at {}", clock(when)),
+                        _ => "Not up while it is dark".into(),
+                    },
+                ),
+            ]);
+            egui::Grid::new("object_details").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                for (label, value) in rows {
+                    ui.label(RichText::new(label).size(13.0).color(DIM));
+                    ui.label(RichText::new(value).size(13.0));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            let above = above(n, &track, min_altitude);
+            ui.label(RichText::new(above).size(12.0).color(DIM));
+            visibility(ui, n, &track, color(o.kind), min_altitude, t);
+        });
+    }
+
+    fn sky(&mut self, ui: &mut egui::Ui, n: &Night, app: &Context) -> Option<Action> {
+        let (min_altitude, now) = (app.min_altitude, app.now);
+        let t = self.time(n, now);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(n.title()).size(22.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(clock(t)).size(22.0).strong());
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            ui.label(n.darkness());
+            ui.label(RichText::new(n.moon_text()).color(AMBER));
+        });
+        ui.add_space(6.0);
+        let space = ui.available_size() - vec2(0.0, 62.0);
+        let (area, r) = ui.allocate_exact_size(space.max(vec2(200.0, 200.0)), Sense::click());
+        let near = self.dome(ui, area, &r, n, min_altitude, t);
+        if r.clicked() {
+            self.selected = near;
+        }
+        if r.secondary_clicked() {
+            self.menu = near.is_some();
+            self.selected = near.or(self.selected);
+        }
+        let mut action = None;
+        if let (true, Some((o, blocked))) = (self.menu, self.target(app)) {
+            r.context_menu(|ui| {
+                action = actions(ui, o, blocked);
+            });
+        }
+        ui.add_space(6.0);
+        self.time_slider(ui, n, now, t);
+        action
+    }
+
+    /// Returns the object at the pointer, by its place in the list.
+    fn dome(
+        &self,
+        ui: &egui::Ui,
+        area: Rect,
+        r: &egui::Response,
+        n: &Night,
+        min_altitude: f64,
+        t: i64,
+    ) -> Option<usize> {
+        let Some(Ok(objects)) = &self.objects else { return None };
+        let dome = Dome { center: area.center(), radius: area.size().min_elem() / 2.0 - 20.0 };
+        let p = ui.painter_at(area);
+        let small = FontId::proportional(12.0);
+        let during = |span: Option<(i64, i64)>| span.is_some_and(|(a, b)| (a..=b).contains(&t));
+        let back = match () {
+            _ if during(n.dark) => DARK,
+            _ if during(n.dusk) => DUSK,
+            _ => DAY,
+        };
+        p.circle_filled(dome.center, dome.radius, back);
+        if min_altitude > 0.0 {
+            // As wide as the part of the sky that is too low.
+            let width = dome.radius - dome.ring(min_altitude);
+            let low = Color32::from_rgba_unmultiplied(90, 48, 32, 90);
+            // The line of a circle is drawn outside of it.
+            p.circle_stroke(dome.center, dome.radius - width, Stroke::new(width, low));
+        }
+        for az in [0.0, 45.0, 90.0, 135.0] {
+            let line = [dome.at(0.0, az), dome.at(0.0, az + 180.0)];
+            p.line_segment(line, Stroke::new(1.0_f32, GRID.gamma_multiply(0.6)));
+        }
+        for alt in [30.0, 60.0] {
+            p.circle_stroke(dome.center, dome.ring(alt), Stroke::new(1.0_f32, GRID));
+        }
+        p.circle_stroke(dome.center, dome.radius, Stroke::new(1.5_f32, Color32::from_gray(138)));
+        let mut taken: Vec<Rect> = Vec::new();
+        for i in 0..8 {
+            let az = i as f64 * 45.0;
+            let at = dome.center + (dome.at(0.0, az) - dome.center) * (1.0 + 11.0 / dome.radius);
+            let main = i % 2 == 0;
+            let font = FontId::proportional(if main { 16.0 } else { 12.0 });
+            taken.push(p.text(at, Align2::CENTER_CENTER, compass(az), font, AXIS_TEXT));
+        }
+
+        if self.constellations {
+            for line in &self.placed.lines {
+                for ends in line.windows(2) {
+                    let [a, b] = [ends[0], ends[1]].map(|(alt, az)| dome.at(alt, az));
+                    if let Some(part) = dome.visible(a, b) {
+                        p.line_segment(part, Stroke::new(1.0_f32, LINES));
+                    }
+                }
+            }
+            for &((alt, az), magnitude) in self.placed.stars.iter().filter(|s| s.0 .0 > 0.0) {
+                let size = (2.6 - 0.42 * magnitude as f32).max(0.7);
+                p.circle_filled(dome.at(alt, az), size, Color32::from_gray(225));
+            }
+        }
+
+        let shown: Vec<(&Up, &Shown, Pos2)> = self
+            .up
+            .iter()
+            .map(|u| (u, &objects[u.object], dome.at(u.alt, u.az)))
+            .filter(|(_, o, _)| self.wanted(o))
+            .collect();
+        let pointer = r.hover_pos();
+        let near = |at: &Pos2| pointer.map(|p| p.distance(*at)).filter(|d| *d < NEAR);
+        // The best known one if several are equally near.
+        let hovered = shown
+            .iter()
+            .filter_map(|s| Some((near(&s.2)?, s)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, s)| s);
+        // The best known last, so that they are on top.
+        for (_, o, at) in shown.iter().rev() {
+            let size = 7.5 - 0.45 * o.magnitude.unwrap_or(10.0).clamp(3.0, 13.0) as f32;
+            let size = size * (dome.radius / 330.0).clamp(0.75, 1.4);
+            draw_sign(&p, *at, size, o.kind, if rank(o) < 6.0 { 1.0 } else { 0.6 });
+        }
+
+        let (moon, moon_az) = (
+            sky::moon_altitude(n.site, t as f64),
+            sky::altaz(sky::moon_position(t as f64), n.site, t as f64).1,
+        );
+        if moon > 0.0 {
+            let at = dome.at(moon, moon_az);
+            p.circle_filled(at, 8.0, AMBER);
+            let text = p.text(at + vec2(11.0, 0.0), Align2::LEFT_CENTER, "Moon", small, AMBER);
+            taken.extend([text, Rect::from_center_size(at, vec2(16.0, 16.0))]);
+        }
+        for alt in [30.0, 60.0] {
+            let at = dome.center + vec2(3.0, dome.ring(alt) - 2.0);
+            let (font, text) = (FontId::proportional(11.0), format!("{alt:.0}°"));
+            taken.push(p.text(at, Align2::LEFT_BOTTOM, text, font, AXIS_TEXT.gamma_multiply(0.7)));
+        }
+        if min_altitude >= 8.0 {
+            let at = dome.center + vec2(3.0, dome.ring(min_altitude) + 1.0);
+            let text = format!("Below {min_altitude:.0}°");
+            let font = FontId::proportional(11.0);
+            taken.push(p.text(at, Align2::LEFT_TOP, text, font, LOW_TEXT));
+        }
+        let free = |taken: &[Rect], rect: Rect| {
+            area.contains_rect(rect)
+                && !taken.iter().any(|other| other.expand(2.0).intersects(rect))
+        };
+        // Not over another label. What is left out has a tooltip.
+        let mut left = LABELS;
+        let mut label = |taken: &mut Vec<Rect>, messier: bool| {
+            let of = |o: &Shown| rank(o) < 7.0 && o.designation.starts_with("M ") == messier;
+            for (_, o, at) in shown.iter().filter(|(_, o, _)| of(o)).take(400) {
+                let font = FontId::proportional(12.0);
+                let text = p.layout_no_wrap(o.designation.clone(), font, color(o.kind));
+                let rect = Rect::from_min_size(*at + vec2(8.0, -text.size().y / 2.0), text.size());
+                if left > 0 && free(taken, rect) {
+                    p.rect_filled(rect.expand(1.0), 2.0, back.gamma_multiply(0.75));
+                    p.galley(rect.min, text, Color32::WHITE);
+                    taken.push(rect);
+                    left -= 1;
+                }
+            }
+        };
+        label(&mut taken, true);
+        let names = self.placed.names.iter().filter(|n| self.constellations && n.0 .0 > 4.0);
+        for ((alt, az), name) in names {
+            let text = p.layout_no_wrap(name.to_uppercase(), FontId::proportional(10.5), NAMES);
+            let middle = Rect::from_center_size(dome.at(*alt, *az), text.size());
+            let places = [0.0, 14.0, -14.0, 28.0, -28.0].map(|y| middle.translate(vec2(0.0, y)));
+            if let Some(rect) = places.into_iter().find(|r| free(&taken, *r)) {
+                p.galley(rect.min, text, NAMES);
+                taken.push(rect);
+            }
+        }
+        label(&mut taken, false);
+
+        if let Some(u) = self.up.iter().find(|u| Some(u.object) == self.selected) {
+            let at = dome.at(u.alt, u.az);
+            p.circle_stroke(at, NEAR - 1.0, Stroke::new(2.0_f32, AMBER));
+        }
+        if let Some((u, o, at)) = hovered.filter(|_| !r.context_menu_opened()) {
+            p.circle_stroke(*at, NEAR, Stroke::new(1.5_f32, Color32::WHITE));
+            r.clone().tip_at_pointer(|ui| {
+                ui.label(RichText::new(o.title()).strong());
+                ui.label(describe(o));
+                let place = format!("Altitude {:.0}°, azimuth {:.0}°", u.alt, u.az);
+                ui.label(format!("{place} ({})", compass(u.az)));
+            });
+        }
+        hovered.map(|(u, ..)| u.object)
+    }
+
+    /// As wide as the night of the chart in Plan, and with its colours.
+    fn time_slider(&mut self, ui: &mut egui::Ui, n: &Night, now: i64, t: i64) {
+        let is_night = (n.start..=n.end).contains(&now);
+        ui.horizontal(|ui| {
+            let width = ui.available_width() - 64.0;
+            let (all, r) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click_and_drag());
+            let bar = Rect::from_min_max(
+                all.min + vec2(18.0, 6.0),
+                pos2(all.right() - 18.0, all.top() + 26.0),
+            );
+            let length = (n.end - n.start) as f32;
+            let x_at = |t: i64| bar.left() + (t - n.start) as f32 / length * bar.width();
+            let p = ui.painter();
+            p.rect_filled(bar, 0.0, DAY);
+            for (span, color) in [(n.dusk, DUSK), (n.dark, DARK)] {
+                if let Some((a, b)) = span {
+                    let part = Rect::from_x_y_ranges(x_at(a)..=x_at(b), bar.y_range());
+                    p.rect_filled(part.intersect(bar), 0.0, color);
+                }
+            }
+            p.rect_stroke(bar, 0.0, Stroke::new(1.0_f32, GRID));
+            let step = if n.end - n.start > 12 * 3600 { 2 } else { 1 };
+            for hour in (n.start..=n.end).step_by(3600) {
+                p.vline(x_at(hour), bar.y_range(), Stroke::new(1.0_f32, GRID));
+                if night::local(hour).hour().is_multiple_of(step) {
+                    let at = pos2(x_at(hour), bar.bottom() + 4.0);
+                    let font = FontId::proportional(12.0);
+                    p.text(at, Align2::CENTER_TOP, clock(hour), font, AXIS_TEXT);
+                }
+            }
+            if is_night {
+                p.vline(x_at(now), bar.y_range(), Stroke::new(1.5_f32, AMBER));
+            }
+            let handle = Rect::from_center_size(pos2(x_at(t), bar.center().y), vec2(10.0, 28.0));
+            let color = if r.hovered() || r.dragged() { Color32::WHITE } else { AXIS_TEXT };
+            p.rect(handle, 3.0, color, Stroke::new(1.0_f32, Color32::BLACK));
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if let Some(at) = r.interact_pointer_pos().filter(|_| r.clicked() || r.dragged()) {
+                let part = ((at.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                let seconds = (part * length) as i64;
+                self.time = Some(n.start + (seconds + STEP / 2) / STEP * STEP);
+            }
+            let b = egui::Button::new("Now").min_size(vec2(50.0, 28.0));
+            let b = ui.add_enabled(is_night && self.time.is_some(), b);
+            if b.tip("Follow the time").clicked() {
+                self.time = None;
+            }
+        });
+    }
+}
+
+/// The same in the menu of an object and below its details.
+fn actions(ui: &mut egui::Ui, o: &Shown, blocked: Option<&str>) -> Option<Action> {
+    let mut action = None;
+    if ui.button("View on Web...").clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(pictures(&o.designation)));
+        ui.close_menu();
+    }
+    let go = ui.add_enabled(blocked.is_none(), egui::Button::new("Goto"));
+    if go.disabled_tip(blocked.unwrap_or_default()).clicked() {
+        action = Some(Action::Goto(o.clone()));
+        ui.close_menu();
+    }
+    if ui.button("Add to Plan").clicked() {
+        action = Some(Action::Plan(o.clone()));
+        ui.close_menu();
+    }
+    action
+}
+
+/// When it is higher than the minimum altitude, such as `Above 20°: 18:00 to 02:30`.
+fn above(n: &Night, track: &Track, min_altitude: f64) -> String {
+    let last = track.altitudes.len() - 1;
+    let when = |i: usize| clock(n.start + i as i64 * night::STEP);
+    let mut spans = Vec::new();
+    let mut from = None;
+    for (i, &alt) in track.altitudes.iter().enumerate() {
+        let high = alt >= min_altitude;
+        if high && from.is_none() {
+            from = Some(i);
+        }
+        if let (Some(a), true) = (from, !high || i == last) {
+            spans.push((a, i));
+            from = None;
+        }
+    }
+    let times = match spans[..] {
+        [] => "never this night".into(),
+        [(0, b)] if b == last => "all night".into(),
+        _ => {
+            let span = |(a, b): &(usize, usize)| format!("{} to {}", when(*a), when(*b));
+            spans.iter().map(span).collect::<Vec<_>>().join(", ")
+        }
+    };
+    format!("Above {min_altitude:.0}°: {times}")
+}
+
+/// The altitude through the night, as on the chart of Plan. The line is the time shown.
+fn visibility(ui: &mut egui::Ui, n: &Night, track: &Track, color: Color32, min: f64, t: i64) {
+    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), 112.0), Sense::hover());
+    let plot =
+        Rect::from_min_max(all.min + vec2(24.0, 5.0), pos2(all.right() - 4.0, all.bottom() - 17.0));
+    let length = (n.end - n.start) as f32;
+    let x_at = |t: i64| plot.left() + (t - n.start) as f32 / length * plot.width();
+    let y_at = |alt: f64| plot.bottom() - (alt / 90.0) as f32 * plot.height();
+    let p = ui.painter();
+    let inside = p.with_clip_rect(plot.intersect(ui.clip_rect()));
+    inside.rect_filled(plot, 0.0, DAY);
+    for (span, color) in [(n.dusk, DUSK), (n.dark, DARK)] {
+        if let Some((a, b)) = span {
+            let part = Rect::from_x_y_ranges(x_at(a)..=x_at(b), plot.y_range());
+            inside.rect_filled(part, 0.0, color);
+        }
+    }
+    let low = Color32::from_rgba_unmultiplied(90, 48, 32, 90);
+    inside.rect_filled(plot.with_min_y(y_at(min)), 0.0, low);
+    let font = FontId::proportional(10.5);
+    for alt in [0.0, 30.0, 60.0, 90.0] {
+        p.hline(plot.x_range(), y_at(alt), Stroke::new(1.0_f32, GRID));
+        let at = pos2(plot.left() - 4.0, y_at(alt));
+        p.text(at, Align2::RIGHT_CENTER, format!("{alt:.0}°"), font.clone(), AXIS_TEXT);
+    }
+    for hour in (n.start..=n.end).step_by(3600) {
+        let x = x_at(hour);
+        let room = x > plot.left() + 12.0 && x < plot.right() - 10.0;
+        if night::local(hour).hour().is_multiple_of(3) && room {
+            let at = pos2(x, plot.bottom() + 3.0);
+            p.text(at, Align2::CENTER_TOP, clock(hour), font.clone(), AXIS_TEXT);
+        }
+    }
+    let line = |altitudes: &[f64]| -> Vec<Pos2> {
+        let at = |(i, &alt): (usize, &f64)| pos2(x_at(n.start + i as i64 * night::STEP), y_at(alt));
+        altitudes.iter().enumerate().map(at).collect()
+    };
+    let moon = Stroke::new(1.0_f32, AMBER.gamma_multiply(0.7));
+    inside.extend(egui::Shape::dashed_line(&line(&n.moon), moon, 3.0, 4.0));
+    inside.add(egui::Shape::line(line(&track.altitudes), Stroke::new(2.0_f32, color)));
+    inside.vline(x_at(t), plot.y_range(), Stroke::new(1.0_f32, Color32::from_gray(225)));
+}
+
+/// Pictures of an object by others.
+fn pictures(designation: &str) -> String {
+    let mut url = String::from("https://www.astroimg.com/search?q=");
+    for b in designation.bytes() {
+        match b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            true => url.push(b as char),
+            false => url += &format!("%{b:02X}"),
+        }
+    }
+    url + "&type=image"
+}
+
+/// Kind, magnitude and size, as far as they are known.
+fn describe(o: &Shown) -> String {
+    let magnitude = o.magnitude.map(|m| format!("magnitude {m:.1}"));
+    let size = o.size.map(|s| format!("{} large", minutes(s)));
+    let parts = [Some(o.kind.name().to_owned()), magnitude, size];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+fn message(ui: &mut egui::Ui, title: &str, text: &str) {
+    ui.add_space(80.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(title).size(22.0).strong());
+        ui.label(RichText::new(text).color(DIM));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::tests::catalog;
+    use crate::sky::Site;
+
+    /// 23 December 2026, 53.5 N, 113.5 W, noon there (19:00 UT).
+    const NOON: i64 = 1_798_052_400;
+    const SITE: Site = Site { lat: 53.5, lon: -113.5 };
+
+    fn names(s: &SkyView) -> Vec<&str> {
+        let Some(Ok(objects)) = &s.objects else { panic!() };
+        let of = |u: &Up| &objects[u.object];
+        s.up.iter().map(of).filter(|o| s.wanted(o)).map(|o| o.designation.as_str()).collect()
+    }
+
+    #[test]
+    fn has_what_is_up_at_the_time() {
+        let night = Night::new(NOON, SITE);
+        let mut s = SkyView::load(&Value::Null);
+        let evening = NOON + 7 * 3600;
+        s.refresh(&catalog(), &night, evening);
+        let up = names(&s);
+        assert!(up.contains(&"M 31") && up.contains(&"M 45") && !up.contains(&"M 104"));
+        assert!(up.contains(&"M 57") && !up.contains(&"NGC 5139"), "never up in the north");
+        assert!(s.up.iter().all(|u| u.alt > 0.0));
+        // Orion is in the east, and the Big Dipper low in the north.
+        let of = |s: &SkyView, name: &str| s.placed.names.iter().find(|n| n.1 == name).unwrap().0;
+        let (orion, bear) = (of(&s, "Orion"), of(&s, "Ursa Major"));
+        assert!(orion.0 > 0.0 && (75.0..135.0).contains(&orion.1), "{orion:?}");
+        assert!(bear.0 > 5.0 && !(60.0..300.0).contains(&bear.1), "{bear:?}");
+        s.refresh(&catalog(), &night, NOON + 18 * 3600);
+        let up = names(&s);
+        assert!(up.contains(&"M 104") && !up.contains(&"M 42"), "the sky has turned");
+        s.hidden.push(Kind::Galaxy);
+        assert!(!names(&s).contains(&"M 104") && names(&s).contains(&"M 13"));
+        s.faintest = 5.0;
+        assert!(!names(&s).contains(&"M 13"));
+        // From the south it is another sky.
+        s.faintest = USUAL;
+        let night = Night::new(NOON, Site { lat: -33.9, lon: -113.5 });
+        s.refresh(&catalog(), &night, NOON + 16 * 3600);
+        assert!(names(&s).contains(&"NGC 5139") && !names(&s).contains(&"M 82"));
+    }
+
+    #[test]
+    fn the_dome_is_as_seen_from_below() {
+        let d = Dome { center: pos2(100.0, 100.0), radius: 90.0 };
+        for (alt, az, x, y) in [
+            (90.0, 123.0, 100.0, 100.0),
+            (0.0, 0.0, 100.0, 10.0),
+            (0.0, 90.0, 10.0, 100.0),
+            (45.0, 180.0, 100.0, 145.0),
+            (30.0, 270.0, 160.0, 100.0),
+        ] {
+            assert!(d.at(alt, az).distance(pos2(x, y)) < 0.01, "{alt} {az}");
+        }
+        // A line ends at the horizon.
+        let (up, down) = (pos2(100.0, 100.0), pos2(100.0, 250.0));
+        let cut = pos2(100.0, 190.0);
+        for part in [d.visible(up, down).unwrap(), d.visible(down, up).unwrap()] {
+            assert!(part[0] == up && part[1].distance(cut) < 0.1, "{part:?}");
+        }
+        assert!(d.visible(down, down).is_none() && d.visible(up, up) == Some([up, up]));
+        assert_eq!((compass(134.0), compass(359.0)), ("SE", "N"));
+    }
+
+    #[test]
+    fn tells_when_an_object_is_high_enough() {
+        let night = Night::new(NOON, SITE);
+        let of = |ra: f64, dec: f64| above(&night, &Track::new(&night, ra, dec), 20.0);
+        assert_eq!(of(2.5, 89.0), "Above 20°: all night");
+        assert_eq!(of(13.4, -47.5), "Above 20°: never this night");
+        let orion = of(5.588, -5.39);
+        assert!(orion.starts_with("Above 20°: ") && orion.matches(" to ").count() == 1, "{orion}");
+        // Low in the middle of the night, so there are two parts.
+        assert_eq!(of(18.5, 45.0).matches(" to ").count(), 2, "{}", of(18.5, 45.0));
+    }
+
+    #[test]
+    fn the_address_has_the_designation() {
+        let url = pictures("M 42");
+        assert_eq!(url, "https://www.astroimg.com/search?q=M%2042&type=image");
+        assert!(pictures("PN G1+2&x").contains("q=PN%20G1%2B2%26x&type"));
+    }
+
+    #[test]
+    fn shows_the_present_until_a_time_is_chosen() {
+        let night = Night::new(NOON, SITE);
+        let mut s = SkyView::load(&Value::Null);
+        let midnight = NOON + 12 * 3600;
+        assert_eq!(s.time(&night, midnight + 30), midnight);
+        assert_eq!(s.time(&night, NOON), night.usable().0, "by day the coming darkness");
+        s.time = Some(midnight + 3600);
+        assert_eq!(s.time(&night, midnight), midnight + 3600);
+        let next = Night::new(NOON + 86_400, SITE);
+        assert_eq!(s.time(&next, midnight + 86_400), midnight + 86_400, "not of another night");
+    }
+
+    #[test]
+    fn keeps_the_filter() {
+        assert_eq!(
+            crate::settings::tidy(json!({"sky": SkyView::load(&Value::Null).settings()})),
+            json!({})
+        );
+        let saved = json!({"hidden": ["Dark nebula", "Other"], "constellations": false,
+                           "faintest_magnitude": 8.5});
+        assert_eq!(SkyView::load(&saved).settings(), saved);
+        let odd = json!({"hidden": ["Comet", 3], "faintest_magnitude": 99});
+        assert_eq!(SkyView::load(&odd).settings()["faintest_magnitude"], 14.0);
+    }
+}

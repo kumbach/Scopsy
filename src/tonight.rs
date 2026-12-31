@@ -7,7 +7,7 @@ use seestar::plan::Plan;
 use serde_json::{json, Value};
 
 use crate::app::EXPOSURES;
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Shown};
 use crate::night::{self, clock, duration, Block, Grip, Night, Target, Track};
 use crate::search::{self, Search};
 use crate::sky::{self, Site};
@@ -25,12 +25,12 @@ const COLORS: [Color32; 8] = [
     Color32::from_rgb(229, 154, 200),
     Color32::from_rgb(200, 180, 140),
 ];
-const DAY: Color32 = Color32::from_rgb(52, 55, 61);
-const DUSK: Color32 = Color32::from_rgb(35, 38, 44);
-const DARK: Color32 = Color32::from_rgb(18, 20, 25);
-const GRID: Color32 = Color32::from_rgb(74, 78, 87);
-const AXIS_TEXT: Color32 = Color32::from_gray(196);
-const LOW_TEXT: Color32 = Color32::from_rgb(219, 167, 143);
+pub const DAY: Color32 = Color32::from_rgb(52, 55, 61);
+pub const DUSK: Color32 = Color32::from_rgb(35, 38, 44);
+pub const DARK: Color32 = Color32::from_rgb(18, 20, 25);
+pub const GRID: Color32 = Color32::from_rgb(74, 78, 87);
+pub const AXIS_TEXT: Color32 = Color32::from_gray(196);
+pub const LOW_TEXT: Color32 = Color32::from_rgb(219, 167, 143);
 const SELECTED: Color32 = Color32::from_rgb(29, 71, 120);
 /// Closer to the Moon than this is worth a warning, and a stronger one.
 const MOON_CLOSE_DEG: f64 = 30.0;
@@ -672,6 +672,34 @@ impl Tonight {
         let _ = self.write_targets(); // a problem is reported by the next save
     }
 
+    /// Add an object to the list, unless it is there, and to the current plan. Says what
+    /// came of it.
+    pub fn plan_object(&mut self, o: &Shown, now: i64) -> Result<String, String> {
+        let name = &o.designation;
+        let known = self.targets.iter().position(|t| has_designation(&t.name, name));
+        let i = known.unwrap_or_else(|| {
+            self.add(o.title().replacen(" - ", " ", 1), o.ra, o.dec, o.lp_filter);
+            self.targets.len() - 1
+        });
+        self.selected = Some(i);
+        self.reveal = true;
+        self.refresh(now);
+        if let Some(b) = self.blocks.iter().find(|b| b.target == i) {
+            return Ok(format!("{name} is already in the plan, from {}", clock(b.start)));
+        }
+        let fitted = self.night.as_ref().and_then(|n| {
+            night::fit(&mut self.blocks, i, &self.tracks[i], self.min_altitude, now, n)
+        });
+        match fitted {
+            Some(b) => Ok(format!("{name} is in the plan, {} to {}", clock(b.start), clock(b.end))),
+            None => Err(format!(
+                "{name} is in My targets, but the plan has no free time while it is dark and above \
+                 {:.0}°. Drag it onto the chart in Plan",
+                self.min_altitude
+            )),
+        }
+    }
+
     fn remove(&mut self, i: usize) {
         self.targets.remove(i);
         self.blocks.retain(|b| b.target != i);
@@ -707,6 +735,12 @@ impl Tonight {
                 self.tracks.push(Track::new(n, t.ra, t.dec));
             }
         }
+    }
+
+    /// The night of the chart, if the site is known.
+    pub fn night(&mut self, now: i64) -> Option<&Night> {
+        self.refresh(now);
+        self.night.as_ref()
     }
 
     fn start(&self, now: i64, plan_options: bool) -> Action {

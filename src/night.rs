@@ -244,6 +244,34 @@ pub fn place(blocks: &mut Vec<Block>, target: usize, t: i64, night: &Night) -> b
     true
 }
 
+/// Schedule a target in free time from `from` on, while it is dark and the target is at
+/// least `min_altitude` high: where it is highest, for an hour if there is room.
+pub fn fit(
+    blocks: &mut Vec<Block>,
+    target: usize,
+    track: &Track,
+    min_altitude: f64,
+    from: i64,
+    night: &Night,
+) -> Option<Block> {
+    let (dark, end) = night.usable();
+    let from = (from.max(dark) + SNAP - 1).div_euclid(SNAP) * SNAP;
+    for length in [HOUR, HOUR / 2, MIN_BLOCK] {
+        let best = (from..=end - length)
+            .step_by(SNAP as usize)
+            .map(|start| Block { target, start, end: start + length })
+            .filter(|new| blocks.iter().all(|b| b.end <= new.start || new.end <= b.start))
+            .map(|new| (track.range(&new).0, new))
+            .filter(|(lowest, _)| *lowest >= min_altitude)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, new)) = best {
+            blocks.insert(blocks.partition_point(|b| b.end <= new.start), new);
+            return Some(new);
+        }
+    }
+    None
+}
+
 /// Is this edge shared with the neighbouring block?
 pub fn touches(blocks: &[Block], i: usize, grip: Grip) -> bool {
     match grip {
@@ -325,6 +353,28 @@ pub mod tests {
     use super::*;
 
     pub const SITE: Site = Site { lat: 53.5, lon: -113.5 };
+
+    #[test]
+    fn fits_a_target_into_free_time() {
+        let n = night();
+        let track = Track::new(&n, 5.588, -5.39); // the Orion Nebula
+        let free = |blocks: &mut Vec<Block>, from| fit(blocks, 7, &track, 20.0, from, &n);
+        let mut blocks = Vec::new();
+        let first = free(&mut blocks, n.start).unwrap();
+        assert_eq!((first.target, first.end - first.start), (7, HOUR));
+        assert!((track.best.1 - (first.start + first.end) / 2).abs() <= SNAP, "at its highest");
+        // Others go beside it, never over it, and stay high enough.
+        while let Some(b) = free(&mut blocks, n.start) {
+            assert!(track.range(&b).0 >= 20.0);
+        }
+        assert!(blocks.len() > 3 && blocks.windows(2).all(|w| w[0].end <= w[1].start));
+        // Not in the past.
+        let late = first.end + 600;
+        assert!(free(&mut Vec::new(), late).unwrap().start >= late);
+        assert!(free(&mut Vec::new(), n.end).is_none());
+        let south = Track::new(&n, 13.4, -47.5);
+        assert!(fit(&mut Vec::new(), 0, &south, 20.0, n.start, &n).is_none(), "never up");
+    }
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
         Local.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp()

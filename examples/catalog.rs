@@ -1,18 +1,22 @@
 //! Makes `catalog.sqlite` from the deep-sky catalogue of Stellarium
 //! (GPL-2.0-or-later). Download `catalog.txt` and `names.dat` from
-//! https://github.com/Stellarium/stellarium/tree/master/nebulae/default, then:
+//! https://github.com/Stellarium/stellarium/tree/master/nebulae/default, and
+//! `constellations.json`, `constellations.lines.json` and `stars.6.json` from
+//! https://github.com/ofrohn/d3-celestial/tree/master/data (BSD), then:
 //!
-//! cargo run --release --example catalog -- <folder with both files> catalog.sqlite
+//! cargo run --release --example catalog -- <folder with the files> catalog.sqlite
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
 
 use rusqlite::{params, Connection};
+use serde_json::Value;
 
 #[path = "../src/catalog.rs"]
 #[allow(dead_code)]
 mod catalog;
+use catalog::Kind;
 
 /// Column of `catalog.txt` (from 1), how designations begin, and the prefix in
 /// `names.dat`. The best known first.
@@ -73,6 +77,40 @@ fn emits(field: &dyn Fn(usize) -> Option<&'static str>) -> Option<bool> {
     })
 }
 
+/// What it is, from the type or else from the catalogues that have it.
+fn kind(field: &dyn Fn(usize) -> Option<&'static str>, emits: Option<bool>) -> Kind {
+    let any = |columns: &[usize]| columns.iter().any(|&c| field(c).is_some());
+    match field(6).unwrap_or_default() {
+        // The Pleiades, "cluster with nebulosity".
+        _ if field(19) == Some("45") => Kind::OpenCluster,
+        "G" | "Gx" | "AGx" | "GiG" | "rG" | "RG" | "PoG" | "IG" | "IG2" | "IG3" | "CGb" | "Sy*"
+        | "QSO" | "Q?" | "Bla" | "BLL" => Kind::Galaxy,
+        "ClG" | "CGG" | "SCG" | "MGr" => Kind::GalaxyCluster,
+        "OC" | "OpC" | "CL" | "Cl" | "SA" | "SC" => Kind::OpenCluster,
+        "GC" | "GxCL" => Kind::GlobularCluster,
+        "PN" | "PN?" | "PNB" | "PPN" | "pA*" | "pA?" => Kind::PlanetaryNebula,
+        "SNR" | "SNRG" | "SR?" | "s?r" | "sr*" => Kind::SupernovaRemnant,
+        "DN" | "DNe" | "MoC" | "PoC" => Kind::DarkNebula,
+        "RN" | "RNe" => Kind::ReflectionNebula,
+        "HII" | "EN" | "EmO" | "SFR" | "bub" | "ISM" => Kind::EmissionNebula,
+        "C+N" | "NB" | "BN" | "GNe" if emits == Some(false) => Kind::ReflectionNebula,
+        "C+N" | "NB" | "BN" | "GNe" => Kind::EmissionNebula,
+        _ if any(&[34, 35]) => Kind::PlanetaryNebula,
+        _ if any(&[36]) => Kind::SupernovaRemnant,
+        _ if any(&[22, 24, 41]) => Kind::EmissionNebula,
+        _ if any(&[21, 25]) => Kind::DarkNebula,
+        _ if any(&[27, 28, 42, 43, 44, 45]) => Kind::OpenCluster,
+        _ => Kind::Other,
+    }
+}
+
+/// Visual, or else blue. 99 and 0 mean that it is not known, and the dark nebulae have
+/// their opacity there.
+fn magnitude(field: &dyn Fn(usize) -> Option<&'static str>, kind: Kind) -> Option<f64> {
+    let known = |column| field(column)?.parse().ok().filter(|m| *m != 0.0 && *m < 99.0);
+    known(5).or_else(|| known(4)).filter(|_| kind != Kind::DarkNebula)
+}
+
 struct Object {
     /// Place of the catalogue in the list above, and the number in it.
     order: (usize, u64),
@@ -81,12 +119,76 @@ struct Object {
     ra_hours: f64,
     dec: f64,
     emits: Option<bool>,
+    kind: Kind,
+    magnitude: Option<f64>,
+    size: Option<f64>,
+}
+
+/// Only the stars that show the figures.
+const FAINTEST_STAR: f64 = 5.0;
+
+/// The constellations, their lines, and the bright stars. Returns how many there are.
+fn add_figures(
+    db: &Connection,
+    read: &dyn Fn(&str) -> std::io::Result<String>,
+) -> Result<[usize; 3], Box<dyn Error>> {
+    db.execute_batch(
+        "CREATE TABLE stars (ra_hours REAL NOT NULL, dec_degrees REAL NOT NULL, magnitude REAL NOT NULL);
+         -- With the place for the name.
+         CREATE TABLE constellations (name TEXT NOT NULL, ra_hours REAL NOT NULL, dec_degrees REAL NOT NULL);
+         -- The points of a line belong together.
+         CREATE TABLE constellation_lines (
+             line INTEGER NOT NULL, point INTEGER NOT NULL,
+             ra_hours REAL NOT NULL, dec_degrees REAL NOT NULL, PRIMARY KEY (line, point)
+         ) WITHOUT ROWID;",
+    )?;
+    let features = |name: &str| -> Result<Vec<Value>, Box<dyn Error>> {
+        let mut file: Value = serde_json::from_str(&read(name)?)?;
+        match file["features"].take() {
+            Value::Array(all) => Ok(all),
+            _ => Err(format!("{name} has no features").into()),
+        }
+    };
+    let place = |v: &Value| -> Result<(f64, f64), Box<dyn Error>> {
+        let (Some(ra), Some(dec)) = (v[0].as_f64(), v[1].as_f64()) else {
+            return Err(format!("not a place in the sky: {v}").into());
+        };
+        Ok(((ra / 15.0).rem_euclid(24.0), dec))
+    };
+    let mut counts = [0; 3];
+    for star in features("stars.6.json")? {
+        let magnitude = star["properties"]["mag"].as_f64().ok_or("a star without magnitude")?;
+        if magnitude <= FAINTEST_STAR {
+            let (ra, dec) = place(&star["geometry"]["coordinates"])?;
+            db.execute("INSERT INTO stars VALUES (?1, ?2, ?3)", params![ra, dec, magnitude])?;
+            counts[0] += 1;
+        }
+    }
+    for c in features("constellations.json")? {
+        let name = c["properties"]["name"].as_str().ok_or("a constellation without name")?;
+        let (ra, dec) = place(&c["geometry"]["coordinates"])?;
+        db.execute("INSERT INTO constellations VALUES (?1, ?2, ?3)", params![name, ra, dec])?;
+        counts[1] += 1;
+    }
+    for c in features("constellations.lines.json")? {
+        for line in c["geometry"]["coordinates"].as_array().ok_or("a figure without lines")? {
+            for (i, point) in line.as_array().ok_or("a line without points")?.iter().enumerate() {
+                let (ra, dec) = place(point)?;
+                db.execute(
+                    "INSERT INTO constellation_lines VALUES (?1, ?2, ?3, ?4)",
+                    params![counts[2] as i64, i as i64, ra, dec],
+                )?;
+            }
+            counts[2] += 1;
+        }
+    }
+    Ok(counts)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [folder, output] = &args[..] else {
-        return Err("needs the folder with catalog.txt and names.dat, and the file to make".into());
+        return Err("needs the folder with the downloaded files, and the file to make".into());
     };
     let read = |name: &str| std::fs::read_to_string(Path::new(folder).join(name));
 
@@ -111,6 +213,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err(format!("catalog.txt: {line}").into());
         }
         let field = |column: usize| Some(fields[column - 1]).filter(|v| !v.is_empty() && *v != "0");
+        let kind = kind(&field, emits(&field));
         let mut o = Object {
             order: (CATALOGUES.len(), fields[0].parse()?),
             designations: Vec::new(),
@@ -119,6 +222,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             ra_hours: (fields[1].parse::<f64>()? / 15.0).rem_euclid(24.0),
             dec: fields[2].parse()?,
             emits: emits(&field),
+            kind,
+            magnitude: magnitude(&field, kind),
+            size: field(8).and_then(|s| s.parse().ok()).filter(|s| *s > 0.0),
         };
         let mut add_names = |prefix: &str, id: &str, to: &mut Vec<String>| {
             for name in names.get(&(prefix.to_owned(), id.to_owned())).into_iter().flatten() {
@@ -172,7 +278,10 @@ fn main() -> Result<(), Box<dyn Error>> {
              name TEXT,
              ra_hours REAL NOT NULL,
              dec_degrees REAL NOT NULL,
-             best_filter TEXT NOT NULL CHECK (best_filter IN ('IR-cut', 'LP'))
+             best_filter TEXT NOT NULL CHECK (best_filter IN ('IR-cut', 'LP')),
+             kind TEXT NOT NULL,
+             magnitude REAL,
+             size_arcmin REAL
          );
          -- To search by. An object can have many of both.
          CREATE TABLE designations (
@@ -186,14 +295,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let all = db.transaction()?;
     {
-        let mut object = all.prepare("INSERT INTO objects VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+        let mut object =
+            all.prepare("INSERT INTO objects VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
         let mut designation =
             all.prepare("INSERT OR IGNORE INTO designations VALUES (?1, ?2, ?3)")?;
         let mut name = all.prepare("INSERT OR IGNORE INTO names VALUES (?1, ?2, ?3)")?;
         for (id, o) in (1_i64..).zip(&objects) {
             let first = &o.designations[0];
             let filter = if o.emits == Some(true) { "LP" } else { "IR-cut" };
-            object.execute(params![id, first, o.names.first(), o.ra_hours, o.dec, filter])?;
+            let (common, kind) = (o.names.first(), o.kind.name());
+            object.execute(params![
+                id,
+                first,
+                common,
+                o.ra_hours,
+                o.dec,
+                filter,
+                kind,
+                o.magnitude,
+                o.size
+            ])?;
             for d in &o.designations {
                 designation.execute(params![catalog::key(d), id, d])?;
             }
@@ -204,10 +325,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    let [stars, constellations, lines] = add_figures(&all, &read)?;
     all.commit()?;
     db.execute_batch("VACUUM")?;
     let lp = objects.iter().filter(|o| o.emits == Some(true)).count();
     let total: usize = names.values().map(Vec::len).sum();
     println!("{} objects, {lp} of them best with LP; {used} of {total} names used", objects.len());
+    println!("{stars} stars, {constellations} constellations with {lines} lines");
     Ok(())
 }
