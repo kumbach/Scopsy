@@ -938,6 +938,8 @@ impl SkyView {
         }
         if let (true, Some((o, blocked))) = (self.menu, self.target(app)) {
             r.context_menu(|ui| {
+                ui.label(RichText::new(&o.designation).strong());
+                ui.separator();
                 let at = self.chosen_time(n, now);
                 action = action.take().or(actions(ui, o, blocked, at, &self.web_view));
             });

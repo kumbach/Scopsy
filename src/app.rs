@@ -3476,6 +3476,24 @@ mod tests {
         assert_eq!(count(&mut b, "Add to Plan"), 1);
         right_click(&mut b, label);
         assert_eq!(["View on Web...", "Goto", "Add to Plan"].map(|t| count(&mut b, t)), [2; 3]);
+        // The title of the menu, above its first button.
+        let shapes = b.frame(vec![]).shapes;
+        let places = |text: &str| -> Vec<Rect> {
+            let found = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(text) => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            });
+            found.collect()
+        };
+        let titled = places("View on Web...").iter().any(|button| {
+            places("M ").iter().any(|t| {
+                (t.left() - button.left()).abs() < 12.0
+                    && (5.0..40.0).contains(&(button.top() - t.bottom()))
+            })
+        });
+        assert!(titled);
         assert!(b.app.tonight.targets.is_empty());
         b.click("Add to Plan");
         assert_eq!((b.app.tonight.targets.len(), count(&mut b, "Add to Plan")), (1, 1));
