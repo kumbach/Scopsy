@@ -20,7 +20,7 @@ use crate::align::{self, Alignment};
 use crate::align_dialog::{self, Page};
 use crate::catalog::{self, Catalog};
 use crate::connect::{Action, ConnectDialog};
-use crate::dome::{self, SkyView, WEB_VIEW};
+use crate::dome::{self, LastScope, SkyView, WEB_VIEW};
 use crate::exe_dir_file;
 use crate::files::{self, Files};
 use crate::live::{lock, Latest, Live, Picture, Shared};
@@ -157,6 +157,8 @@ pub struct App {
     host: String,
     /// Serial number of the telescope last connected to.
     serial: Option<String>,
+    /// The telescope that was connected last. Its frame is also there without it.
+    last_scope: LastScope,
     /// Connect to that telescope when the app starts.
     auto_connect: bool,
     found: Option<Vec<Discovered>>,
@@ -293,6 +295,7 @@ impl App {
             operations: 0,
             host: text(&saved["telescope"]["address"]).unwrap_or_default(),
             serial: text(&saved["telescope"]["serial"]),
+            last_scope: LastScope::load(&saved["telescope"]),
             auto_connect: saved["telescope"]["connect_at_start"] == true,
             found: None,
             searching: false,
@@ -1983,6 +1986,9 @@ impl App {
                 "address": Some(&self.host).filter(|h| !h.is_empty()),
                 "connect_at_start": self.auto_connect,
                 "serial": self.serial,
+                "model": self.last_scope.device.model,
+                "focal_length": self.last_scope.device.focal_length_mm,
+                "eq_mode": self.last_scope.eq_mode,
             },
             "theme": self.view.name(),
             "window": window,
@@ -2011,6 +2017,7 @@ impl App {
 
     /// Collect the measurements, whichever screen is shown.
     fn track(&mut self) {
+        self.last_scope.see(&self.status);
         let stacking = self.stacking();
         let now = chrono::Utc::now().timestamp();
         let new = stacking && self.stacks.see(now, &self.status, self.filter());
@@ -2629,7 +2636,10 @@ impl App {
         // The plan can change while the night is drawn.
         let night = self.tonight.night(now).cloned();
         let night = night.as_ref();
-        let context = dome::Context { catalog: &self.catalog, night, min_altitude, now, blocked };
+        let scope = self.last_scope.scope();
+        let scope = scope.as_ref();
+        let context =
+            dome::Context { catalog: &self.catalog, night, min_altitude, now, scope, blocked };
         match self.sky.show(ctx, &context, &mut self.tonight, enabled) {
             Some(dome::Action::Goto(o)) => {
                 self.close_dialogs();
@@ -4432,6 +4442,96 @@ mod tests {
         b.click("Default");
         b.click("Save");
         assert!(b.app.settings()["sky"].is_null());
+    }
+
+    #[test]
+    fn a_double_click_on_the_plan_brings_the_object_into_view() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.tonight = Tonight::load(&json!({"lat": "53.5", "lon": "-113.5"}), None);
+        // It never sets there.
+        b.app.tonight.add("M 81".into(), 9.926, 69.07, false);
+        let (start, _) = b.app.tonight.night(chrono::Utc::now().timestamp()).unwrap().usable();
+        let block = crate::night::Block { target: 0, start: start + 3600, end: start + 10_800 };
+        b.app.tonight.blocks.push(block);
+        // This one is always below the horizon.
+        b.app.tonight.add("NGC 3372".into(), 10.75, -59.87, false);
+        let south = crate::night::Block { target: 1, start: block.end, end: block.end + 7200 };
+        b.app.tonight.blocks.push(south);
+        b.click("Sky");
+        (0..60).for_each(|_| drop(b.frame(vec![]))); // or the next one would be the second
+        let bar = b.find("M 81, 2 h").unwrap();
+        b.drag(bar, bar);
+        assert!(b.app.sky.selected().is_some() && !b.app.sky.zoomed(), "one only selects");
+        assert_eq!(b.app.sky.time_of_slider(), None);
+        b.drag(bar, bar);
+        assert!(b.app.sky.selected().is_some() && b.app.sky.zoomed());
+        assert_eq!(b.app.sky.time_of_slider(), Some(block.start));
+        assert_eq!(b.app.tonight.blocks[0], block, "it was not moved");
+
+        (0..60).for_each(|_| drop(b.frame(vec![])));
+        let bar = b.find("NGC 3372, 2 h").unwrap();
+        b.drag(bar, bar);
+        b.drag(bar, bar);
+        assert_eq!(b.app.sky.time_of_slider(), Some(south.start));
+        let note = format!("NGC 3372 is not up at {}", crate::night::clock(south.start));
+        assert!(b.find(&note).is_some());
+    }
+
+    #[test]
+    fn the_sky_has_the_frame_of_the_last_telescope() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.tonight = Tonight::load(&json!({"lat": "53.5", "lon": "-113.5"}), None);
+        b.click("Sky");
+        // The checkbox is further down.
+        let scroll = |b: &mut Bench| {
+            b.frame(vec![Input::PointerMoved(pos2(100.0, 150.0))]);
+            let (unit, delta) = (egui::MouseWheelUnit::Line, egui::vec2(0.0, -50.0));
+            b.frame(vec![Input::MouseWheel { unit, delta, modifiers: Default::default() }]);
+            (0..60).for_each(|_| drop(b.frame(vec![])));
+        };
+        scroll(&mut b);
+        assert!(b.find("Frame of the telescope").is_some());
+        let device = &mut b.app.status.device;
+        (device.model, device.focal_length_mm) = (Some("Seestar S50 Pro".into()), Some(260.0));
+        b.app.status.eq_mode = Some(true);
+        b.frame(vec![]);
+        assert!(b.find("Frame of the S50 Pro").is_some() && b.find("1.4° × 2.5°").is_some());
+        // It is around the selected object, if that is zoomed in.
+        let amber = |b: &mut Bench| {
+            let shapes = b.frame(vec![]).shapes;
+            let lines = shapes.iter().filter(|s| match &s.shape {
+                egui::Shape::LineSegment { stroke, .. } => {
+                    stroke.color == egui::epaint::ColorMode::Solid(style::AMBER)
+                }
+                _ => false,
+            });
+            lines.count()
+        };
+        let label = b.frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("M ") => {
+                Some(t.visual_bounding_rect().left_center() - egui::vec2(8.0, 0.0))
+            }
+            _ => None,
+        });
+        let label = label.expect("there is always one of Messier");
+        b.drag(label, label);
+        let before = amber(&mut b);
+        let (unit, delta) = (egui::MouseWheelUnit::Line, egui::vec2(0.0, 20.0));
+        b.frame(vec![Input::MouseWheel { unit, delta, modifiers: Default::default() }]);
+        (0..60).for_each(|_| drop(b.frame(vec![])));
+        assert_eq!(amber(&mut b), before + 32);
+        // Also at the next start, without a telescope.
+        let saved = b.app.settings();
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, Some(&saved), None), ctx };
+        b.click("Sky");
+        scroll(&mut b);
+        assert!(b.find("Frame of the S50 Pro").is_some());
+        assert!(b.app.last_scope.scope().unwrap().eq_mode);
+        b.click("Frame of the S50 Pro");
+        assert_eq!(b.app.settings()["sky"], json!({"camera_frame": false}));
     }
 
     #[test]

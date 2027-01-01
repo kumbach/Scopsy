@@ -111,6 +111,22 @@ fn magnitude(field: &dyn Fn(usize) -> Option<&'static str>, kind: Kind) -> Optio
     known(5).or_else(|| known(4)).filter(|_| kind != Kind::DarkNebula)
 }
 
+/// Angles that are wrong in the source, by the number of Messier. These are from the Third
+/// Reference Catalogue of Bright Galaxies.
+const ANGLES: [(&str, f64); 3] = [("31", 35.0), ("33", 23.0), ("51", 163.0)];
+
+/// The shorter side and the angle of the longer one, if both are known. Those of clusters are
+/// of no use, and an angle of 0 mostly means that it is not known.
+fn shape(field: &dyn Fn(usize) -> Option<&'static str>, kind: Kind) -> Option<(f64, f64)> {
+    if matches!(kind, Kind::OpenCluster | Kind::GlobularCluster | Kind::GalaxyCluster) {
+        return None;
+    }
+    let number = |column: usize| field(column)?.parse::<f64>().ok().filter(|v| *v > 0.0);
+    let (long, short, angle) = (number(8)?, number(9)?, number(10)?);
+    let right = ANGLES.iter().find(|a| field(19) == Some(a.0)).map(|a| a.1);
+    (short < long).then_some((short, right.unwrap_or(angle) % 180.0))
+}
+
 struct Object {
     /// Place of the catalogue in the list above, and the number in it.
     order: (usize, u64),
@@ -122,6 +138,8 @@ struct Object {
     kind: Kind,
     magnitude: Option<f64>,
     size: Option<f64>,
+    /// The shorter side in arc minutes, and the angle of the longer one from north to east.
+    shape: Option<(f64, f64)>,
 }
 
 /// Only the stars that show the figures.
@@ -234,6 +252,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             kind,
             magnitude: magnitude(&field, kind),
             size: field(8).and_then(|s| s.parse().ok()).filter(|s| *s > 0.0),
+            shape: shape(&field, kind),
         };
         let mut add_names = |prefix: &str, id: &str, to: &mut Vec<String>| {
             for name in names.get(&(prefix.to_owned(), id.to_owned())).into_iter().flatten() {
@@ -290,7 +309,10 @@ fn main() -> Result<(), Box<dyn Error>> {
              best_filter TEXT NOT NULL CHECK (best_filter IN ('IR-cut', 'LP')),
              kind TEXT NOT NULL,
              magnitude REAL,
-             size_arcmin REAL
+             size_arcmin REAL,
+             -- Only with the angle of the longer side, from north to east.
+             short_size_arcmin REAL,
+             angle_degrees REAL
          );
          -- To search by. An object can have many of both.
          CREATE TABLE designations (
@@ -304,8 +326,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let all = db.transaction()?;
     {
-        let mut object =
-            all.prepare("INSERT INTO objects VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
+        let mut object = all
+            .prepare("INSERT INTO objects VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?;
         let mut designation =
             all.prepare("INSERT OR IGNORE INTO designations VALUES (?1, ?2, ?3)")?;
         let mut name = all.prepare("INSERT OR IGNORE INTO names VALUES (?1, ?2, ?3)")?;
@@ -322,7 +344,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 filter,
                 kind,
                 o.magnitude,
-                o.size
+                o.size,
+                o.shape.map(|s| s.0),
+                o.shape.map(|s| s.1)
             ])?;
             for d in &o.designations {
                 designation.execute(params![catalog::key(d), id, d])?;

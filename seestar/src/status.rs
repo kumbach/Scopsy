@@ -32,6 +32,34 @@ impl DeviceInfo {
     pub fn pixel_scale(&self) -> Option<f64> {
         self.focal_length_mm.filter(|f| *f > 0.0).map(|f| 206.265 * PIXEL_SIZE_UM / f)
     }
+
+    /// What the main camera sees, its short and long side in degrees. The Pro models have
+    /// a 4K sensor. `None` for a model that is not known.
+    pub fn field_of_view(&self) -> Option<(f64, f64)> {
+        let model = self.model.as_deref()?.to_uppercase();
+        let pro = model.contains("PRO");
+        let usual = match () {
+            _ if model.contains("S50") => {
+                if pro {
+                    260.0
+                } else {
+                    250.0
+                }
+            }
+            _ if model.contains("S30") => {
+                if pro {
+                    160.0
+                } else {
+                    150.0
+                }
+            }
+            _ => return None,
+        };
+        let focal = self.focal_length_mm.filter(|f| *f > 0.0).unwrap_or(usual);
+        let side =
+            |pixels: f64| 2.0 * (pixels * PIXEL_SIZE_UM / 1000.0 / 2.0 / focal).atan().to_degrees();
+        Some(if pro { (side(2160.0), side(3840.0)) } else { (side(1080.0), side(1920.0)) })
+    }
 }
 
 /// A snapshot of the telescope. Fields the firmware did not report are `None`.
@@ -306,6 +334,20 @@ mod tests {
         assert_eq!(location(&json!({"lat": 47.95, "lon": 14.79})), Some((47.95, 14.79)));
         assert_eq!(location(&json!([0.0, 0.0])), None);
         assert_eq!(location(&json!(0)), None);
+    }
+
+    #[test]
+    fn the_field_of_view_is_that_of_the_model() {
+        let view = |model: &str, focal_length_mm| {
+            let model = Some(model.to_owned());
+            let view = DeviceInfo { model, focal_length_mm, ..Default::default() }.field_of_view();
+            view.map(|(w, h)| ((w * 100.0).round() / 100.0, (h * 100.0).round() / 100.0))
+        };
+        assert_eq!(view("Seestar S50 Pro", Some(260.0)), Some((1.38, 2.45)));
+        assert_eq!(view("Seestar S50", None), Some((0.72, 1.28)));
+        assert_eq!(view("Seestar S30", Some(150.0)), Some((1.2, 2.13)));
+        assert_eq!(view("Seestar S30 Pro", None), Some((2.24, 3.99)));
+        assert_eq!(view("Another", Some(250.0)), None);
     }
 
     #[test]

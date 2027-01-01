@@ -428,6 +428,29 @@ pub fn pencil_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
     response.tip(name)
 }
 
+/// A button with a dustbin, of the size of the one with the pencil.
+pub fn bin_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    let look = ui.style().interact(&response);
+    let p = ui.painter();
+    p.rect(rect, look.rounding, look.weak_bg_fill, look.bg_stroke);
+    let stroke = egui::Stroke::new(1.4_f32, look.fg_stroke.color);
+    let line = |points: &[(f32, f32)]| {
+        let points = points.iter().map(|&(x, y)| rect.center() + egui::vec2(x, y)).collect();
+        p.add(egui::Shape::line(points, stroke));
+    };
+    // The lid with its handle, the bin, and the ribs on it.
+    line(&[(-7.0, -5.0), (7.0, -5.0)]);
+    line(&[(-2.5, -5.0), (-2.5, -7.5), (2.5, -7.5), (2.5, -5.0)]);
+    line(&[(-5.5, -5.0), (-4.7, 8.0), (4.7, 8.0), (5.5, -5.0)]);
+    for x in [-1.7, 1.7] {
+        line(&[(x, -2.0), (x, 5.0)]);
+    }
+    response.tip(name)
+}
+
 pub const DELETE_BUTTON: egui::Vec2 = egui::vec2(22.0, 20.0);
 
 /// A red button with a cross exactly in its middle, which a text button does not manage.

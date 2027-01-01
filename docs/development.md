@@ -44,7 +44,7 @@ Some tests are ignored because they need the simulator, started with `-- --fast`
 
 ## Catalog
 
-`catalog.sqlite` is made by `examples/catalog.rs`, which adds the best filter and sorts the types. The objects are from [Stellarium](https://github.com/Stellarium/stellarium) (version 3.23, commit 630fa82, GPL-2.0-or-later). The stars and constellations are from [d3-celestial](https://github.com/ofrohn/d3-celestial) (commit 7e720a3, [BSD](../licenses/d3-celestial.txt)).
+`catalog.sqlite` is made by `examples/catalog.rs`, which adds the best filter, sorts the types and corrects the angles of M 31, M 33 and M 51. The objects are from [Stellarium](https://github.com/Stellarium/stellarium) (version 3.23, commit 630fa82, GPL-2.0-or-later). The stars and constellations are from [d3-celestial](https://github.com/ofrohn/d3-celestial) (commit 7e720a3, [BSD](../licenses/d3-celestial.txt)).
 
 ## Acknowledgements
 

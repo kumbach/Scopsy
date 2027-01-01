@@ -8,12 +8,13 @@ use chrono::{Datelike, Months, NaiveDate, Timelike, Weekday};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
+use seestar::{DeviceInfo, Status};
 use serde_json::{json, Value};
 
 use crate::catalog::{self, Catalog, Figures, Kind, Object, Shown};
 use crate::night::{self, clock, Night, Track};
 use crate::search::{self, Search};
-use crate::sky;
+use crate::sky::{self, Site};
 use crate::style::{self, Icon, AMBER, DIM};
 use crate::tip::Tip;
 use crate::tonight::{self, Tonight, AXIS_TEXT, DARK, DAY, DUSK, GRID};
@@ -153,7 +154,9 @@ struct Zoom {
 
 impl Zoom {
     const WHOLE: Zoom = Zoom { factor: 1.0, middle: Vec2::ZERO };
-    const LARGEST: f32 = 16.0;
+    /// The frame of a telescope then fills much of the view.
+    const LARGEST: f32 = 64.0;
+    const LARGEST_FIGURE: f32 = 8.0;
 
     fn dome(self, area: Rect) -> Dome {
         let radius = whole_radius(area) * self.factor;
@@ -179,7 +182,7 @@ impl Zoom {
         let bounds = Rect::from_points(&places.iter().map(|p| p.to_pos2()).collect::<Vec<_>>());
         let room = area.size() / whole_radius(area) * 0.8;
         let mut factor = (room / bounds.size().max(vec2(0.01, 0.01))).min_elem();
-        factor = factor.clamp(1.0, Self::LARGEST / 2.0);
+        factor = factor.clamp(1.0, Self::LARGEST_FIGURE);
         // Near the horizon the middle cannot be there, so it takes a wider view.
         loop {
             let zoom = Self::within(factor, bounds.center().to_vec2());
@@ -283,12 +286,131 @@ struct Placed {
     lines: Vec<Vec<(f64, f64)>>,
 }
 
+/// The telescope that was connected last, for the frame of its main camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scope {
+    /// As it is called in short: `S50 Pro`.
+    pub model: String,
+    /// The short and the long side in degrees.
+    pub view: (f64, f64),
+    /// The long side is then along the declination, and otherwise upright.
+    pub eq_mode: bool,
+}
+
+impl Scope {
+    /// Nothing for a model that is not known.
+    pub fn new(device: &DeviceInfo, eq_mode: bool) -> Option<Self> {
+        let view = device.field_of_view()?;
+        let model = device.model.as_deref()?;
+        let model = model.strip_prefix("Seestar ").unwrap_or(model);
+        let model = model.split(" (").next().unwrap_or(model).to_owned();
+        Some(Scope { model, view, eq_mode })
+    }
+
+    /// The outline of what the camera sees around a place in the sky of that time, as
+    /// altitudes and azimuths. The last one is the first one again.
+    fn frame(&self, place: (f64, f64), site: Site, t: i64) -> Vec<(f64, f64)> {
+        const PARTS: usize = 8;
+        let half = |side: f64| (side / 2.0).to_radians().tan();
+        let (w, h) = (half(self.view.0), half(self.view.1));
+        let corners = [(-w, -h), (w, -h), (w, h), (-w, h)];
+        let (alt, az) = sky::altaz(place, site, t as f64);
+        // Its sides are bent near the zenith, so they are drawn in parts.
+        (0..=4 * PARTS)
+            .map(|i| {
+                let (from, to) = (corners[i / PARTS % 4], corners[(i / PARTS + 1) % 4]);
+                let part = (i % PARTS) as f64 / PARTS as f64;
+                let x = from.0 + (to.0 - from.0) * part;
+                let y = from.1 + (to.1 - from.1) * part;
+                if self.eq_mode {
+                    let (ra, dec) = beside((place.0 * 15.0, place.1), x, y);
+                    sky::altaz((ra / 15.0, dec), site, t as f64)
+                } else {
+                    let (az, alt) = beside((az, alt), x, y);
+                    (alt, az)
+                }
+            })
+            .collect()
+    }
+}
+
+/// What is kept of the telescope that was connected last.
+#[derive(Default)]
+pub struct LastScope {
+    /// Only its model and focal length.
+    pub device: DeviceInfo,
+    pub eq_mode: Option<bool>,
+}
+
+impl LastScope {
+    pub fn load(v: &Value) -> Self {
+        let device = DeviceInfo {
+            model: v["model"].as_str().map(str::to_owned),
+            focal_length_mm: v["focal_length"].as_f64(),
+            ..Default::default()
+        };
+        LastScope { device, eq_mode: v["eq_mode"].as_bool() }
+    }
+
+    /// Nothing changes while none is connected.
+    pub fn see(&mut self, status: &Status) {
+        let new = &status.device;
+        if new.model.is_none() {
+            return;
+        }
+        if new.model != self.device.model || new.focal_length_mm != self.device.focal_length_mm {
+            self.device = DeviceInfo {
+                model: new.model.clone(),
+                focal_length_mm: new.focal_length_mm,
+                ..Default::default()
+            };
+            self.eq_mode = None;
+        }
+        self.eq_mode = status.eq_mode.or(self.eq_mode);
+    }
+
+    pub fn scope(&self) -> Option<Scope> {
+        Scope::new(&self.device, self.eq_mode == Some(true))
+    }
+}
+
+/// The outline of an object of its real size, as altitudes and azimuths: an ellipse, or a
+/// circle as large as its longer side if its shape is not known. The last one is the first
+/// one again.
+fn outline(o: &Shown, place: (f64, f64), site: Site, t: i64) -> Vec<(f64, f64)> {
+    const PARTS: usize = 64;
+    let Some(long) = o.size else { return Vec::new() };
+    let (short, angle) = o.shape.unwrap_or((long, 0.0));
+    let half = |minutes: f64| (minutes / 120.0).to_radians().tan();
+    let (long, short, (sin, cos)) = (half(long), half(short), angle.to_radians().sin_cos());
+    (0..=PARTS)
+        .map(|i| {
+            let (b, a) = (i as f64 / PARTS as f64 * std::f64::consts::TAU).sin_cos();
+            let (a, b) = (a * long, b * short);
+            // To the east and to the north.
+            let (x, y) = (a * sin + b * cos, a * cos - b * sin);
+            let (ra, dec) = beside((place.0 * 15.0, place.1), x, y);
+            sky::altaz((ra / 15.0, dec), site, t as f64)
+        })
+        .collect()
+}
+
+/// A place on the plane that touches the sky at this longitude and latitude, `x` along the
+/// first and `y` along the second. Returns its longitude and latitude in degrees.
+fn beside((lon, lat): (f64, f64), x: f64, y: f64) -> (f64, f64) {
+    let (sin, cos) = lat.to_radians().sin_cos();
+    let up = (sin + y * cos) / (1.0 + x * x + y * y).sqrt();
+    let turned = x.atan2(cos - y * sin).to_degrees();
+    ((lon + turned).rem_euclid(360.0), up.clamp(-1.0, 1.0).asin().to_degrees())
+}
+
 /// What the rest of the app knows that matters here.
 pub struct Context<'a> {
     pub catalog: &'a Catalog,
     pub night: Option<&'a Night>,
     pub min_altitude: f64,
     pub now: i64,
+    pub scope: Option<&'a Scope>,
     /// Why the telescope cannot go anywhere now, if so.
     pub blocked: Option<&'static str>,
 }
@@ -315,6 +437,8 @@ pub struct SkyView {
     pub web_view: String,
     hidden: Vec<Kind>,
     constellations: bool,
+    /// Show what the camera sees around the selected object.
+    frame: bool,
     /// Of the constellations, in percent: 0 is invisible.
     opacity: f32,
     zoom: Zoom,
@@ -363,6 +487,7 @@ impl SkyView {
             hidden: hidden.filter_map(|k| Kind::from_name(k.as_str()?)).collect(),
             magnitudes: [brightest, faintest],
             constellations: v["constellations"] != false,
+            frame: v["camera_frame"] != false,
             opacity: v["constellation_opacity"].as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as f32,
             time: None,
             objects: None,
@@ -419,6 +544,7 @@ impl SkyView {
             "hidden": Some(hidden).filter(|h| !h.is_empty()),
             "constellation_opacity": (self.opacity < 100.0).then_some(self.opacity),
             "constellations": (!self.constellations).then_some(false),
+            "camera_frame": (!self.frame).then_some(false),
             "brightest_magnitude": Some(self.magnitudes[0]).filter(|&m| m != USUAL[0]),
             "faintest_magnitude": Some(self.magnitudes[1]).filter(|&m| m != USUAL[1]),
             "web_view_url": Some(&self.web_view).filter(|url| *url != WEB_VIEW),
@@ -536,7 +662,7 @@ impl SkyView {
                         }
                     });
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    self.filter_panel(ui, night);
+                    self.filter_panel(ui, night, app.scope);
                 });
             });
         egui::CentralPanel::default()
@@ -558,7 +684,7 @@ impl SkyView {
         action
     }
 
-    fn filter_panel(&mut self, ui: &mut egui::Ui, night: Option<&Night>) {
+    fn filter_panel(&mut self, ui: &mut egui::Ui, night: Option<&Night>, scope: Option<&Scope>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Show").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -604,6 +730,23 @@ impl SkyView {
             let slider = egui::Slider::new(&mut self.opacity, 0.0..=100.0);
             let slider = slider.step_by(5.0).fixed_decimals(0).suffix("%");
             ui.add_enabled(self.constellations, slider).tip("Opacity of the constellations");
+        });
+        ui.horizontal(|ui| {
+            let text = match scope {
+                Some(s) => format!("Frame of the {}", s.model),
+                None => "Frame of the telescope".into(),
+            };
+            ui.add_enabled(scope.is_some(), egui::Checkbox::new(&mut self.frame, text))
+                .tip(
+                    "What the main camera sees around the selected object, when zoomed in. It is \
+                     upright in ALT/AZ mode, and has north at the top in EQ mode.",
+                )
+                .disabled_tip("Connect to your telescope once, so that Scopsy knows its type");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some((w, h)) = scope.map(|s| s.view) {
+                    ui.label(RichText::new(format!("{w:.1}° × {h:.1}°")).size(12.0).color(DIM));
+                }
+            });
         });
         ui.add_space(8.0);
         ui.separator();
@@ -683,7 +826,10 @@ impl SkyView {
             let track = Track::new(n, o.ra, o.dec);
             let mut rows = vec![("Type", o.kind.name().to_owned())];
             rows.extend(o.magnitude.map(|m| ("Magnitude", format!("{m:.1}"))));
-            rows.extend(o.size.map(|s| ("Size", minutes(s))));
+            rows.extend(o.size.map(|s| {
+                let short = o.shape.map(|(short, _)| format!(" × {}", minutes(short)));
+                ("Size", minutes(s) + &short.unwrap_or_default())
+            }));
             rows.extend([
                 ("RA", sky::format_ra(o.ra)),
                 ("Dec", sky::format_dec(o.dec)),
@@ -726,7 +872,7 @@ impl SkyView {
         app: &Context,
         plan: &mut Tonight,
     ) -> Option<Action> {
-        let (min_altitude, now) = (app.min_altitude, app.now);
+        let now = app.now;
         let t = self.time(n, now);
         let date_row = ui.horizontal(|ui| {
             let title = night::local(n.noon).format("%A night").to_string();
@@ -775,7 +921,7 @@ impl SkyView {
                 self.zoom = self.zoom.by(area, pointer, (scroll / 150.0).exp() * zoom);
             }
         }
-        let near = self.dome(ui, area, &r, n, min_altitude, t);
+        let near = self.dome(ui, area, &r, n, t, app);
         if r.clicked() && near.constellation.is_none() {
             self.selected = near.object;
         }
@@ -820,12 +966,25 @@ impl SkyView {
         let clicked = plan.strip(ui, line, (n.start, n.end), now, "Nothing in the plan yet");
         let x = bar.left() + (t - n.start) as f32 / (n.end - n.start) as f32 * bar.width();
         ui.painter().vline(x, line.y_range(), Stroke::new(1.5_f32, Color32::WHITE));
-        if let Some(target) = clicked.and_then(|i| plan.targets.get(i)) {
+        let begin = clicked.as_ref().filter(|c| c.twice).map(|c| c.start.clamp(n.start, n.end));
+        if let Some(target) = clicked.and_then(|c| plan.targets.get(c.target)) {
             let name = tonight::short(&target.name);
             let found = app.catalog.search(name);
             match found.map(|found| catalog::only(&found).cloned()) {
                 Ok(Some(o)) => match self.place_of(app.catalog, &o, t) {
-                    Ok(i) => self.selected = Some(i),
+                    Ok(i) => {
+                        self.selected = Some(i);
+                        if let Some(begin) = begin {
+                            self.time = Some(begin);
+                            // It stays at that time, also if there is nothing to see of it.
+                            if sky::altaz(self.places[i], n.site, begin as f64).0 > 0.0 {
+                                self.bring_into_view(app.catalog, &o, n, begin);
+                            } else {
+                                let text = format!("{name} is not up at {}", clock(begin));
+                                action = Some(Action::Note(text));
+                            }
+                        }
+                    }
                     Err(e) => action = Some(Action::Note(e)),
                 },
                 Ok(None) => action = Some(Action::Note(format!("{name} is not in the catalog"))),
@@ -976,8 +1135,8 @@ impl SkyView {
         area: Rect,
         r: &egui::Response,
         n: &Night,
-        min_altitude: f64,
         t: i64,
+        &Context { min_altitude, scope, .. }: &Context,
     ) -> Near {
         let Some(Ok(objects)) = &self.objects else { return Near::default() };
         let dome = self.zoom.dome(area);
@@ -1131,6 +1290,23 @@ impl SkyView {
         if let Some(u) = self.up.iter().find(|u| Some(u.object) == self.selected) {
             let at = dome.at(u.alt, u.az);
             p.circle_stroke(at, NEAR - 1.0, Stroke::new(2.0_f32, AMBER));
+            let draw = |line: Vec<(f64, f64)>, color: Color32| {
+                let line: Vec<_> = line.iter().map(|(alt, az)| dome.at(*alt, *az)).collect();
+                for side in line.windows(2) {
+                    if let Some(part) = dome.visible(side[0], side[1]) {
+                        p.line_segment(part, Stroke::new(1.5_f32, color));
+                    }
+                }
+            };
+            // Smaller than that circle they would only be in the way.
+            let large = |degrees: f64| dome.radius * (degrees / 90.0) as f32 > 2.0 * NEAR;
+            let (o, place) = (&objects[u.object], self.places[u.object]);
+            if o.size.is_some_and(|s| large(s / 60.0)) {
+                draw(outline(o, place, n.site, t), color(o.kind));
+            }
+            if let Some(s) = scope.filter(|s| self.frame && large(s.view.1)) {
+                draw(s.frame(place, n.site, t), AMBER);
+            }
         }
         if let Some((u, o, at)) = hovered.filter(|_| !r.context_menu_opened() && !r.dragged()) {
             p.circle_stroke(*at, NEAR, Stroke::new(1.5_f32, Color32::WHITE));
@@ -1680,12 +1856,74 @@ mod tests {
             json!({})
         );
         let saved = json!({"hidden": ["Dark nebula", "Other"], "constellations": false,
-                           "constellation_opacity": 40.0, "web_view_url": "https://a.b/%ID%", "brightest_magnitude": 6.0, "faintest_magnitude": 8.5});
+                           "constellation_opacity": 40.0, "camera_frame": false, "web_view_url": "https://a.b/%ID%", "brightest_magnitude": 6.0, "faintest_magnitude": 8.5});
         assert_eq!(SkyView::load(&saved).settings(), saved);
         let odd = json!({"hidden": ["Comet", 3], "faintest_magnitude": 99});
         assert_eq!(SkyView::load(&odd).settings()["faintest_magnitude"], 14.0);
         let odd = json!({"brightest_magnitude": 12, "faintest_magnitude": 8});
         assert_eq!(SkyView::load(&odd).magnitudes, [7.5, 8.0]);
+    }
+
+    #[test]
+    fn the_frame_is_upright_or_along_the_declination() {
+        let device = DeviceInfo {
+            model: Some("Seestar S50 Pro (simulated)".into()),
+            focal_length_mm: Some(260.0),
+            ..Default::default()
+        };
+        let site = Site { lat: 53.5, lon: -113.5 };
+        let (place, t) = ((0.7123, 41.269), NOON + 8 * 3600);
+        let scope = Scope::new(&device, false).unwrap();
+        assert_eq!(scope.model, "S50 Pro");
+        // As if altitude and azimuth were declination and right ascension.
+        let apart =
+            |a: (f64, f64), b: (f64, f64)| sky::separation((a.1 / 15.0, a.0), (b.1 / 15.0, b.0));
+        let middle = sky::altaz(place, site, t as f64);
+        for eq_mode in [false, true] {
+            let f = Scope { eq_mode, ..scope.clone() }.frame(place, site, t);
+            assert!(apart(f[0], f[32]) < 1e-6);
+            let sides = [(0, 8), (8, 16), (16, 24), (24, 32)].map(|(a, b)| apart(f[a], f[b]));
+            for (side, wanted) in sides.iter().zip([1.38, 2.45, 1.38, 2.45]) {
+                assert!((side - wanted).abs() < 0.01, "{sides:?}");
+            }
+            // The middle of the upper side.
+            let top = f[20];
+            assert!((apart(top, middle) - 1.225).abs() < 0.01);
+            if eq_mode {
+                let north = sky::altaz((place.0, place.1 + scope.view.1 / 2.0), site, t as f64);
+                assert!(apart(top, north) < 0.01);
+            } else {
+                assert!((top.0 - middle.0 - 1.225).abs() < 0.01 && (top.1 - middle.1).abs() < 0.01);
+            }
+        }
+        // Also where there is no such thing as up.
+        let f = Scope { eq_mode: true, ..scope }.frame((3.0, 90.0), site, t);
+        assert!(f.iter().all(|p| p.0.is_finite() && (p.0 - 53.5).abs() < 1.5));
+    }
+
+    #[test]
+    fn the_outline_has_the_size_and_the_angle_of_the_object() {
+        let site = Site { lat: 53.5, lon: -113.5 };
+        let t = NOON + 8 * 3600;
+        let all = catalog().bright(14.0, 30.0).unwrap();
+        let of = |designation: &str| {
+            let o = all.iter().find(|o| o.designation == designation).unwrap();
+            (o, (o.ra, o.dec), outline(o, (o.ra, o.dec), site, t))
+        };
+        let apart =
+            |a: (f64, f64), b: (f64, f64)| sky::separation((a.1 / 15.0, a.0), (b.1 / 15.0, b.0));
+        let (_, place, line) = of("M 31");
+        assert!((apart(line[0], line[32]) - 189.1 / 60.0).abs() < 0.01);
+        assert!((apart(line[16], line[48]) - 61.7 / 60.0).abs() < 0.01);
+        // One end is in the north-east, where the right ascension is larger.
+        let (sin, cos) = 35_f64.to_radians().sin_cos();
+        let far = 189.1 / 120.0;
+        let dec = place.1 + far * cos;
+        let end = (place.0 + far * sin / dec.to_radians().cos() / 15.0, dec);
+        assert!(apart(line[0], sky::altaz(end, site, t as f64)) < 0.03);
+        let (_, place, line) = of("NGC 7000");
+        let middle = sky::altaz(place, site, t as f64);
+        assert!(line.iter().all(|p| (apart(*p, middle) - 1.0).abs() < 0.01), "a circle");
     }
 
     #[test]

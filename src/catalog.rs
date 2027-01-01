@@ -81,6 +81,9 @@ pub struct Shown {
     pub magnitude: Option<f64>,
     /// The longer side, in arc minutes.
     pub size: Option<f64>,
+    /// The shorter side, and the angle of the longer one from north to east in degrees. Not
+    /// known for most nebulae.
+    pub shape: Option<(f64, f64)>,
     /// Best with the LP filter, or else with IR-cut.
     pub lp_filter: bool,
 }
@@ -107,6 +110,7 @@ fn shown(r: &Row) -> rusqlite::Result<Shown> {
         magnitude: r.get(5)?,
         size: r.get(6)?,
         lp_filter: r.get(7)?,
+        shape: r.get::<_, Option<f64>>(8)?.zip(r.get(9)?),
     })
 }
 
@@ -183,7 +187,7 @@ impl Catalog {
         let read = || -> rusqlite::Result<Vec<Shown>> {
             let mut query = db.prepare(
                 "SELECT designation, name, ra_hours, dec_degrees, kind, magnitude, size_arcmin,
-                 best_filter = 'LP'
+                 best_filter = 'LP', short_size_arcmin, angle_degrees
                  FROM objects WHERE magnitude <= ?1
                  OR magnitude IS NULL AND (size_arcmin >= ?2 OR name IS NOT NULL)",
             )?;
@@ -197,7 +201,8 @@ impl Catalog {
     pub fn shown(&self, o: &Object) -> Result<Shown, String> {
         let db = self.0.as_ref().map_err(Clone::clone)?;
         let query = "SELECT designation, name, ra_hours, dec_degrees, kind, magnitude, size_arcmin,
-                     best_filter = 'LP' FROM objects WHERE id = ?1";
+                     best_filter = 'LP', short_size_arcmin, angle_degrees
+                     FROM objects WHERE id = ?1";
         let found = db.query_row(query, [o.id], shown);
         found.map_err(|e| format!("Could not read {FILE}: {e}"))
     }
@@ -403,6 +408,21 @@ pub mod tests {
             let o = only(&found).unwrap_or_else(|| panic!("{text}: {found:?}"));
             assert_eq!((o.designation.as_str(), o.lp_filter), (designation, lp), "{text}");
             assert!((o.ra - ra).abs() < 0.03 && (o.dec - dec).abs() < 0.3, "{text}: {o:?}");
+        }
+    }
+
+    #[test]
+    fn knows_the_shape_of_what_is_long() {
+        let shown = catalog().bright(14.0, 30.0).unwrap();
+        for (designation, size, shape) in [
+            ("M 31", 189.1, Some((61.7, 35.0))),
+            ("M 82", 11.2, Some((4.3, 67.0))),
+            ("M 42", 90.0, Some((60.0, 90.0))),
+            ("M 13", 20.0, None),
+            ("NGC 7000", 120.0, None),
+        ] {
+            let o = shown.iter().find(|o| o.designation == designation).unwrap();
+            assert_eq!((o.size, o.shape), (Some(size), shape), "{designation}");
         }
     }
 

@@ -138,6 +138,9 @@ pub struct Tonight {
     naming: Option<Naming>,
     editing: Option<Editing>,
     sharing: Option<Sharing>,
+    /// The user is asked whether to delete the current plan. With the problem of the last
+    /// attempt.
+    deleting: Option<Result<(), String>>,
     /// The last QR code, and the plan it is for, so that it is not uploaded twice.
     shared: Option<(Value, egui::TextureHandle)>,
     /// Uploads a plan and returns the link to it. Another one in tests.
@@ -169,6 +172,15 @@ pub struct Tonight {
     dropped: Option<(usize, egui::Pos2)>,
     /// Where the chart is, for dropping targets on.
     drop_area: Rect,
+}
+
+/// A block that was clicked in [`Tonight::strip`].
+pub struct Clicked {
+    pub target: usize,
+    /// In the night of the strip.
+    pub start: i64,
+    /// The second time in a short while.
+    pub twice: bool,
 }
 
 /// Where a target is drawn while it is dragged to the chart.
@@ -275,6 +287,7 @@ impl Default for Tonight {
             naming: None,
             editing: None,
             sharing: None,
+            deleting: None,
             shared: None,
             upload: share::upload,
             removing: None,
@@ -640,6 +653,27 @@ impl Tonight {
         Ok(())
     }
 
+    /// Delete the current plan and its file, and open the one before it.
+    fn delete_plan(&mut self) -> Result<(), String> {
+        let plan = &self.plans[self.current];
+        if let (Some(folder), Some(_)) = (&self.folder, &plan.written) {
+            match store::delete_plan(&store::plans_folder(folder), &plan.name) {
+                // Or deleted by hand.
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("Could not delete the file: {e}"));
+                }
+                _ => {}
+            }
+        }
+        self.plans.remove(self.current);
+        if self.plans.is_empty() {
+            self.plans.push(SavedPlan::new(UNTITLED, 0));
+        }
+        self.current = self.current.saturating_sub(1);
+        self.open();
+        Ok(())
+    }
+
     fn name_taken(&self, name: &str) -> bool {
         // Also a file that is not a readable plan must not be overwritten.
         let file = self.folder.as_ref().map(|f| store::plan_path(&store::plans_folder(f), name));
@@ -838,7 +872,8 @@ impl Tonight {
         let asking = self.naming.is_some()
             || self.editing.is_some()
             || self.removing.is_some()
-            || self.sharing.is_some();
+            || self.sharing.is_some()
+            || self.deleting.is_some();
         let enabled = enabled && !asking;
         let mut action = None;
         egui::SidePanel::left("targets")
@@ -873,6 +908,7 @@ impl Tonight {
         self.editing_dialog(ctx, below_menu);
         self.removing_dialog(ctx, below_menu);
         self.sharing_dialog(ctx, below_menu);
+        self.deleting_dialog(ctx, below_menu);
         action
     }
 
@@ -1040,6 +1076,32 @@ impl Tonight {
         }
     }
 
+    fn deleting_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        let Some(last) = self.deleting.take() else { return };
+        let (mut delete, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        style::dialog(ctx, below_menu, vec2(380.0, 150.0), "Delete plan", |ui| {
+            let text = format!("Delete {}?", self.plans[self.current].name);
+            ui.add(egui::Label::new(text).truncate());
+            let text = match &last {
+                Ok(()) => "This cannot be undone. Your targets stay in the list.",
+                Err(problem) => problem,
+            };
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(AMBER)).truncate());
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                delete = ui.add(primary("Delete")).clicked();
+                cancel |= ui.button("Cancel").clicked();
+            });
+        });
+        if cancel {
+            return;
+        }
+        self.deleting = match delete {
+            true => self.delete_plan().err().map(Err),
+            false => Some(last),
+        };
+    }
+
     /// What the QR code of the plan depends on.
     fn to_share(&self) -> Value {
         json!([self.plans[self.current].name, self.snapshot()["blocks"]])
@@ -1138,6 +1200,12 @@ impl Tonight {
         if ui.add(egui::Button::new("New Plan").min_size(vec2(80.0, 26.0))).clicked() {
             let name = self.suggested_name();
             self.naming = Some(Naming { name, rename: false, problem: None, fresh: true });
+        }
+        // Not the empty one that is there without any plan.
+        let any = self.plans.len() > 1 || self.content(self.current).is_some();
+        let bin = ui.add_enabled_ui(any, |ui| style::bin_button(ui, "Delete this plan"));
+        if bin.inner.disabled_tip("There is no plan to delete").clicked() {
+            self.deleting = Some(Ok(()));
         }
         if style::pencil_button(ui, "Rename this plan").clicked() {
             let name = self.plans[self.current].name.clone();
@@ -1498,15 +1566,15 @@ impl Tonight {
                 ui.ctx().request_repaint();
             }
         }
-        if select.is_some() {
-            (self.selected, self.reveal) = (select, true);
+        if let Some(block) = select {
+            (self.selected, self.reveal) = (Some(block.target), true);
             ui.ctx().request_repaint();
         }
     }
 
     /// What is planned, as blocks in this `line` that can be moved, resized and taken out.
     /// It goes from `start` to `end`, which can be in another night: the plan has the same
-    /// hours there. Returns the target of the block that was clicked.
+    /// hours there. Returns the block that was clicked.
     pub fn strip(
         &mut self,
         ui: &mut egui::Ui,
@@ -1514,7 +1582,7 @@ impl Tonight {
         (start, end): (i64, i64),
         now: i64,
         empty: &str,
-    ) -> Option<usize> {
+    ) -> Option<Clicked> {
         let n = self.night.as_ref()?;
         let away = night::noon_before(start) - n.noon;
         let (start, end) = (start - away, end - away);
@@ -1555,7 +1623,11 @@ impl Tonight {
                 });
             }
             if r.clicked() {
-                select = Some(b.target);
+                select = Some(Clicked {
+                    target: b.target,
+                    start: b.start + away,
+                    twice: r.double_clicked(),
+                });
             }
             if r.drag_started() {
                 // Where the button went down, not where the drag was noticed.
@@ -1602,6 +1674,8 @@ impl Tonight {
                 inside.galley(pos2(rect.left() + 8.0, at.y + text.size().y), full, ink);
             }
             inside.galley(at, text, ink);
+            // All of it, as a narrow bar cuts it off.
+            let r = r.tip(format!("{}\n{}", t.name, when(b)));
             r.context_menu(|ui| {
                 if ui.button("Take out of the plan").clicked() {
                     ui.close_menu();
@@ -1649,10 +1723,7 @@ impl Tonight {
                         let name = RichText::new(&t.name).color(COLORS[t.color]).strong();
                         ui.add(egui::Label::new(name).wrap());
                     });
-                    let minutes = (b.end - b.start) / 60;
-                    let time = format!("{}h {:02}m", minutes / 60, minutes % 60);
-                    ui.label(format!("{} to {} ({time})", clock(b.start), clock(b.end)))
-                        .tip("In brackets: the integration time, if nothing is lost");
+                    ui.label(when(b)).tip("In brackets: the integration time, if nothing is lost");
                     let ((lo, lo_az), (hi, hi_az)) = track.extremes(b);
                     let (from, to) = (compass(lo_az), compass(hi_az));
                     let text = format!("{lo:.0}° {from} to {hi:.0}° {to}");
@@ -1781,6 +1852,12 @@ impl Tonight {
         });
         action
     }
+}
+
+/// The time of a block, and in brackets how long it is.
+fn when(b: &Block) -> String {
+    let minutes = (b.end - b.start) / 60;
+    format!("{} to {} ({}h {:02}m)", clock(b.start), clock(b.end), minutes / 60, minutes % 60)
 }
 
 #[cfg(test)]
@@ -2043,6 +2120,43 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_is_deleted_with_its_file_after_asking() {
+        let temp = store::tests::Temp::new("delete-plan");
+        let mut b = Bench::new();
+        b.tonight.folder = Some(temp.0.clone());
+        // Left of New Plan.
+        let bin = b.find("New Plan") - vec2(40.0 + 8.0 + 14.0, 0.0);
+        b.drag(bin, bin);
+        assert!(b.tonight.deleting.is_none(), "there is none yet");
+
+        b.tonight.notes = "first".into();
+        b.tonight.new_plan("Second".into());
+        b.tonight.notes = "second".into();
+        b.tonight.write_plans().unwrap();
+        let file = |name: &str| store::plan_path(&store::plans_folder(&temp.0), name);
+        assert!(file(UNTITLED).exists() && file("Second").exists());
+
+        b.drag(bin, bin);
+        b.find("Delete Second?");
+        b.click("Cancel");
+        assert!(b.tonight.plans.len() == 2 && file("Second").exists());
+        b.drag(bin, bin);
+        b.click("Delete");
+        assert!(!file("Second").exists() && file(UNTITLED).exists());
+        assert_eq!((b.tonight.plans.len(), b.tonight.notes.as_str()), (1, "first"));
+
+        // The last one leaves an empty one, and its file does not come back.
+        b.drag(bin, bin);
+        b.click("Delete");
+        b.tonight.write_plans().unwrap();
+        assert!(!file(UNTITLED).exists() && b.tonight.notes.is_empty());
+        assert_eq!(b.tonight.plans.len(), 1);
+        assert_eq!(b.tonight.targets.len(), 2);
+        let again = Tonight::load(&b.tonight.settings(), Some(temp.0.clone()));
+        assert!(again.plans.len() == 1 && again.notes.is_empty());
+    }
+
+    #[test]
     fn plans_are_named_kept_and_reopened() {
         let mut b = Bench::new();
         let row = b.find("M 31");
@@ -2290,6 +2404,34 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_has_a_tooltip_with_the_integration_time() {
+        let mut b = Bench::new();
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.3));
+        b.tonight.targets[0].name = "M 31 Andromeda Galaxy".into();
+        // Too narrow for anything but the designation.
+        b.tonight.blocks[0].end = b.tonight.blocks[0].start + 1200;
+        let block = b.tonight.blocks[0];
+        b.ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let text = format!(
+            "M 31 Andromeda Galaxy\n{} to {} (0h 20m)",
+            clock(block.start),
+            clock(block.end)
+        );
+        let bar = b.line(b.x(block.start + 600));
+        let mut shown = |at: Pos2| {
+            b.frame(vec![Event::PointerMoved(at)]);
+            (0..30).for_each(|_| drop(b.frame(vec![])));
+            b.frame(vec![]).1.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text() == text,
+                _ => false,
+            })
+        };
+        assert!(shown(bar));
+        assert!(!shown(bar + vec2(150.0, 0.0)), "not beside it");
+    }
+
+    #[test]
     fn the_table_shows_the_integration_time_and_fits() {
         let mut b = Bench::new();
         let row = b.find("M 31");
@@ -2463,7 +2605,8 @@ mod tests {
         b.tonight.new_plan("Other".into());
         b.tonight.new_plan("First".into());
         b.tonight.notes = "cold".into();
-        let pencil = b.find("New Plan") - vec2(62.0, 0.0);
+        // Left of the bin.
+        let pencil = b.find("New Plan") - vec2(62.0 + 36.0, 0.0);
         let rename = |b: &mut Bench, name: &str| {
             b.drag(pencil, pencil);
             assert!(b.tonight.naming.as_ref().is_some_and(|n| n.rename));

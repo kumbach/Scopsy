@@ -157,6 +157,10 @@ pub fn write_targets(folder: &Path, targets: &[Value]) -> io::Result<()> {
     write_json(&folder.join(TARGETS), &targets.into())
 }
 
+pub fn delete_plan(folder: &Path, name: &str) -> io::Result<()> {
+    fs::remove_file(plan_path(folder, name))
+}
+
 /// Rename the file of a plan. Its content still has the old name.
 pub fn rename_plan(folder: &Path, old: &str, new: &str) -> io::Result<()> {
     fs::rename(plan_path(folder, old), plan_path(folder, new))
