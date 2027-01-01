@@ -37,6 +37,18 @@ cargo clippy --workspace --all-targets
 
 Some tests are ignored because they need the simulator, started with `-- --fast`.
 
+## Build a release
+
+These settings, for PowerShell, keep the paths of your own folders out of the exe, and make it run without the Visual C++ runtime. The first one is for Rust and the second for the C libraries.
+
+```
+$env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=home --remap-path-prefix=$PWD=scopsy"
+$env:CFLAGS = "-d1trimfile:$env:USERPROFILE\"
+cargo build --release --locked --target-dir target\publish
+```
+
+`Select-String -Quiet -SimpleMatch "$env:USERPROFILE" target\publish\release\scopsy.exe` has to print `False`.
+
 ## Layout
 
 - `src/`: the app
