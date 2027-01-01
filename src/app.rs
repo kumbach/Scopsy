@@ -3393,7 +3393,7 @@ mod tests {
             (0..60).for_each(|_| drop(b.frame(vec![])));
         };
         wheel(&mut b, 5.0);
-        assert!(b.find("N").is_none_or(|n| n.distance(north) > 1.0), "closer");
+        assert!(b.app.sky.zoomed(), "closer");
         b.drag(label, label);
         assert_eq!(b.app.sky.selected(), selected);
         // Dragging takes the sky along and selects nothing else.
@@ -3409,7 +3409,11 @@ mod tests {
         assert_eq!(b.app.sky.selected(), selected);
         assert!(b.find("N").unwrap().distance(north) < 1.0);
         // So do the button, and a double click where there is nothing.
-        let zoomed = |b: &mut Bench| b.find("N").is_none_or(|n| n.distance(north) > 1.0);
+        // Not by where the N is: it can stay there if what is in the middle is in the north.
+        let zoomed = |b: &mut Bench| {
+            b.frame(vec![]);
+            b.app.sky.zoomed()
+        };
         for button in [true, false] {
             b.drag(label, label);
             wheel(&mut b, 5.0);

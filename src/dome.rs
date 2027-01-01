@@ -396,6 +396,11 @@ impl SkyView {
     }
 
     #[cfg(test)]
+    pub fn zoomed(&self) -> bool {
+        self.zoom.factor > 1.0
+    }
+
+    #[cfg(test)]
     pub fn selected(&self) -> Option<usize> {
         self.selected
     }
