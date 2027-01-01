@@ -3,7 +3,8 @@
 Scopsy is a desktop app that controls ZWO Seestar smart telescopes from a computer on the same network. It helps you find targets, plan a night, watch the telescope work, and look back at what it captured.
 
 - Explore the whole sky for any date and time, with constellations and almost 95,000 deep-sky objects
-- Plan a night by dragging targets onto a chart, and let the telescope work through it
+- See whether an object fits in the image, with the frame of your telescope and the object at its real size
+- Plan a night by dragging targets onto a chart, and let the telescope work through it, or send the plan to the Seestar app with a QR code
 - Watch the live image, and see from the trend of the stars and the brightness when clouds or poor focus creep in
 - Go to targets, focus, move the mount, level the tripod and do a polar alignment
 - Browse, download and clean up the images on the telescope
