@@ -18,20 +18,22 @@ use crate::style::{self, Icon, AMBER, DIM};
 use crate::tip::Tip;
 use crate::tonight::{self, Tonight, AXIS_TEXT, DARK, DAY, DUSK, GRID};
 
-/// Magnitudes to choose from, and the usual one.
-const FAINTEST: RangeInclusive<f64> = 4.0..=14.0;
-const USUAL: f64 = 10.0;
+/// Magnitudes to choose from, and the usual ones. The lowest includes what is brighter still.
+const MAGNITUDES: RangeInclusive<f64> = 0.0..=14.0;
+const USUAL: [f64; 2] = [0.0, 10.0];
+/// They change in steps of this, and are at least one apart.
+const MAGNITUDE_STEP: f64 = 0.5;
 /// What has no magnitude is shown if it has a name or is large: from this size on, in arc
 /// minutes, with all the others, and only larger ones with fewer of them.
 const LARGE: f64 = 30.0;
 
 fn large(faintest: f64) -> f64 {
-    LARGE * 2_f64.powf((FAINTEST.end() - faintest) / 2.0)
+    LARGE * 2_f64.powf((MAGNITUDES.end() - faintest) / 2.0)
 }
 
-fn bright(o: &Shown, faintest: f64) -> bool {
+fn within(o: &Shown, [brightest, faintest]: [f64; 2]) -> bool {
     match o.magnitude {
-        Some(m) => m <= faintest,
+        Some(m) => m <= faintest && (m >= brightest || brightest <= *MAGNITUDES.start()),
         None => o.name.is_some() || o.size.is_some_and(|s| s >= large(faintest)),
     }
 }
@@ -246,7 +248,7 @@ impl Dome {
 }
 
 /// `SE` for 135 degrees.
-fn compass(az: f64) -> &'static str {
+pub fn compass(az: f64) -> &'static str {
     const NAMES: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
     NAMES[(az / 45.0).round() as usize % 8]
 }
@@ -317,7 +319,8 @@ pub struct SkyView {
     opacity: f32,
     zoom: Zoom,
     details_height: f32,
-    faintest: f64,
+    /// From the brightest to the faintest that are shown.
+    magnitudes: [f64; 2],
     /// The night chosen by the user. Otherwise it is that of the plan, now.
     other: Option<Arc<Night>>,
     /// What was typed to find an object, the matches, and whether they were open.
@@ -349,12 +352,16 @@ pub struct SkyView {
 impl SkyView {
     pub fn load(v: &Value) -> Self {
         let hidden = v["hidden"].as_array().into_iter().flatten();
-        let faintest = v["faintest_magnitude"].as_f64().unwrap_or(USUAL);
+        let (first, last) = (*MAGNITUDES.start(), *MAGNITUDES.end());
+        let faintest = v["faintest_magnitude"].as_f64().unwrap_or(USUAL[1]);
+        let faintest = faintest.clamp(first + MAGNITUDE_STEP, last);
+        let brightest = v["brightest_magnitude"].as_f64().unwrap_or(USUAL[0]);
+        let brightest = brightest.clamp(first, faintest - MAGNITUDE_STEP);
         let web_view = v["web_view_url"].as_str().filter(|url| is_web_view(url));
         SkyView {
             web_view: web_view.unwrap_or(WEB_VIEW).to_owned(),
             hidden: hidden.filter_map(|k| Kind::from_name(k.as_str()?)).collect(),
-            faintest: faintest.clamp(*FAINTEST.start(), *FAINTEST.end()),
+            magnitudes: [brightest, faintest],
             constellations: v["constellations"] != false,
             opacity: v["constellation_opacity"].as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as f32,
             time: None,
@@ -407,7 +414,8 @@ impl SkyView {
             "hidden": Some(hidden).filter(|h| !h.is_empty()),
             "constellation_opacity": (self.opacity < 100.0).then_some(self.opacity),
             "constellations": (!self.constellations).then_some(false),
-            "faintest_magnitude": Some(self.faintest).filter(|&f| f != USUAL),
+            "brightest_magnitude": Some(self.magnitudes[0]).filter(|&m| m != USUAL[0]),
+            "faintest_magnitude": Some(self.magnitudes[1]).filter(|&m| m != USUAL[1]),
             "web_view_url": Some(&self.web_view).filter(|url| *url != WEB_VIEW),
         })
     }
@@ -432,12 +440,12 @@ impl SkyView {
     }
 
     fn wanted(&self, o: &Shown) -> bool {
-        !self.hidden.contains(&o.kind) && bright(o, self.faintest)
+        !self.hidden.contains(&o.kind) && within(o, self.magnitudes)
     }
 
     fn refresh(&mut self, catalog: &Catalog, night: &Night, t: i64) {
         let objects = self.objects.get_or_insert_with(|| {
-            let mut all = catalog.bright(*FAINTEST.end(), LARGE)?;
+            let mut all = catalog.bright(*MAGNITUDES.end(), LARGE)?;
             let mut f = catalog.figures()?;
             let places = f.stars.iter_mut().map(|s| &mut s.0);
             let places = places.chain(f.names.iter_mut().map(|n| &mut n.0));
@@ -562,7 +570,7 @@ impl SkyView {
         let mut counts = [0; Kind::ALL.len()];
         if let (Some(_), Some(Ok(objects))) = (night, &self.objects) {
             for o in self.up.iter().map(|u| &objects[u.object]) {
-                counts[o.kind as usize] += usize::from(bright(o, self.faintest));
+                counts[o.kind as usize] += usize::from(within(o, self.magnitudes));
             }
         }
         for kind in Kind::ALL {
@@ -595,9 +603,23 @@ impl SkyView {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.label(RichText::new("Faintest magnitude").strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Magnitude Range").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let [low, high] = &mut self.magnitudes;
+                fn number(value: &mut f64, range: RangeInclusive<f64>) -> egui::DragValue<'_> {
+                    egui::DragValue::new(value).range(range).speed(0.05).fixed_decimals(1)
+                }
+                let least = *low + MAGNITUDE_STEP;
+                ui.add(number(high, least..=*MAGNITUDES.end())).tip("The faintest");
+                ui.label(RichText::new("to").color(DIM));
+                let most = *high - MAGNITUDE_STEP;
+                ui.add(number(low, *MAGNITUDES.start()..=most)).tip("The brightest");
+            });
+        });
         ui.add_space(4.0);
-        ui.add(egui::Slider::new(&mut self.faintest, FAINTEST).step_by(0.5).fixed_decimals(1));
+        magnitude_slider(ui, &mut self.magnitudes);
         let text =
             "Nebulae often have no magnitude. They are shown if they have a name or are large.";
         ui.label(RichText::new(text).size(12.0).color(DIM));
@@ -1218,6 +1240,45 @@ fn calendar(
     (month, day)
 }
 
+/// A slider with a handle for each end of the range. They cannot pass each other.
+fn magnitude_slider(ui: &mut egui::Ui, range: &mut [f64; 2]) {
+    const HANDLE: f32 = 7.0;
+    let (first, last) = (*MAGNITUDES.start(), *MAGNITUDES.end());
+    let (all, r) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::drag());
+    let line = all.shrink2(vec2(HANDLE + 1.0, 0.0));
+    let x_at = |m: f64| line.left() + ((m - first) / (last - first)) as f32 * line.width();
+    if let Some(p) = r.interact_pointer_pos() {
+        if r.drag_started() {
+            // The nearest one. It stays where it is if it was taken beside its middle.
+            let away = range.map(|m| p.x - x_at(m));
+            let handle = usize::from(away[1].abs() < away[0].abs());
+            let offset = if away[handle].abs() <= HANDLE { away[handle] } else { 0.0 };
+            ui.data_mut(|d| d.insert_temp(r.id, (handle, offset)));
+        }
+        if let Some((handle, offset)) = ui.data(|d| d.get_temp::<(usize, f32)>(r.id)) {
+            let part = f64::from((p.x - offset - line.left()) / line.width());
+            let m = first + part * (last - first);
+            let m = (m / MAGNITUDE_STEP).round() * MAGNITUDE_STEP;
+            range[handle] = match handle {
+                0 => m.clamp(first, range[1] - MAGNITUDE_STEP),
+                _ => m.clamp(range[0] + MAGNITUDE_STEP, last),
+            };
+        }
+    }
+    let (p, y) = (ui.painter(), all.center().y);
+    let rail = |from: f32, to: f32, color| {
+        let rail = Rect::from_x_y_ranges(from..=to, y - 2.0..=y + 2.0);
+        p.rect_filled(rail, 2.0, color);
+    };
+    rail(line.left(), line.right(), ui.visuals().widgets.inactive.bg_fill);
+    let ends = range.map(x_at);
+    rail(ends[0], ends[1], ui.visuals().selection.bg_fill);
+    let look = ui.style().interact(&r);
+    for x in ends {
+        p.circle(pos2(x, y), HANDLE, look.bg_fill, look.fg_stroke);
+    }
+}
+
 /// The same in the menu of an object and below its details.
 fn actions(
     ui: &mut egui::Ui,
@@ -1401,10 +1462,16 @@ mod tests {
         assert!(up.contains(&"M 104") && !up.contains(&"M 42"), "the sky has turned");
         s.hidden.push(Kind::Galaxy);
         assert!(!names(&s).contains(&"M 104") && names(&s).contains(&"M 13"));
-        s.faintest = 5.0;
+        s.magnitudes = [0.0, 5.0];
         assert!(!names(&s).contains(&"M 13"));
         // From the south it is another sky.
-        s.faintest = USUAL;
+        // And the other way around: M 45 is of magnitude 1.
+        s.magnitudes = [5.0, 14.0];
+        assert!(names(&s).contains(&"M 13"));
+        s.refresh(&catalog(), &night, evening);
+        assert!(!names(&s).contains(&"M 45") && names(&s).contains(&"M 57"));
+        s.magnitudes = USUAL;
+        assert!(names(&s).contains(&"M 45"));
         let night = Night::new(NOON, Site { lat: -33.9, lon: -113.5 });
         s.refresh(&catalog(), &night, NOON + 16 * 3600);
         assert!(names(&s).contains(&"NGC 5139") && !names(&s).contains(&"M 82"));
@@ -1608,9 +1675,51 @@ mod tests {
             json!({})
         );
         let saved = json!({"hidden": ["Dark nebula", "Other"], "constellations": false,
-                           "constellation_opacity": 40.0, "web_view_url": "https://a.b/%ID%", "faintest_magnitude": 8.5});
+                           "constellation_opacity": 40.0, "web_view_url": "https://a.b/%ID%", "brightest_magnitude": 6.0, "faintest_magnitude": 8.5});
         assert_eq!(SkyView::load(&saved).settings(), saved);
         let odd = json!({"hidden": ["Comet", 3], "faintest_magnitude": 99});
         assert_eq!(SkyView::load(&odd).settings()["faintest_magnitude"], 14.0);
+        let odd = json!({"brightest_magnitude": 12, "faintest_magnitude": 8});
+        assert_eq!(SkyView::load(&odd).magnitudes, [7.5, 8.0]);
+    }
+
+    #[test]
+    fn both_ends_of_the_magnitudes_can_be_dragged() {
+        let ctx = egui::Context::default();
+        let mut range = USUAL;
+        let mut drag = |from: f64, to: f64| {
+            // 14 magnitudes on 280 points, with room for the handles beside them.
+            let at = |m: f64| pos2(8.0 + 20.0 * m as f32, 11.0);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let steps = [
+                vec![egui::Event::PointerMoved(at(from))],
+                vec![button(at(from), true)],
+                vec![egui::Event::PointerMoved(at(to))],
+                vec![button(at(to), false)],
+                vec![],
+            ];
+            for events in steps {
+                let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                    egui::Area::new("a".into()).fixed_pos(Pos2::ZERO).show(ctx, |ui| {
+                        ui.set_width(296.0);
+                        magnitude_slider(ui, &mut range);
+                    });
+                });
+            }
+            range
+        };
+        drag(20.0, 20.0); // the first frame of an area only measures it
+        assert_eq!(drag(10.0, 12.1), [0.0, 12.0]);
+        assert_eq!(drag(0.0, 6.0), [6.0, 12.0]);
+        assert_eq!(drag(6.3, 6.3), [6.0, 12.0], "only taken, not beside its middle");
+        assert_eq!(drag(6.0, 13.0), [11.5, 12.0], "not past the other one");
+        assert_eq!(drag(12.0, 3.0), [11.5, 12.0]);
+        assert_eq!(drag(2.0, 2.0), [2.0, 12.0], "a click brings the nearest");
+        assert_eq!(drag(12.0, 20.0), [2.0, 14.0]);
     }
 }
