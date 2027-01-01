@@ -9,8 +9,10 @@ use crate::sky::{self, Site};
 
 /// Spacing of the points on an altitude curve.
 pub const STEP: i64 = 600;
-/// Planned times are rounded to this.
-const SNAP: i64 = 300;
+/// Planned times are rounded to this, the steps of the Seestar app.
+const SNAP: i64 = 600;
+/// Between the altitudes that are compared for the highest and the lowest.
+const FINE: i64 = 300;
 /// The shortest block, so that one can always be grabbed.
 pub const MIN_BLOCK: i64 = 600;
 const HOUR: i64 = 3600;
@@ -160,7 +162,7 @@ impl Track {
         let alt = |t: i64| sky::altaz(at, night.site, t as f64).0;
         let (from, to) = night.usable();
         let best = (from..=to)
-            .step_by(SNAP as usize)
+            .step_by(FINE as usize)
             .map(|t| (alt(t), t))
             .fold((f64::MIN, from), |a, b| if b.0 > a.0 { b } else { a });
         let altitudes = times(night.start, night.end).map(alt).collect();
@@ -169,11 +171,19 @@ impl Track {
 
     /// Lowest and highest altitude during a block.
     pub fn range(&self, b: &Block) -> (f64, f64) {
+        let (lowest, highest) = self.extremes(b);
+        (lowest.0, highest.0)
+    }
+
+    /// Altitude and azimuth where it is lowest and highest during a block.
+    pub fn extremes(&self, b: &Block) -> ((f64, f64), (f64, f64)) {
+        let lower = |a: (f64, f64), b: (f64, f64)| if b.0 < a.0 { b } else { a };
+        let higher = |a: (f64, f64), b: (f64, f64)| if b.0 > a.0 { b } else { a };
         (b.start..b.end)
-            .step_by(SNAP as usize)
+            .step_by(FINE as usize)
             .chain([b.end])
-            .map(|t| sky::altaz(self.at, self.site, t as f64).0)
-            .fold((f64::MAX, f64::MIN), |(lo, hi), a| (lo.min(a), hi.max(a)))
+            .map(|t| sky::altaz(self.at, self.site, t as f64))
+            .fold(((f64::MAX, 0.0), (f64::MIN, 0.0)), |(lo, hi), a| (lower(lo, a), higher(hi, a)))
     }
 
     /// Distance from the Moon in the middle of a block.

@@ -40,6 +40,8 @@ struct Scope {
     raw_images: bool,
     /// Save every exposure and stack none.
     continuous: bool,
+    /// Save every stacked exposure, and also the rejected ones.
+    save_frames: [bool; 2],
     /// Start stacking after going to a target, as a real one does. Off at first.
     stack_after_goto: bool,
     /// The general settings to refocus and to park in plans.
@@ -236,7 +238,9 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             "plan_target_af": s.plan_options[0], "viewplan_gohome": s.plan_options[1],
             "exp_ms": {"stack_l": s.exposure_ms}, "heater_enable": s.heater,
             "stack_after_goto": s.stack_after_goto,
-            "stack": {"dbe": true, "star_correction": true, "cont_capt": s.continuous},
+            "stack": {"dbe": true, "star_correction": true, "cont_capt": s.continuous,
+                "save_discrete_ok_frame": s.save_frames[0],
+                "save_discrete_frame": s.save_frames[1]},
             "stack_dither": {"pix": 50, "interval": 5, "enable": true}}),
         "set_setting" => {
             if let Some(ms) = p["exp_ms"]["stack_l"].as_i64() {
@@ -256,6 +260,11 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             }
             if let Some(on) = p["stack"]["cont_capt"].as_bool() {
                 s.continuous = on;
+            }
+            for (i, name) in ["save_discrete_ok_frame", "save_discrete_frame"].iter().enumerate() {
+                if let Some(on) = p["stack"][name].as_bool() {
+                    s.save_frames[i] = on;
+                }
             }
             for (i, name) in ["plan_target_af", "viewplan_gohome"].into_iter().enumerate() {
                 if let Some(on) = p[name].as_bool() {

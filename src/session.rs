@@ -396,8 +396,8 @@ impl Session {
     }
 
     /// Start a plan with one `exposure` for all its targets, or with the one
-    /// that is set.
-    pub fn start_plan(&self, plan: Plan, exposure: Option<u32>) {
+    /// that is set. With `save_frames` every exposure is saved, not only the stacks.
+    pub fn start_plan(&self, plan: Plan, exposure: Option<u32>, save_frames: bool) {
         let (out, session) = (self.out.clone(), self.id);
         self.run(None, "Plan", move |scope, _| {
             // The plan's times are read against the telescope's own clock.
@@ -415,13 +415,23 @@ impl Session {
             if let (Some(refocus), Some(park)) = (plan.refocus, plan.park_at_end) {
                 scope.set_plan_options(refocus, park)?;
             }
+            // Not worth losing the night for, but the user has to know.
+            let refused = match scope.set_save_frames(save_frames) {
+                Ok(()) => false,
+                Err(seestar::Error::Command { .. } | seestar::Error::Protocol(_)) => true,
+                Err(e) => return Err(e),
+            };
             scope.set_view_plan(&plan)?;
-            let sent = "sent, the telescope starts it now";
+            let mut sent = String::from("sent, the telescope starts it now");
+            if refused {
+                let wanted = if save_frames { "on" } else { "off" };
+                sent += &format!(". It did not let Scopsy switch {wanted} saving each frame");
+            }
             Ok(match scope.continuous_capture() {
                 Ok(Some(true)) => {
                     format!("{sent}. Continuous capture is on, so it may not stack anything")
                 }
-                _ => sent.into(),
+                _ => sent,
             })
         });
     }

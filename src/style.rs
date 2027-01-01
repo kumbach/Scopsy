@@ -225,6 +225,8 @@ pub enum Icon {
     Find,
     /// A clock.
     Now,
+    /// A small QR code.
+    QrCode,
 }
 
 /// A button that fits in a header, with an arrow that goes round. Its `name` is shown
@@ -278,6 +280,7 @@ pub fn draw_icon(ui: &egui::Ui, response: egui::Response, icon: Icon) -> egui::R
         Icon::ResetView => "Reset view: show the whole sky",
         Icon::Find => "Find an object",
         Icon::Now => "Now: back to tonight, following the time",
+        Icon::QrCode => "QR code of this plan for the Seestar app",
     };
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
@@ -309,6 +312,23 @@ pub fn draw_icon(ui: &egui::Ui, response: egui::Response, icon: Icon) -> egui::R
         p.circle_stroke(c, 8.5, stroke);
         let hands = [(0.0, -5.5), (0.0, 0.0), (4.0, 2.4)].map(|(x, y)| c + egui::vec2(x, y));
         p.add(egui::Shape::line(hands.to_vec(), stroke));
+        return response.tip(name);
+    }
+    if icon == Icon::QrCode {
+        // It grows with its button.
+        let scale = rect.height() / ICON_BUTTON.y;
+        let place = |x: f32, y: f32, size: f32| {
+            let size = egui::Vec2::splat(size * scale);
+            egui::Rect::from_center_size(c + egui::vec2(x, y) * scale, size)
+        };
+        let square = |x, y, size| p.rect_filled(place(x, y, size), 0.0, stroke.color);
+        for (x, y) in [(-5.0, -5.0), (5.0, -5.0), (-5.0, 5.0)] {
+            p.rect_stroke(place(x, y, 6.5), 0.0, stroke);
+            square(x, y, 2.5);
+        }
+        for (x, y) in [(2.5, 2.5), (7.5, 2.5), (5.0, 5.0), (2.5, 7.5), (7.5, 7.5)] {
+            square(x, y, 2.5);
+        }
         return response.tip(name);
     }
     if icon == Icon::Find {

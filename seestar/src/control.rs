@@ -291,6 +291,36 @@ impl Seestar {
         }
     }
 
+    /// Whether every exposure that is stacked is also saved as a file, "Save each
+    /// frame" in the phone app. `None` if the telescope does not say.
+    pub fn saves_frames(&self) -> Result<Option<bool>> {
+        let stack = &self.get_setting()?["stack"];
+        let (good, all) = (&stack["save_discrete_ok_frame"], &stack["save_discrete_frame"]);
+        // Either is enough for the good ones; the second one saves the rejected ones too.
+        Ok(match (good.as_bool(), all.as_bool()) {
+            (None, None) => None,
+            (good, all) => Some(good == Some(true) || all == Some(true)),
+        })
+    }
+
+    /// Save every exposure that is stacked, or only the stack. A continuous capture
+    /// saves them anyway. The telescope keeps this, also for the phone app. An error if
+    /// it did not take it.
+    pub fn set_save_frames(&self, on: bool) -> Result<()> {
+        if self.saves_frames()? == Some(on) {
+            return Ok(());
+        }
+        let stack = match on {
+            true => json!({"save_discrete_ok_frame": true}),
+            false => json!({"save_discrete_ok_frame": false, "save_discrete_frame": false}),
+        };
+        self.set_setting(json!({"stack": stack}))?;
+        match self.saves_frames()? {
+            Some(now) if now == on => Ok(()),
+            now => Err(Error::Protocol(format!("saving each frame is {now:?}, not {on}"))),
+        }
+    }
+
     pub fn set_filter(&self, filter: Filter) -> Result<()> {
         self.set_wheel_position(filter as u8).map(drop)
     }

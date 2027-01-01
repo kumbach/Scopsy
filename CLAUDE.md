@@ -9,6 +9,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   `live.rs` image stream, `sky.rs` coordinates, Sun and Moon, `style.rs` look,
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
   `review.rs` the Observations tab and the record of stacks, `tracking.rs` the trend of star size, star count and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
+  `share.rs` the QR code of a plan for the Seestar app (uploads the plan to ZWO, only when the user asks for it),
   `files.rs` the Captures tab (tree and thumbnails, it returns what the app has to do),
   `align.rs` the level and the polar alignment for the Alignment page and dialogs (no drawing),
   `align_dialog.rs` draws these two dialogs, keep them like the page in `web.html`,
@@ -37,7 +38,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   Tests must use a temporary folder instead.
 - `seestar.pem` is looked for in that folder first, then next to the exe.
 - Scopsy has to work in both ALT/AZ and EQ mode.
-- Scopsy has to work offline: no online lookups of targets. Only the weather uses the internet.
+- Scopsy has to work offline: no online lookups of targets. Only the weather and the QR code of a plan use the internet.
 - Never block the UI thread. Requests go through `Session::run` and come back as `Msg`.
 - Never resend a command that may move the telescope after a lost connection.
 - Moving and focusing stay locked while stacking. STOP is always visible.

@@ -236,3 +236,32 @@ fn close_ends_a_waiting_goto() {
     assert!(matches!(scope.get_setting(), Err(Error::Closed)));
     assert!(notices.iter().all(|n| !matches!(n, Notice::Connected)));
 }
+
+#[test]
+fn saving_each_frame_is_checked_after_setting_it() {
+    let both = json!({"save_discrete_ok_frame": false, "save_discrete_frame": false});
+    // Whether the telescope takes the setting, what it was before, and what is wanted.
+    for (takes, before, on, expected) in [
+        (true, [false, false], true, vec![json!({"save_discrete_ok_frame": true})]),
+        (true, [false, true], true, vec![]), // saves even more
+        (true, [true, true], false, vec![both]),
+        (false, [false, false], true, vec![json!({"save_discrete_ok_frame": true})]),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        let mut stack =
+            json!({"save_discrete_ok_frame": before[0], "save_discrete_frame": before[1]});
+        let scope = connect(serve(vec![Box::new(move |s, msg| {
+            if msg["method"] == "set_setting" {
+                let sent = msg["params"]["stack"].clone();
+                for (name, value) in sent.as_object().unwrap().iter().filter(|_| takes) {
+                    stack[name] = value.clone();
+                }
+                tx.send(sent).unwrap();
+            }
+            say(s, json!({"id": msg["id"], "code": 0, "result": {"stack": stack}}));
+            true
+        })]));
+        assert_eq!(scope.set_save_frames(on).is_ok(), takes);
+        assert_eq!(rx.try_iter().collect::<Vec<Value>>(), expected);
+    }
+}

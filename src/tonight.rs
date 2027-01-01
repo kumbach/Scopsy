@@ -1,6 +1,7 @@
 //! The Plan tab, for tonight: what is up, when, and in which order to observe it.
 
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke};
 use seestar::plan::Plan;
@@ -8,11 +9,13 @@ use serde_json::{json, Value};
 
 use crate::app::EXPOSURES;
 use crate::catalog::{Catalog, Shown};
+use crate::dome::compass;
 use crate::night::{self, clock, duration, Block, Grip, Night, Target, Track};
 use crate::search::{self, Search};
+use crate::share;
 use crate::sky::{self, Site};
 use crate::store;
-use crate::style::{self, primary, AMBER, DIM};
+use crate::style::{self, primary, Icon, AMBER, DIM};
 use crate::tip::Tip;
 
 const COLORS: [Color32; 8] = [
@@ -100,6 +103,14 @@ struct Naming {
     fresh: bool,
 }
 
+/// The dialog with the QR code of the plan.
+enum Sharing {
+    /// Nothing is uploaded before the user agrees. With the problem of the last attempt.
+    Asking(Option<String>),
+    Uploading(Receiver<Result<String, String>>),
+    Done(egui::TextureHandle),
+}
+
 /// The dialog for the properties of a target, as text.
 struct Editing {
     target: usize,
@@ -117,6 +128,8 @@ pub struct Tonight {
     pub min_altitude: f64,
     pub refocus: bool,
     pub park: bool,
+    /// Save every exposure as a file, not only the stacks.
+    pub save_frames: bool,
     pub notes: String,
     /// Every plan. The entry of the current one is brought up to date when
     /// saving or changing to another.
@@ -124,6 +137,11 @@ pub struct Tonight {
     current: usize,
     naming: Option<Naming>,
     editing: Option<Editing>,
+    sharing: Option<Sharing>,
+    /// The last QR code, and the plan it is for, so that it is not uploaded twice.
+    shared: Option<(Value, egui::TextureHandle)>,
+    /// Uploads a plan and returns the link to it. Another one in tests.
+    upload: fn(&Value) -> Result<String, String>,
     /// The target the user is asked about before it leaves the list.
     removing: Option<usize>,
     /// Where the files of the plans and the targets are.
@@ -250,11 +268,15 @@ impl Default for Tonight {
             min_altitude: 20.0,
             refocus: true,
             park: true,
+            save_frames: true,
             notes: String::new(),
             plans: vec![SavedPlan::new(UNTITLED, 0)],
             current: 0,
             naming: None,
             editing: None,
+            sharing: None,
+            shared: None,
+            upload: share::upload,
             removing: None,
             folder: None,
             written_targets: None,
@@ -514,7 +536,8 @@ impl Tonight {
                        "end": time_of_day(b.end - self.noon)})
             })
             .collect();
-        json!({"refocus": self.refocus, "park": self.park, "notes": self.notes, "blocks": blocks})
+        json!({"refocus": self.refocus, "park": self.park, "save_frames": self.save_frames,
+               "notes": self.notes, "blocks": blocks})
     }
 
     /// Show the current plan as it was saved, at the same hours of this night.
@@ -524,6 +547,7 @@ impl Tonight {
         (self.selected, self.dragging, self.dropped) = (None, None, None);
         self.refocus = body["refocus"].as_bool().unwrap_or(true);
         self.park = body["park"].as_bool().unwrap_or(true);
+        self.save_frames = body["save_frames"].as_bool().unwrap_or(true);
         self.notes = body["notes"].as_str().unwrap_or_default().to_owned();
         for t in &mut self.targets {
             (t.lp_filter, t.exposure_s) = (t.best_with_lp(), None);
@@ -811,7 +835,10 @@ impl Tonight {
     pub fn show(&mut self, ctx: &egui::Context, app: &Context, enabled: bool) -> Option<Action> {
         self.refresh(app.now);
         let below_menu = ctx.available_rect().top();
-        let asking = self.naming.is_some() || self.editing.is_some() || self.removing.is_some();
+        let asking = self.naming.is_some()
+            || self.editing.is_some()
+            || self.removing.is_some()
+            || self.sharing.is_some();
         let enabled = enabled && !asking;
         let mut action = None;
         egui::SidePanel::left("targets")
@@ -845,6 +872,7 @@ impl Tonight {
         self.naming_dialog(ctx, below_menu);
         self.editing_dialog(ctx, below_menu);
         self.removing_dialog(ctx, below_menu);
+        self.sharing_dialog(ctx, below_menu);
         action
     }
 
@@ -1012,6 +1040,99 @@ impl Tonight {
         }
     }
 
+    /// What the QR code of the plan depends on.
+    fn to_share(&self) -> Value {
+        json!([self.plans[self.current].name, self.snapshot()["blocks"]])
+    }
+
+    /// The whole plan for the Seestar app, also what has passed: it has hours, but no date.
+    fn share_request(&self) -> Result<Value, String> {
+        let mut plan = night::to_plan(&self.targets, &self.blocks, self.noon)?;
+        plan.plan_name = self.plans[self.current].name.clone();
+        Ok(share::request(plan, chrono::Utc::now().timestamp_millis()))
+    }
+
+    fn start_upload(&self, ctx: &egui::Context) -> Sharing {
+        let request = match self.share_request() {
+            Ok(request) => request,
+            Err(e) => return Sharing::Asking(Some(e)),
+        };
+        let (out, answer) = mpsc::channel();
+        let (upload, ctx) = (self.upload, ctx.clone());
+        std::thread::spawn(move || {
+            let _ = out.send(upload(&request)); // nobody waits if the dialog was closed
+            ctx.request_repaint();
+        });
+        Sharing::Uploading(answer)
+    }
+
+    fn sharing_dialog(&mut self, ctx: &egui::Context, below_menu: f32) {
+        let Some(mut sharing) = self.sharing.take() else { return };
+        if let Sharing::Uploading(answer) = &sharing {
+            let result = match answer.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("it was interrupted".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            match result.map(|link| link.and_then(|link| share::code(&link))) {
+                Some(Ok(image)) => {
+                    let sharp = egui::TextureOptions::NEAREST;
+                    let code = ctx.load_texture("plan_qr", image, sharp);
+                    self.shared = Some((self.to_share(), code.clone()));
+                    sharing = Sharing::Done(code);
+                }
+                Some(Err(e)) => sharing = Sharing::Asking(Some(format!("No QR code: {e}"))),
+                None => {}
+            }
+        }
+        let (mut create, mut close) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        let height = if matches!(sharing, Sharing::Done(_)) { 430.0 } else { 270.0 };
+        let title = "QR code for the Seestar app";
+        style::dialog(ctx, below_menu, vec2(420.0, height), title, |ui| {
+            if let Sharing::Done(code) = &sharing {
+                ui.label("Scan this with the Seestar app to import the plan.");
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    // Every module as wide as the others.
+                    let side = code.size()[0] as f32;
+                    ui.image((code.id(), egui::Vec2::splat(side * (290.0 / side).floor())));
+                });
+            } else {
+                ui.label(
+                    "The Seestar app gets the plan from ZWO\'s server, so Scopsy has to upload it \
+                     there: its name, and the targets with their times, exposures and filters.",
+                );
+                ui.label("Anyone with the code can read it, and it cannot be deleted.");
+                let text = "The app has steps of 10 minutes, so times are rounded to them. Notes \
+                            and the options below the plan are not included.";
+                ui.label(RichText::new(text).size(12.0).color(DIM));
+                if let Sharing::Asking(Some(problem)) = &sharing {
+                    let text = RichText::new(problem).size(12.0).color(AMBER);
+                    ui.add(egui::Label::new(text).truncate());
+                }
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &sharing {
+                Sharing::Asking(_) => {
+                    create = ui.add(primary("Create QR code")).clicked();
+                    close |= ui.button("Cancel").clicked();
+                }
+                Sharing::Uploading(_) => {
+                    close |= ui.button("Cancel").clicked();
+                    ui.label("Uploading...");
+                    ui.spinner();
+                }
+                Sharing::Done(_) => close |= ui.button("Close").clicked(),
+            });
+        });
+        if create {
+            sharing = self.start_upload(ctx);
+        }
+        if !close {
+            self.sharing = Some(sharing);
+        }
+    }
+
     /// Choosing a plan and making a new one, from the right.
     fn plan_picker(&mut self, ui: &mut egui::Ui) {
         if ui.add(egui::Button::new("New Plan").min_size(vec2(80.0, 26.0))).clicked() {
@@ -1024,7 +1145,8 @@ impl Tonight {
         }
         let mut chosen = self.current;
         egui::ComboBox::from_id_salt("plans")
-            .width(170.0)
+            // Without the label beside it, which must not get into the title.
+            .width((ui.available_width() - 90.0).clamp(80.0, 170.0))
             .truncate()
             .selected_text(&self.plans[self.current].name)
             .show_ui(ui, |ui| {
@@ -1463,9 +1585,23 @@ impl Tonight {
                 text = layout(name.to_owned());
                 margin = ((rect.width() - text.size().x) / 2.0).clamp(2.0, 8.0);
             }
-            let at = rect.left_center() + vec2(margin, -text.size().y / 2.0);
+            // The rest of the name below, as much of it as there is room for.
+            let rest = t.name[name.len()..].trim_start_matches([' ', '-']);
+            let room = rect.width() - 16.0;
+            let full = (!rest.is_empty() && room >= 30.0).then(|| {
+                let font = FontId::proportional(11.0);
+                let mut job = egui::text::LayoutJob::simple_singleline(rest.to_owned(), font, ink);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+                all.layout_job(job)
+            });
+            let height = text.size().y + full.as_ref().map_or(0.0, |f| f.size().y);
+            let at = rect.left_center() + vec2(margin, -height / 2.0);
             let inside = rect.shrink2(vec2(1.0, 0.0)).intersect(ui.clip_rect());
-            all.with_clip_rect(inside).galley(at, text, ink);
+            let inside = all.with_clip_rect(inside);
+            if let Some(full) = full {
+                inside.galley(pos2(rect.left() + 8.0, at.y + text.size().y), full, ink);
+            }
+            inside.galley(at, text, ink);
             r.context_menu(|ui| {
                 if ui.button("Take out of the plan").clicked() {
                     ui.close_menu();
@@ -1494,9 +1630,12 @@ impl Tonight {
         }
         let mut remove = None;
         egui::Frame::none().fill(style::SIDE_BG).rounding(4.0).inner_margin(10.0).show(ui, |ui| {
-            let column = (ui.available_width() / 6.5 - 12.0).max(80.0);
+            // Closer together in a small window, for the cross to stay in sight.
+            let width = ui.available_width();
+            let (column, gap) =
+                if width < 760.0 { (72.0, 6.0) } else { (width / 6.5 - 12.0, 12.0) };
             let grid = egui::Grid::new("plan").num_columns(7).min_col_width(column);
-            grid.spacing(vec2(12.0, 10.0)).show(ui, |ui| {
+            grid.spacing(vec2(gap, 10.0)).show(ui, |ui| {
                 for title in
                     ["Target", "Time", "Altitude", "Moon distance", "Exposure", "Filter", ""]
                 {
@@ -1510,11 +1649,18 @@ impl Tonight {
                         let name = RichText::new(&t.name).color(COLORS[t.color]).strong();
                         ui.add(egui::Label::new(name).wrap());
                     });
-                    ui.label(format!("{} to {}", clock(b.start), clock(b.end)));
-                    let (lo, hi) = track.range(b);
-                    let text = format!("{lo:.0}° to {hi:.0}°");
+                    let minutes = (b.end - b.start) / 60;
+                    let time = format!("{}h {:02}m", minutes / 60, minutes % 60);
+                    ui.label(format!("{} to {} ({time})", clock(b.start), clock(b.end)))
+                        .tip("In brackets: the integration time, if nothing is lost");
+                    let ((lo, lo_az), (hi, hi_az)) = track.extremes(b);
+                    let (from, to) = (compass(lo_az), compass(hi_az));
+                    let text = format!("{lo:.0}° {from} to {hi:.0}° {to}");
                     ui.label(match lo < self.min_altitude {
-                        true => RichText::new(text + ", too low").color(AMBER),
+                        true => {
+                            let low = if width < 760.0 { ", low" } else { ", too low" };
+                            RichText::new(text + low).color(AMBER)
+                        }
                         false => RichText::new(text),
                     });
                     let moon = track.moon_distance(b);
@@ -1559,6 +1705,23 @@ impl Tonight {
         }
     }
 
+    /// Opens the dialog with the QR code. As tall as the button that starts the plan.
+    fn qr_button(&mut self, ui: &mut egui::Ui) {
+        let ready = !self.blocks.is_empty() && self.night.is_some();
+        ui.add_enabled_ui(ready, |ui| {
+            let (_, r) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+            let r = style::draw_icon(ui, r, Icon::QrCode).disabled_tip("Schedule a target first");
+            if r.clicked() {
+                let now = self.to_share();
+                let same = self.shared.as_ref().filter(|(plan, _)| *plan == now);
+                self.sharing = Some(match same {
+                    Some((_, code)) => Sharing::Done(code.clone()),
+                    None => Sharing::Asking(None),
+                });
+            }
+        });
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui, app: &Context) -> Option<Action> {
         let mut action = None;
         ui.add_space(8.0);
@@ -1571,13 +1734,24 @@ impl Tonight {
                     .disabled_tip(why);
                 ui.checkbox(&mut self.park, "Park when finished").disabled_tip(why);
             });
-            ui.add_space(12.0);
+            ui.checkbox(&mut self.save_frames, "Save each frame").tip(
+                "Saves every exposure that is stacked as a file of its own, not only the stack. \
+                 They need space on the telescope. A continuous capture saves every exposure \
+                 anyway. The telescope keeps this setting and shares it with the phone app.",
+            );
+            // Closer together in a small window.
+            let small = size.x < 760.0;
+            ui.add_space(if small { 0.0 } else { 12.0 });
             ui.label("Minimum altitude");
             ui.add(egui::DragValue::new(&mut self.min_altitude).range(0.0..=80.0).suffix("°"))
                 .tip("Targets lower than this are marked");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if app.running {
-                    let text = "The telescope is running a plan.\nChanges here do not reach it.";
+                    self.qr_button(ui);
+                    let text = match small {
+                        true => "Plan running",
+                        false => "The telescope is running a plan.\nChanges here do not reach it.",
+                    };
                     ui.label(RichText::new(text).size(12.0).color(style::GREEN)).tip(
                         "It got its own copy at the start, with its times and whether to park. To \
                          change it, stop it and start the plan again.",
@@ -1589,12 +1763,14 @@ impl Tonight {
                     false if self.night.is_none() => Some("Enter your observing site first"),
                     false => app.blocked,
                 };
-                let button = primary("Start this plan").min_size(vec2(140.0, 36.0));
+                let button = primary("Start this plan").min_size(vec2(if small { 96.0 } else { 140.0 }, 36.0));
                 let r = ui.add_enabled(blocked.is_none(), button);
                 if r.disabled_tip(blocked.unwrap_or_default()).clicked() {
                     action = Some(self.start(app.now, app.plan_options));
                 }
-                if let Some(s) = app.exposure_s {
+                self.qr_button(ui);
+                // The table has it too, if there is no room for it here.
+                if let Some(s) = app.exposure_s.filter(|_| ui.available_width() > 95.0) {
                     let text = RichText::new(format!("{s} s exposures")).color(DIM);
                     ui.add(egui::Label::new(text).truncate()).tip(
                         "Set this under Capture in Live View. An exposure chosen in the table is used \
@@ -1817,11 +1993,30 @@ mod tests {
             });
             found.unwrap_or_else(|| panic!("{text}"))
         };
-        let (altitude, start) = (place("Minimum altitude"), place("Start this plan"));
-        assert!(
-            altitude.max.x + 70.0 < start.min.x && start.max.x < 984.0,
-            "{altitude:?} {start:?}"
-        );
+        let (altitude, start) = (place("20°"), place("Start this plan"));
+        let buttons: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.height() == 36.0 => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let qr = buttons.iter().find(|r| r.width() == 36.0).expect("the QR code");
+        assert!(altitude.max.x + 6.0 < qr.min.x, "{altitude:?} {qr:?}");
+        assert!(qr.max.x + 6.0 < start.min.x && start.max.x < 984.0, "{qr:?} {start:?}");
+        assert!(buttons.iter().any(|r| r.width() > 90.0 && r.y_range() == qr.y_range()));
+
+        let app = Context { running: true, ..app };
+        let mut frame = || b.ctx.clone().run(input(), |ctx| drop(b.tonight.show(ctx, &app, true)));
+        frame();
+        let shapes = frame().shapes;
+        let running = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Plan running" => Some(t),
+            _ => None,
+        });
+        let running = running.expect("that it runs");
+        assert_eq!(running.galley.rows.len(), 1);
+        assert!(altitude.max.x + 6.0 < running.visual_bounding_rect().min.x);
     }
 
     #[test]
@@ -1838,8 +2033,11 @@ mod tests {
             modifiers: Default::default(),
         }]);
         b.frame(vec![Event::Text("\"Trees\" east".into())]);
+        let save = b.find("Save each frame");
+        b.drag(save, save);
         let mut again = Tonight::load(&b.tonight.settings(), None);
         assert_eq!(again.notes, "Dew after 2.\n\"Trees\" east");
+        assert!(!again.save_frames);
         again.refresh(b.now + 86_400); // the next night
         assert_eq!(again.notes, b.tonight.notes);
     }
@@ -2060,6 +2258,134 @@ mod tests {
         for name in ["M 31", "m 31 Andromeda Galaxy", "M 31 - Andromeda Galaxy"] {
             assert!(has_designation(name, "M 31") && !has_designation(name, "M 3"), "{name}");
         }
+    }
+
+    #[test]
+    fn a_block_shows_the_rest_of_the_name_below_the_designation() {
+        let mut b = Bench::new();
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.3));
+        b.tonight.targets[0].name = "M 31 Andromeda Galaxy".into();
+        let block = b.tonight.blocks[0];
+        let line = b.tonight.drop_area;
+        let mut lines = |length: i64| {
+            b.tonight.blocks[0].end = block.start + length;
+            let found = b.frame(vec![]).1.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) if t.pos.y > line.bottom() - 34.0 => {
+                    let inside = t.visual_bounding_rect();
+                    (inside.bottom() <= line.bottom() && inside.left() > line.left())
+                        .then(|| t.galley.rows.iter().map(|r| r.text()).collect::<String>())
+                }
+                _ => None,
+            });
+            found.collect::<Vec<_>>()
+        };
+        let long = lines(3 * 3600);
+        assert!(long.contains(&"Andromeda Galaxy".into()), "{long:?}");
+        assert!(long.iter().any(|t| t.starts_with("M 31, ")), "{long:?}");
+        let cut = lines(3600);
+        assert!(cut.iter().any(|t| t.starts_with("And") && t.ends_with('…')), "{cut:?}");
+        let narrow = lines(600);
+        assert!(!narrow.iter().any(|t| t.contains("And") || t.contains('…')), "{narrow:?}");
+    }
+
+    #[test]
+    fn the_table_shows_the_integration_time_and_fits() {
+        let mut b = Bench::new();
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.3));
+        b.tonight.blocks[0].end = b.tonight.blocks[0].start + 9900;
+        let block = b.tonight.blocks[0];
+        let (start, end) = (clock(block.start), clock(block.end));
+        b.find(&format!("{start} to {end} (2h 45m)"));
+        b.tonight.blocks[0].end -= 2700;
+        b.find(&format!("{start} to {} (2h 00m)", clock(block.end - 2700)));
+        b.tonight.blocks[0].end += 2700;
+        // Calculated apart from this: azimuth 286° and 252°.
+        b.find("42° W to 66° W");
+        b.tonight.min_altitude = 60.0;
+
+        // In the smallest window too.
+        let app = Context {
+            now: b.now,
+            blocked: None,
+            running: false,
+            plan_options: true,
+            old_firmware: false,
+            exposure_s: Some(20),
+            catalog: &b.catalog,
+        };
+        let size = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
+        let input = || RawInput { screen_rect: Some(size), ..Default::default() };
+        let mut frame = || b.ctx.clone().run(input(), |ctx| drop(b.tonight.show(ctx, &app, true)));
+        frame();
+        frame();
+        let shapes = frame().shapes;
+        let place = |text: &str| {
+            let found = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(text) => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("{text}"))
+        };
+        place(" W, low");
+        // Two letters more for each direction, as in NW, would fit too.
+        assert!(place("✖").max.x + 20.0 < 980.0, "{:?}", place("✖"));
+        let (title, label) = (place(" night, "), place("Select Plan:"));
+        assert!(title.max.x + 4.0 < label.min.x, "{title:?} {label:?}");
+    }
+
+    #[test]
+    fn the_qr_code_is_made_only_after_asking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static UPLOADS: AtomicUsize = AtomicUsize::new(0);
+        let mut b = Bench::new();
+        b.tonight.upload = |request| {
+            assert_eq!(request["metadata"]["targetCount"], 1);
+            match UPLOADS.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("no internet".into()),
+                _ => Ok("https://app.zwoastro.com/Seestar/plan?id=sh0xivw4".into()),
+            }
+        };
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.3));
+        // Left of the button that starts the plan.
+        let start = b.find("Start this plan");
+        let button = pos2(start.x - 70.0 - 8.0 - 18.0, start.y);
+        b.drag(button, button);
+        b.find("QR code for the Seestar app");
+        assert_eq!(UPLOADS.load(Ordering::SeqCst), 0);
+
+        let wait = |b: &mut Bench| {
+            for _ in 0..200 {
+                b.frame(vec![]);
+                if !matches!(b.tonight.sharing, Some(Sharing::Uploading(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no answer");
+        };
+        b.click("Create QR code");
+        wait(&mut b);
+        b.find("No QR code: no internet");
+        b.click("Create QR code");
+        wait(&mut b);
+        b.find("Scan this with the Seestar app to import the plan.");
+        b.click("Close");
+        assert!(b.tonight.sharing.is_none());
+
+        // The same plan has its code already, a changed one has not.
+        b.drag(button, button);
+        b.find("Scan this with the Seestar app to import the plan.");
+        b.click("Close");
+        b.tonight.blocks[0].end += 600;
+        b.drag(button, button);
+        b.find("Create QR code");
+        b.click("Cancel");
+        assert_eq!(UPLOADS.load(Ordering::SeqCst), 2);
     }
 
     #[test]

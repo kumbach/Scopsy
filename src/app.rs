@@ -1035,7 +1035,7 @@ impl App {
 
     fn send_plan(&mut self, plan: seestar::plan::Plan, exposure: Option<u32>) {
         let Some(s) = self.session() else { return };
-        s.start_plan(plan, exposure);
+        s.start_plan(plan, exposure, self.tonight.save_frames);
         self.reset_live();
         // Locks moving and focusing at once; the next status corrects it if
         // the telescope refuses.
@@ -5282,6 +5282,11 @@ mod tests {
         b.app.tonight.targets[0].exposure_s = Some(5);
         b.click("Park when finished");
         assert!(!b.app.tonight.park);
+        // Whatever it was before, the plan changes it.
+        let scope = b.app.session().unwrap().scope.clone();
+        scope.set_save_frames(true).unwrap();
+        b.click("Save each frame");
+        assert!(!b.app.tonight.save_frames);
         // The other target has the general exposure, and there can be only one.
         for answer in ["Cancel", "Start plan"] {
             b.click("Start this plan");
@@ -5299,6 +5304,7 @@ mod tests {
             (&setting["viewplan_gohome"], &setting["plan_target_af"]),
             (&false.into(), &true.into())
         );
+        assert_eq!(scope.saves_frames().unwrap(), Some(false));
         assert!(b.app.plan_running());
         assert!(b
             .find("The telescope is running a plan.\nChanges here do not reach it.")

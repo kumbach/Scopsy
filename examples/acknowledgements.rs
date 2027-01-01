@@ -95,6 +95,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let file = match name {
                 "accesskit_winit" => "apache-2.0.txt",
                 "clipboard-win" => "boost.txt",
+                "qrcodegen" => "qrcodegen.txt",
                 _ if repository.contains("emilk/egui") => "egui.txt",
                 _ if repository.contains("AccessKit/") => "accesskit.txt",
                 _ => return Err(format!("{name} {version} has no licence file").into()),

@@ -15,6 +15,7 @@ mod review;
 mod search;
 mod session;
 mod settings;
+mod share;
 mod sky;
 mod store;
 mod style;
