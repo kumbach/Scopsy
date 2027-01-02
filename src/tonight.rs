@@ -54,6 +54,8 @@ pub struct Context<'a> {
     /// The telescope's general exposure setting, in seconds.
     pub exposure_s: Option<u32>,
     pub catalog: &'a Catalog,
+    /// The names of the scripts that there are.
+    pub scripts: &'a [String],
 }
 
 /// A saved plan that is ready to be sent.
@@ -62,6 +64,7 @@ pub struct Ready {
     /// The smallest distance of a target from the Sun, in degrees.
     pub sun: f64,
     pub save_frames: bool,
+    pub script: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -70,6 +73,8 @@ pub enum Action {
     /// the Sun, in degrees.
     Start(Box<Plan>, f64),
     Problem(String),
+    /// Another script, or none, was chosen for the plan that is open.
+    Script,
 }
 
 struct Dragging {
@@ -138,6 +143,8 @@ pub struct Tonight {
     pub park: bool,
     /// Save every exposure as a file, not only the stacks.
     pub save_frames: bool,
+    /// The script that runs when the plan completes.
+    pub script: Option<String>,
     pub notes: String,
     /// Every plan. The entry of the current one is brought up to date when
     /// saving or changing to another.
@@ -165,6 +172,8 @@ pub struct Tonight {
     own_site: bool,
     lat: String,
     lon: String,
+    /// A plan was renamed, from and to, since the app asked.
+    pub renamed: Option<(String, String)>,
     /// What the telescope last reported.
     scope_site: Option<Site>,
     name: String,
@@ -289,6 +298,7 @@ impl Default for Tonight {
             refocus: true,
             park: true,
             save_frames: true,
+            script: None,
             notes: String::new(),
             plans: vec![SavedPlan::new(UNTITLED, 0)],
             current: 0,
@@ -305,6 +315,7 @@ impl Default for Tonight {
             own_site: false,
             lat: String::new(),
             lon: String::new(),
+            renamed: None,
             scope_site: None,
             name: String::new(),
             search: Search::default(),
@@ -558,7 +569,7 @@ impl Tonight {
             })
             .collect();
         json!({"refocus": self.refocus, "park": self.park, "save_frames": self.save_frames,
-               "notes": self.notes, "blocks": blocks})
+               "script": self.script, "notes": self.notes, "blocks": blocks})
     }
 
     /// Show the current plan as it was saved, at the same hours of this night.
@@ -569,6 +580,7 @@ impl Tonight {
         self.refocus = body["refocus"].as_bool().unwrap_or(true);
         self.park = body["park"].as_bool().unwrap_or(true);
         self.save_frames = body["save_frames"].as_bool().unwrap_or(true);
+        self.script = body["script"].as_str().map(str::to_owned);
         self.notes = body["notes"].as_str().unwrap_or_default().to_owned();
         for t in &mut self.targets {
             (t.lp_filter, t.exposure_s) = (t.best_with_lp(), None);
@@ -656,7 +668,8 @@ impl Tonight {
                 Err(e) => return Err(format!("Could not rename the file: {e}")),
             }
         }
-        plan.name = name;
+        let old = std::mem::replace(&mut plan.name, name.clone());
+        self.renamed = Some((old, name));
         let _ = self.write_plans(); // a problem is reported by the next save
         Ok(())
     }
@@ -904,9 +917,11 @@ impl Tonight {
         }
         match self.start(now, plan_options) {
             Action::Start(plan, sun) => {
-                Ok(Ready { plan: *plan, sun, save_frames: self.save_frames })
+                let script = self.script.clone();
+                Ok(Ready { plan: *plan, sun, save_frames: self.save_frames, script })
             }
             Action::Problem(e) => Err(e),
+            Action::Script => unreachable!("only from the footer"),
         }
     }
 
@@ -963,6 +978,7 @@ impl Tonight {
             "refocus": self.refocus,
             "park": self.park,
             "save_frames": self.save_frames,
+            "script": self.script,
             "notes": self.notes.trim(),
             "targets": targets.collect::<Vec<_>>(),
             "problem": self.ready(now, true).err(),
@@ -1893,9 +1909,47 @@ impl Tonight {
         });
     }
 
+    /// The name of the plan that is open.
+    pub fn plan_name(&self) -> &str {
+        &self.plans[self.current].name
+    }
+
+    /// Which script runs at the end. Returns whether another was chosen.
+    fn script_row(&mut self, ui: &mut egui::Ui, scripts: &[String]) -> bool {
+        let before = self.script.clone();
+        ui.horizontal(|ui| {
+            ui.label("When the plan completes, run");
+            let there = self.script.as_ref().is_none_or(|s| scripts.contains(s));
+            let name = self.script.as_deref().unwrap_or("No script");
+            let name = RichText::new(name);
+            let name = if there { name } else { name.color(AMBER) };
+            let list = egui::ComboBox::from_id_salt("plan_script").width(220.0).truncate();
+            let list = list.selected_text(name).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.script, None, "No script");
+                for s in scripts {
+                    ui.selectable_value(&mut self.script, Some(s.clone()), s);
+                }
+            });
+            list.response.tip(
+                "Runs on this computer once the plan has completed and the telescope has parked, \
+                 but not if the plan is stopped. Scopsy has to be open and connected then. What \
+                 the script prints is in the log. A change also counts for this plan while it is \
+                 running. Write scripts under ☰ / Scripts",
+            );
+            if !there {
+                ui.label(RichText::new("This script is no longer there").size(12.0).color(AMBER));
+            }
+        });
+        self.script != before
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui, app: &Context) -> Option<Action> {
         let mut action = None;
         ui.add_space(8.0);
+        if self.script_row(ui, app.scripts) {
+            action = Some(Action::Script);
+        }
+        ui.add_space(4.0);
         let size = vec2(ui.available_width(), 36.0);
         let row = egui::Layout::left_to_right(egui::Align::Center);
         ui.allocate_ui_with_layout(size, row, |ui| {
@@ -1921,7 +1975,7 @@ impl Tonight {
                     self.qr_button(ui);
                     let text = match small {
                         true => "Plan running",
-                        false => "The telescope is running a plan.\nChanges here do not reach it.",
+                        false => "The telescope is running a plan.\nOnly the script can still change.",
                     };
                     ui.label(RichText::new(text).size(12.0).color(style::GREEN)).tip(
                         "It got its own copy at the start, with its times and whether to park. To \
@@ -2023,6 +2077,7 @@ mod tests {
                 old_firmware: false,
                 exposure_s: Some(20),
                 catalog: &self.catalog,
+                scripts: &[],
             };
             let mut action = None;
             let out = self.ctx.clone().run(input, |ctx| {
@@ -2175,6 +2230,7 @@ mod tests {
             old_firmware: false,
             exposure_s: Some(20),
             catalog: &b.catalog,
+            scripts: &[],
         };
         let size = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
         let input = || RawInput { screen_rect: Some(size), ..Default::default() };
@@ -2335,6 +2391,7 @@ mod tests {
         b.drag(row, b.line(0.4));
         b.tonight.targets[0].exposure_s = Some(10);
         b.tonight.save_frames = false;
+        b.tonight.script = Some("end.ps1".into());
         b.tonight.notes = "first ".into();
         b.tonight.new_plan("Galaxies".into());
         let before = (b.tonight.snapshot(), b.tonight.settings(), b.tonight.targets.clone());
@@ -2358,6 +2415,10 @@ mod tests {
 
         let ready = b.tonight.ready_plan(UNTITLED, now, true).ok().unwrap();
         assert_eq!((ready.plan.plan_name.as_str(), ready.save_frames), (UNTITLED, false));
+        assert_eq!(
+            (ready.script.as_deref(), &plans[1]["script"]),
+            (Some("end.ps1"), &json!("end.ps1"))
+        );
         assert_eq!(ready.plan.targets[0].exposure(), Some(10));
         assert!(ready.sun > 30.0);
         for name in ["Galaxies", "galaxies"] {
@@ -2623,6 +2684,7 @@ mod tests {
             old_firmware: false,
             exposure_s: Some(20),
             catalog: &b.catalog,
+            scripts: &[],
         };
         let size = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
         let input = || RawInput { screen_rect: Some(size), ..Default::default() };

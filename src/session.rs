@@ -20,6 +20,7 @@ use seestar::plan::Plan;
 use seestar::stars::{measure_exposure, Measurement};
 
 use crate::live::lock;
+use crate::scripts::{self, AfterPlan, Running, Verdict as Script};
 use crate::sky::Site;
 use crate::weather::{self, Weather};
 
@@ -50,6 +51,12 @@ pub enum Msg {
         result: Result<String, String>,
     },
     Progress(u64, u64, String),
+    ScriptStarted(Arc<Running>),
+    /// Something a script has printed, with its name.
+    Printed(String, String),
+    /// A script has ended, or did not run. Not about a session: it goes on without one.
+    ScriptDone(String, Result<String, String>),
+    ScriptEnded(Arc<Running>),
     /// The telescope refused an exposure; `actual` is the one it still uses.
     ExposureRejected {
         session: u64,
@@ -98,6 +105,33 @@ impl Outbox {
         let _ = self.tx.send(msg);
         self.ctx.request_repaint();
     }
+}
+
+/// Run a script and report its output and how it went.
+pub fn run_script(path: PathBuf, out: &Outbox) {
+    let out = out.clone();
+    thread::spawn(move || {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let running = Arc::new(Running::new(&name));
+        out.send(Msg::ScriptStarted(running.clone()));
+        let result =
+            scripts::run(&path, &running, |line| out.send(Msg::Printed(name.clone(), line)));
+        out.send(Msg::ScriptEnded(running));
+        out.send(Msg::ScriptDone(name, result));
+    });
+}
+
+/// Run the script of the plan if that has completed.
+fn apply_script(after: &AfterPlan, status: &Status, out: &Outbox) {
+    let (script, text) = match after.check(status) {
+        Script::Wait => return,
+        Script::Run(path) => return run_script(path, out),
+        Script::NotCompleted(script) => (script, "did not run, as the plan did not complete"),
+        Script::Missed(script) => {
+            (script, "did not run, as the plan ended while Scopsy was not connected")
+        }
+    };
+    out.send(Msg::ScriptDone(script, Err(text.into())));
 }
 
 pub fn find(out: &Outbox) {
@@ -320,6 +354,7 @@ pub struct Session {
     cancel_download: Arc<AtomicBool>,
     /// Of the continuous capture that is running, if it has one.
     pub limit: SharedLimit,
+    after_plan: Arc<AfterPlan>,
 }
 
 impl Drop for Session {
@@ -330,7 +365,8 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub fn new(id: u64, scope: Seestar, out: Outbox) -> Self {
+    pub fn new(id: u64, scope: Seestar, out: Outbox, after_plan: Arc<AfterPlan>) -> Self {
+        after_plan.connected();
         let (notices, o) = (scope.subscribe(), out.clone());
         thread::spawn(move || {
             for notice in notices {
@@ -339,7 +375,8 @@ impl Session {
         });
         let limit = SharedLimit::default();
         let (s, o, l) = (scope.clone(), out.clone(), limit.clone());
-        // The limit is applied here because the window may not draw while minimized.
+        let after = after_plan.clone();
+        // The limit and the script are applied here because the window may not draw while minimized.
         thread::spawn(move || loop {
             match s.status() {
                 Ok(status) => {
@@ -347,6 +384,7 @@ impl Session {
                         let name = "Continuous capture".into();
                         o.send(Msg::Done { session: id, op: None, name, result });
                     }
+                    apply_script(&after, &status, &o);
                     o.send(Msg::Status(id, Box::new(status)))
                 }
                 Err(seestar::Error::Closed) => return,
@@ -354,7 +392,7 @@ impl Session {
             }
             thread::sleep(Duration::from_secs(3));
         });
-        Session { id, scope, out, cancel_download: Default::default(), limit }
+        Session { id, scope, out, cancel_download: Default::default(), limit, after_plan }
     }
 
     /// Run a command in the background and report how it went.
@@ -399,6 +437,7 @@ impl Session {
     /// that is set. With `save_frames` every exposure is saved, not only the stacks.
     pub fn start_plan(&self, plan: Plan, exposure: Option<u32>, save_frames: bool) {
         let (out, session) = (self.out.clone(), self.id);
+        let after = self.after_plan.clone();
         self.run(None, "Plan", move |scope, _| {
             // The plan's times are read against the telescope's own clock.
             scope.pi_set_time_now()?;
@@ -421,8 +460,13 @@ impl Session {
                 Err(seestar::Error::Command { .. } | seestar::Error::Protocol(_)) => true,
                 Err(e) => return Err(e),
             };
-            scope.set_view_plan(&plan)?;
+            let result = scope.set_view_plan(&plan);
+            let kept = after.answered(result.is_ok());
+            result?;
             let mut sent = String::from("sent, the telescope starts it now");
+            if let Err(problem) = kept {
+                sent += &format!(". {problem}");
+            }
             if refused {
                 let wanted = if save_frames { "on" } else { "off" };
                 sent += &format!(". It did not let Scopsy switch {wanted} saving each frame");
@@ -642,7 +686,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let out = Outbox { tx, ctx: egui::Context::default() };
         let scope = Seestar::connect_with("127.0.0.1", Options::default()).unwrap();
-        let mut s = Session::new(1, scope, out);
+        let mut s = Session::new(1, scope, out, Default::default());
         let dest = std::env::temp_dir().join(format!("scopsy-{}", std::process::id()));
         let names = |n: usize| (0..n).map(|i| format!("{i}.fit")).collect::<Vec<_>>();
         let finish = || loop {

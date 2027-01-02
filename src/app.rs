@@ -27,6 +27,7 @@ use crate::live::{lock, Latest, Live, Picture, Shared};
 use crate::logfile::LogFile;
 use crate::night;
 use crate::review::{self, Stacks};
+use crate::scripts::{self, AfterPlan, Running, Scripts};
 use crate::search::{self, Search};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
 use crate::settings;
@@ -262,6 +263,10 @@ pub struct App {
     /// Why plans cannot be saved, once the user has been told.
     save_problem: Option<String>,
     live: Option<Live>,
+    scripts: Scripts,
+    running_scripts: Vec<Arc<Running>>,
+    /// What runs when the plan completes.
+    after_plan: Arc<AfterPlan>,
     stacks: Stacks,
     /// Name, start and end of the targets of the plan that was sent last.
     sent: Vec<(String, i64, i64)>,
@@ -374,6 +379,9 @@ impl App {
             move_failed: false,
             stop_pressed: None,
             tab: Tab::Live,
+            scripts: Scripts::new(folder.as_deref()),
+            running_scripts: Vec::new(),
+            after_plan: Arc::new(AfterPlan::load(folder.as_deref())),
             stacks: Stacks::load(folder.as_deref()),
             sent: Vec::new(),
             sky: SkyView::load(&saved["sky"]),
@@ -491,7 +499,7 @@ impl App {
         }
         let now = chrono::Utc::now().timestamp();
         let options = self.status.device.firmware_int.is_some_and(|v| v >= 2900);
-        let tonight::Ready { mut plan, sun, save_frames } =
+        let tonight::Ready { mut plan, sun, save_frames, script } =
             match self.tonight.ready_plan(name, now, options) {
                 Ok(ready) => ready,
                 Err(problem) => return (409, problem),
@@ -513,7 +521,7 @@ impl App {
             }
         };
         self.note(PANEL_TEXT, format!("The plan {name} was started on a phone"));
-        self.send_plan(plan, exposure, save_frames);
+        self.send_plan(plan, exposure, save_frames, script);
         (200, "ok".into())
     }
 
@@ -798,7 +806,8 @@ impl App {
         self.status = ready.status;
         self.host = ready.host;
         self.serial = self.status.device.serial.clone();
-        self.link = Link::Online(Session::new(id, ready.scope, self.out.clone()));
+        self.link =
+            Link::Online(Session::new(id, ready.scope, self.out.clone(), self.after_plan.clone()));
         let model = self.status.device.model.clone().unwrap_or("telescope".into());
         let firmware = self.status.device.firmware.clone().unwrap_or("unknown".into());
         self.say(GREEN, format!("Connected to {model} at {ip}, firmware {firmware}"));
@@ -826,7 +835,14 @@ impl App {
     // ── messages from the background ────────────────────────────────────
 
     fn receive(&mut self) {
-        while let Ok(msg) = self.inbox.try_recv() {
+        // A script can print without end, and the window has to go on: STOP is in it.
+        let began = Instant::now();
+        loop {
+            if began.elapsed() > Duration::from_millis(50) {
+                self.out.ctx.request_repaint();
+                break;
+            }
+            let Ok(msg) = self.inbox.try_recv() else { break };
             let current = self.session().map(|s| s.id);
             match msg {
                 Msg::Found(result) => {
@@ -927,6 +943,16 @@ impl App {
                         }
                     }
                 }
+                Msg::ScriptStarted(script) => {
+                    self.note(PANEL_TEXT, format!("{}: started", script.name));
+                    self.running_scripts.push(script);
+                }
+                Msg::ScriptEnded(script) => {
+                    self.running_scripts.retain(|s| !Arc::ptr_eq(s, &script));
+                }
+                Msg::Printed(name, text) => self.note(PANEL_TEXT, format!("{name}: {text}")),
+                Msg::ScriptDone(name, Ok(text)) => self.say(GREEN, format!("{name}: {text}")),
+                Msg::ScriptDone(name, Err(text)) => self.say(RED, format!("{name}: {text}")),
                 Msg::ExposureRejected { session, wanted, actual } if current == Some(session) => {
                     // Leave it alone if another one was picked meanwhile.
                     if self.exposure_s == Some(wanted) {
@@ -1132,12 +1158,32 @@ impl App {
     /// Start a plan, or ask first if its targets want different exposures.
     fn start_plan(&mut self, plan: seestar::plan::Plan) {
         match self.exposure_for(&plan) {
-            Ok(exposure) => self.send_plan(plan, exposure, self.tonight.save_frames),
+            Ok(exposure) => {
+                let script = self.tonight.script.clone();
+                self.send_plan(plan, exposure, self.tonight.save_frames, script)
+            }
             Err(first) => self.confirm = Some(Confirm::OneExposure(first, Box::new(plan))),
         }
     }
 
-    fn send_plan(&mut self, plan: seestar::plan::Plan, exposure: Option<u32>, save_frames: bool) {
+    /// `script` is what runs when the plan completes.
+    fn send_plan(
+        &mut self,
+        plan: seestar::plan::Plan,
+        exposure: Option<u32>,
+        save_frames: bool,
+        script: Option<String>,
+    ) {
+        if self.session().is_none() {
+            return;
+        }
+        if let Some(name) = &script {
+            if !self.scripts.path(name).is_some_and(|p| p.is_file()) {
+                let text = format!("The script {name} is not there to run after the plan");
+                self.note(style::AMBER, text);
+            }
+        }
+        self.after_plan.set(&plan.plan_name, script, plan.park_at_end == Some(true));
         let Some(s) = self.session() else { return };
         let times = night::planned_times(&plan, chrono::Utc::now().timestamp());
         s.start_plan(plan, exposure, save_frames);
@@ -2232,6 +2278,7 @@ impl App {
                 ui.label(self.status.device.model.as_deref().unwrap_or("Seestar"));
                 ui.add_space(12.0);
             }
+            scripts::stop_buttons(ui, &self.running_scripts);
             // When the next second starts.
             let rest = 1000 - now.timestamp_subsec_millis().min(999);
             ui.ctx().request_repaint_after(Duration::from_millis(rest.into()));
@@ -2496,6 +2543,12 @@ impl App {
             }
         });
         ui.separator();
+        if ui.add_enabled(self.home.is_some(), egui::Button::new("Scripts...")).clicked() {
+            ui.close_menu();
+            self.close_dialogs();
+            self.scripts.open = true;
+        }
+        ui.separator();
         if ui.button("Preferences...").clicked() {
             ui.close_menu();
             self.close_dialogs();
@@ -2530,6 +2583,7 @@ impl App {
         self.capture_dialog = false;
         self.preferences = None;
         self.about = None;
+        self.scripts.close();
         self.test_notice = false;
         self.close_align_dialog();
         self.confirm = None;
@@ -2820,6 +2874,30 @@ impl App {
         ctx.request_repaint_after(Duration::from_secs(30));
     }
 
+    /// Use the script that was chosen in Plan also for the plan that is running, if it is
+    /// the same one.
+    fn script_changed(&mut self) {
+        let t = &self.tonight;
+        let now = chrono::Utc::now().timestamp();
+        // Not known by its name, it has to have the target of the moment.
+        let fits = self.planned_target().is_some_and(|target| {
+            t.times(&target, now).iter().any(|&(start, end)| (start..end).contains(&now))
+        });
+        let script = t.script.clone();
+        match self.after_plan.change(t.plan_name(), script.clone(), fits, t.park) {
+            Ok(true) => {
+                let script = script.unwrap_or("No script".into());
+                self.say(GREEN, format!("{script} will run when the running plan completes"));
+            }
+            Ok(false) if self.plan_running() => self.say(
+                style::AMBER,
+                "Another plan is running, so this script counts from the next start of this plan",
+            ),
+            Ok(false) => {}
+            Err(problem) => self.say(RED, problem),
+        }
+    }
+
     fn tonight_screen(&mut self, ctx: &egui::Context, enabled: bool) {
         let blocked = self.goto_blocked();
         let exposure = self.exposure_s.filter(|_| self.session().is_some());
@@ -2832,6 +2910,7 @@ impl App {
             old_firmware: firmware.is_some_and(|v| v < 2900),
             exposure_s: exposure,
             catalog: &self.catalog,
+            scripts: self.scripts.list(),
         };
         match self.tonight.show(ctx, &context, enabled) {
             Some(tonight::Action::Start(plan, sun)) if sun < SUN_LIMIT_DEG => {
@@ -2839,7 +2918,11 @@ impl App {
             }
             Some(tonight::Action::Start(plan, _)) => self.start_plan(*plan),
             Some(tonight::Action::Problem(text)) => self.say(RED, text),
+            Some(tonight::Action::Script) => self.script_changed(),
             None => {}
+        }
+        if let Some((old, new)) = self.tonight.renamed.take() {
+            self.after_plan.rename(&old, &new);
         }
         // The line that shows the time has to move.
         ctx.request_repaint_after(Duration::from_secs(30));
@@ -3170,7 +3253,9 @@ impl App {
                     // Something may have started while the question was open.
                     if self.idle() {
                         plan.targets.iter_mut().for_each(|t| t.set_exposure(seconds));
-                        self.send_plan(*plan, Some(seconds), self.tonight.save_frames);
+                        let script = self.tonight.script.clone();
+                        let save_frames = self.tonight.save_frames;
+                        self.send_plan(*plan, Some(seconds), save_frames, script);
                     } else {
                         self.say(RED, "The plan was not started: the telescope is busy");
                     }
@@ -3266,6 +3351,7 @@ impl App {
         let modal = self.connect_dialog.is_some()
             || self.preferences.is_some()
             || self.about.is_some()
+            || self.scripts.open
             || self.test_notice
             || self.align_dialog.is_some()
             || self.target_dialog
@@ -3315,6 +3401,9 @@ impl App {
         self.show_connect_dialog(ctx);
         self.show_preferences(ctx, below_menu);
         self.show_about(ctx, below_menu);
+        if let Some(path) = self.scripts.show(ctx, below_menu, &self.running_scripts) {
+            session::run_script(path, &self.out);
+        }
         self.test_notice_dialog(ctx, below_menu);
         self.show_align_dialog(ctx, below_menu);
         self.show_target_dialog(ctx, below_menu);
@@ -5539,6 +5628,138 @@ mod tests {
     }
 
     #[test]
+    fn scripts_are_managed_in_their_dialog() {
+        let temp = store::tests::Temp::new("scripts-dialog");
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, Some(temp.0.clone())), ctx };
+        b.app.scripts.recycle_for_tests();
+        b.menu(&["Scripts..."]);
+        assert!(b.find("There are no scripts yet.").is_some());
+        b.click("Add...");
+        b.frame(vec![]);
+        b.frame(vec![Input::Text("Good night".into())]);
+        b.click("PowerShell");
+        b.click("Batch");
+        // Into the text, below the name.
+        let text = b.find("Name").unwrap() + egui::vec2(100.0, 80.0);
+        b.drag(text, text);
+        b.frame(vec![Input::Text("@echo Sleep well".into())]);
+        // Another dialog does not lose it.
+        b.menu(&["Preferences..."]);
+        b.click("Cancel");
+        b.menu(&["Scripts..."]);
+        b.click("Save");
+        let file = temp.0.join("scripts").join("Good night.bat");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "@echo Sleep well");
+        b.frame(vec![]);
+        b.click("Edit...");
+        b.frame(vec![]);
+        b.frame(vec![Input::Text("@rem ".into())]);
+        b.click("Cancel");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "@echo Sleep well");
+        #[cfg(windows)]
+        {
+            b.click("Run now");
+            b.wait("the script", |a| a.log.iter().any(|l| l.2 == "Good night.bat: finished"));
+            assert!(b.app.log.iter().any(|l| l.2 == "Good night.bat: Sleep well"));
+            // It can be stopped in the dialog and in the bottom bar.
+            store::write_file(&file, "@ping -n 60 127.0.0.1 >nul").unwrap();
+            for dialog in [true, false] {
+                assert!(b.find("Stop script").is_none());
+                b.app.log.clear();
+                (0..60).for_each(|_| drop(b.frame(vec![])));
+                b.click("Run now");
+                b.wait("the script", |a| a.running_scripts.len() == 1);
+                if !dialog {
+                    b.click("Close");
+                }
+                assert!(b.find("Good night.bat is running").is_some());
+                b.click("Stop script");
+                b.wait("its end", |a| a.log.iter().any(|l| l.2 == "Good night.bat: stopped"));
+                assert!(b.app.running_scripts.is_empty());
+                b.menu(&["Scripts..."]);
+            }
+        }
+        // It can be chosen for a plan, and stays chosen when it is gone.
+        b.click("Close");
+        b.click("Plan");
+        b.click("No script");
+        b.frame(vec![]);
+        b.click("Good night.bat");
+        assert_eq!(b.app.tonight.script.as_deref(), Some("Good night.bat"));
+        let said =
+            |b: &Bench, text: &str| b.app.message.as_ref().is_some_and(|m| m.1.starts_with(text));
+        assert!(!said(&b, "Good night.bat will run"), "no plan is running");
+        // The plan that is running gets it at once.
+        b.app.after_plan.set(b.app.tonight.plan_name(), None, false);
+        b.click("Good night.bat");
+        b.frame(vec![]);
+        b.click("No script");
+        assert!(said(&b, "No script will run when"));
+        b.click("No script");
+        b.frame(vec![]);
+        b.click("Good night.bat");
+        assert!(said(&b, "Good night.bat will run when"));
+        // Another one does not.
+        b.app.after_plan.set("another", None, false);
+        b.app.status.plan_state = Some("working".into());
+        b.click("Good night.bat");
+        b.frame(vec![]);
+        b.click("No script");
+        assert!(said(&b, "Another plan is running"));
+        b.app.status.plan_state = None;
+        b.click("No script");
+        b.frame(vec![]);
+        b.click("Good night.bat");
+        b.menu(&["Scripts..."]);
+        b.click("Delete...");
+        b.frame(vec![]);
+        assert!(b.find("Delete Good night.bat?").is_some() && b.find("Add...").is_some());
+        b.click("Cancel");
+        assert!(file.exists() && b.app.scripts.open);
+        (0..60).for_each(|_| drop(b.frame(vec![])));
+        b.click("Delete...");
+        b.frame(vec![]);
+        assert!(file.exists(), "not before it is confirmed");
+        b.click("Delete");
+        assert!(!file.exists() && b.find("There are no scripts yet.").is_some());
+        b.click("Close");
+        assert!(b.find("This script is no longer there").is_some());
+    }
+
+    /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn a_script_runs_after_the_plan() {
+        let temp = store::tests::Temp::new("script-after-plan");
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, Some(temp.0.clone())), ctx };
+        let file = temp.0.join("scripts").join("end.bat");
+        store::write_file(&file, "@echo Good night\r\n").unwrap();
+        b.app.connect("127.0.0.1".into());
+        b.wait("the connection", |a| a.session().is_some());
+        let slot =
+            |name, start| seestar::plan::Slot { name, ra: 1.0, dec: 50.0, start, lp_filter: false };
+        let mut plan = seestar::plan::schedule("test", &[slot("M 31", "22:00")], "22:16").unwrap();
+        plan.park_at_end = Some(true);
+        let printed = |a: &App| a.log.iter().any(|l| l.2 == "end.bat: Good night");
+        // Stopped, it does not run.
+        b.app.send_plan(plan.clone(), None, true, Some("end.bat".into()));
+        b.wait("stacking", |a| a.stacking());
+        assert!(temp.0.join("script after plan.json").exists());
+        b.click("STOP");
+        b.wait("the note", |a| a.log.iter().any(|l| l.2.contains("the plan did not complete")));
+        assert!(!printed(&b.app) && !temp.0.join("script after plan.json").exists());
+        b.app.send_plan(plan, None, true, None);
+        b.wait("stacking", |a| a.stacking());
+        b.app.after_plan.change("test", Some("end.bat".into()), false, true).unwrap();
+        b.wait("the end of the plan", |a| !a.plan_running());
+        b.wait("the script", printed);
+        assert_eq!(b.app.status.parked, Some(true), "not before the arm is folded");
+        b.wait("its end", |a| a.log.iter().any(|l| l.2 == "end.bat: finished"));
+    }
+
+    #[test]
     fn the_help_menu_opens_the_pages() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
@@ -5810,7 +6031,7 @@ mod tests {
         assert_eq!(scope.saves_frames().unwrap(), Some(false));
         assert!(b.app.plan_running());
         assert!(b
-            .find("The telescope is running a plan.\nChanges here do not reach it.")
+            .find("The telescope is running a plan.\nOnly the script can still change.")
             .is_some());
 
         b.click("New Plan"); // must not get in the way of STOP

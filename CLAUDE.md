@@ -10,6 +10,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   `night.rs` one night and its plan (no drawing), `tonight.rs` the Plan tab,
   `review.rs` the Observations tab and the record of stacks, `tracking.rs` the trend of star size, star count and luminance during a stack, `weather.rs` Open-Meteo (credit it, send it rounded coordinates only),
   `share.rs` the QR code of a plan for the Seestar app (uploads the plan to ZWO, only when the user asks for it),
+  `scripts.rs` the user's scripts: their dialog, running one, and which one runs when a plan completes,
   `files.rs` the Captures tab (tree and thumbnails, it returns what the app has to do),
   `align.rs` the level and the polar alignment for the Alignment page and dialogs (no drawing),
   `align_dialog.rs` draws these two dialogs, keep them like the page in `web.html`,
@@ -32,7 +33,8 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
 
 ## Rules
 - Everything the app saves by itself goes into `AppData\Local\scopsy` in the
-  user's home folder (`src/store.rs`; `Scopsy` in the home folder until it is moved), never next to the exe. (`catalog.sqlite` is next to the exe, but only read.) Plans are JSON files in `plans`, named after the plan, stacks are in `Stacks`, the log is in `logs`;
+  user's home folder (`src/store.rs`; `Scopsy` in the home folder until it is moved), never next to the exe. (`catalog.sqlite` is next to the exe, but only read.) Plans are JSON files in `plans`, named after the plan, stacks are in `Stacks`, the log is in `logs`, scripts are in `scripts`
+  (the one for the plan that is running is named in `script after plan.json`);
   the settings are `settings.json` (`src/settings.rs`, only what a person can read, nothing of egui);
   the target list is `My Targets.json`, whose unknown properties are kept.
   Tests must use a temporary folder instead.

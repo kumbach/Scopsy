@@ -12,6 +12,7 @@ mod live;
 mod logfile;
 mod night;
 mod review;
+mod scripts;
 mod search;
 mod session;
 mod settings;

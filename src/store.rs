@@ -124,14 +124,18 @@ pub fn write_plan(folder: &Path, name: &str, plan: &Value) -> io::Result<()> {
     write_json(&plan_path(folder, name), plan)
 }
 
-/// Write a file so that a crash leaves either the old one or the new one.
 pub fn write_json(path: &Path, content: &Value) -> io::Result<()> {
+    write_file(path, &(serde_json::to_string_pretty(content)? + "\n"))
+}
+
+/// Write a file so that a crash leaves either the old one or the new one.
+pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let mut partial = path.as_os_str().to_owned();
     partial.push(".part");
-    fs::write(&partial, serde_json::to_string_pretty(content)? + "\n")?;
+    fs::write(&partial, text)?;
     fs::rename(&partial, path)
 }
 
