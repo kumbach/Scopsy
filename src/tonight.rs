@@ -56,6 +56,14 @@ pub struct Context<'a> {
     pub catalog: &'a Catalog,
 }
 
+/// A saved plan that is ready to be sent.
+pub struct Ready {
+    pub plan: Plan,
+    /// The smallest distance of a target from the Sun, in degrees.
+    pub sun: f64,
+    pub save_frames: bool,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Action {
     /// Start this plan. The number is the smallest distance of a target from
@@ -859,6 +867,98 @@ impl Tonight {
             }
             Err(e) => Action::Problem(e),
         }
+    }
+
+    /// One of the plans by itself, for this night. The plan that is open in the window
+    /// stays as it is.
+    fn alone(&self, i: usize) -> Option<Tonight> {
+        let (body, p) = (self.content(i)?, &self.plans[i]);
+        let mut t = Tonight {
+            plans: vec![SavedPlan { body, ..SavedPlan::new(&p.name, p.created) }],
+            min_altitude: self.min_altitude,
+            lat: self.lat.clone(),
+            lon: self.lon.clone(),
+            noon: self.noon,
+            night: self.night.clone(),
+            ..Default::default()
+        };
+        t.open();
+        Some(t)
+    }
+
+    /// The plan that is open here, as the telescope wants it, or why it cannot start.
+    fn ready(&self, now: i64, plan_options: bool) -> Result<Ready, String> {
+        if self.blocks.is_empty() {
+            return Err("There are no targets in this plan".into());
+        }
+        if self.night.is_none() {
+            return Err("Enter your observing site in Scopsy first".into());
+        }
+        match self.start(now, plan_options) {
+            Action::Start(plan, sun) => {
+                Ok(Ready { plan: *plan, sun, save_frames: self.save_frames })
+            }
+            Action::Problem(e) => Err(e),
+        }
+    }
+
+    /// A plan to start from a phone, by its name.
+    pub fn ready_plan(&mut self, name: &str, now: i64, options: bool) -> Result<Ready, String> {
+        self.refresh(now);
+        let i = self.plans.iter().position(|p| p.name == name);
+        let mut plan = i.and_then(|i| self.alone(i)).ok_or("This plan is no longer there")?;
+        plan.refresh(now);
+        plan.ready(now, options)
+    }
+
+    /// Every plan with its details, the newest first, for the web page. `exposure_s` is
+    /// the general exposure, and older firmware uses no other.
+    pub fn for_phones(&mut self, now: i64, exposure_s: Option<u32>, old_firmware: bool) -> Value {
+        self.refresh(now);
+        let plans = (0..self.plans.len()).rev().filter_map(|i| self.alone(i)).map(|mut t| {
+            t.refresh(now);
+            t.details(now, exposure_s, old_firmware)
+        });
+        plans.collect()
+    }
+
+    fn details(&self, now: i64, exposure_s: Option<u32>, old_firmware: bool) -> Value {
+        let targets = self.blocks.iter().map(|b| {
+            let t = &self.targets[b.target];
+            let track = self.tracks.get(b.target);
+            let altitude = track.map(|track| {
+                let (lowest, text) = altitudes(track, b);
+                let low = lowest < self.min_altitude;
+                json!([if low { text + ", too low" } else { text }, low])
+            });
+            let exposure = match (t.exposure_s.filter(|_| !old_firmware), exposure_s) {
+                (Some(s), _) => format!("{s} s"),
+                (_, Some(s)) => format!("Default ({s} s)"),
+                _ => "Default".into(),
+            };
+            json!({
+                "name": t.name,
+                "time": when(b),
+                "altitude": altitude,
+                "moon": track.map(|track| moon_text(track.moon_distance(b))),
+                "exposure": exposure,
+                "filter": if t.lp_filter { "LP" } else { "IR-cut" },
+            })
+        });
+        let hours = self.blocks.first().zip(self.blocks.last());
+        let planned: i64 = self.blocks.iter().map(|b| b.end - b.start).sum();
+        json!({
+            "name": self.plans[self.current].name,
+            "night": self.night.as_ref().map(Night::title),
+            "hours": hours.map(|(a, b)| format!("{} to {}", clock(a.start), clock(b.end))),
+            "planned": hours.map(|_| hours_minutes(planned)),
+            "refocus": self.refocus,
+            "park": self.park,
+            "save_frames": self.save_frames,
+            "notes": self.notes.trim(),
+            "targets": targets.collect::<Vec<_>>(),
+            "problem": self.ready(now, true).err(),
+        })
     }
 }
 
@@ -1724,9 +1824,7 @@ impl Tonight {
                         ui.add(egui::Label::new(name).wrap());
                     });
                     ui.label(when(b)).tip("In brackets: the integration time, if nothing is lost");
-                    let ((lo, lo_az), (hi, hi_az)) = track.extremes(b);
-                    let (from, to) = (compass(lo_az), compass(hi_az));
-                    let text = format!("{lo:.0}° {from} to {hi:.0}° {to}");
+                    let (lo, text) = altitudes(track, b);
                     ui.label(match lo < self.min_altitude {
                         true => {
                             let low = if width < 760.0 { ", low" } else { ", too low" };
@@ -1734,16 +1832,9 @@ impl Tonight {
                         }
                         false => RichText::new(text),
                     });
-                    let moon = track.moon_distance(b);
-                    ui.label(match moon {
-                        m if m < MOON_VERY_CLOSE_DEG => {
-                            RichText::new(format!("{m:.0}°, very close")).color(AMBER)
-                        }
-                        m if m < MOON_CLOSE_DEG => {
-                            RichText::new(format!("{m:.0}°, close")).color(AMBER)
-                        }
-                        m => RichText::new(format!("{m:.0}°")),
-                    });
+                    let (moon, close) = moon_text(track.moon_distance(b));
+                    let moon = RichText::new(moon);
+                    ui.label(if close { moon.color(AMBER) } else { moon });
                     let default = match app.exposure_s {
                         Some(s) => format!("Default ({s} s)"),
                         None => "Default".into(),
@@ -1856,8 +1947,26 @@ impl Tonight {
 
 /// The time of a block, and in brackets how long it is.
 fn when(b: &Block) -> String {
-    let minutes = (b.end - b.start) / 60;
-    format!("{} to {} ({}h {:02}m)", clock(b.start), clock(b.end), minutes / 60, minutes % 60)
+    format!("{} to {} ({})", clock(b.start), clock(b.end), hours_minutes(b.end - b.start))
+}
+
+fn hours_minutes(seconds: i64) -> String {
+    format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60)
+}
+
+/// The lowest altitude during a block, and a text with the lowest and the highest.
+fn altitudes(track: &Track, b: &Block) -> (f64, String) {
+    let ((lo, lo_az), (hi, hi_az)) = track.extremes(b);
+    (lo, format!("{lo:.0}° {} to {hi:.0}° {}", compass(lo_az), compass(hi_az)))
+}
+
+/// The distance from the Moon, and whether it is worth a warning.
+fn moon_text(degrees: f64) -> (String, bool) {
+    match degrees {
+        m if m < MOON_VERY_CLOSE_DEG => (format!("{m:.0}°, very close"), true),
+        m if m < MOON_CLOSE_DEG => (format!("{m:.0}°, close"), true),
+        m => (format!("{m:.0}°"), false),
+    }
 }
 
 #[cfg(test)]
@@ -2206,6 +2315,55 @@ mod tests {
         assert_eq!((again.current, &again.blocks), (0, &t.blocks));
         again.select_plan(1);
         assert_eq!(again.targets[again.blocks[0].target].name, "M 81");
+    }
+
+    #[test]
+    fn phones_get_every_plan_and_can_start_any() {
+        let mut b = Bench::new();
+        let now = b.now;
+        assert_eq!(b.tonight.for_phones(now, None, false), json!([]), "not the empty one");
+        let row = b.find("M 31");
+        b.drag(row, b.line(0.4));
+        b.tonight.targets[0].exposure_s = Some(10);
+        b.tonight.save_frames = false;
+        b.tonight.notes = "first ".into();
+        b.tonight.new_plan("Galaxies".into());
+        let before = (b.tonight.snapshot(), b.tonight.settings(), b.tonight.targets.clone());
+
+        let plans = b.tonight.for_phones(now, Some(20), false);
+        assert_eq!((&plans[0]["name"], &plans[1]["name"]), (&json!("Galaxies"), &json!(UNTITLED)));
+        assert_eq!(plans[0]["problem"], "There are no targets in this plan");
+        assert!(plans[0]["hours"].is_null() && plans[1]["problem"].is_null());
+        assert_eq!(
+            (&plans[1]["notes"], &plans[1]["save_frames"]),
+            (&json!("first"), &json!(false))
+        );
+        let target = &plans[1]["targets"][0];
+        assert_eq!((&target["name"], &target["exposure"]), (&json!("M 31"), &json!("10 s")));
+        let hours = plans[1]["hours"].as_str().unwrap();
+        assert!(target["time"].as_str().unwrap().starts_with(hours), "{target}");
+        assert!(target["altitude"][0].as_str().unwrap().contains("° "), "{target}");
+        assert!(target["moon"][0].as_str().unwrap().contains('°'), "{target}");
+        let plans = b.tonight.for_phones(now, Some(20), true);
+        assert_eq!(plans[1]["targets"][0]["exposure"], "Default (20 s)");
+
+        let ready = b.tonight.ready_plan(UNTITLED, now, true).ok().unwrap();
+        assert_eq!((ready.plan.plan_name.as_str(), ready.save_frames), (UNTITLED, false));
+        assert_eq!(ready.plan.targets[0].exposure(), Some(10));
+        assert!(ready.sun > 30.0);
+        for name in ["Galaxies", "galaxies"] {
+            assert!(b.tonight.ready_plan(name, now, true).is_err(), "{name}");
+        }
+        let late = b.tonight.ready_plan(UNTITLED, now + 14 * 3600, true).err();
+        assert!(late.is_some(), "every time has passed");
+        b.tonight.refresh(now);
+        let after = (b.tonight.snapshot(), b.tonight.settings(), b.tonight.targets.clone());
+        assert_eq!(before, after, "the one in the window is as it was");
+
+        b.tonight.lat.clear();
+        let plans = b.tonight.for_phones(now, None, false);
+        assert_eq!(plans[1]["problem"], "Enter your observing site in Scopsy first");
+        assert!(plans[1]["targets"][0]["altitude"].is_null());
     }
 
     #[test]

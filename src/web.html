@@ -118,6 +118,27 @@
   #total { text-align: center; font-size: 18px; margin: 0 0 14px; }
   #polar .row button { min-width: 126px; }
   .row #done:enabled { background: #2f7d3b; color: #fff; }
+  #plans table { width: 100%; border-collapse: collapse; background: #282828; border-radius: 6px; }
+  #plans th { padding: 10px 12px; text-align: left; font-weight: 400; color: #969696; font-size: 13px; }
+  #plans td { padding: 0 12px; border-top: 1px solid #3e3e3e; }
+  #plans th:nth-child(2), #plans td:nth-child(2) { text-align: center; }
+  #plans td:last-child { white-space: nowrap; }
+  #plans tbody tr { cursor: pointer; }
+  #plans tbody tr:active { background: #3c3c3c; }
+  #plans td button { width: 100%; min-height: 50px; padding: 8px 0; background: none; color: #6cb2f7; font-size: 16px; text-align: left; overflow-wrap: anywhere; }
+  #plan h2 { font-size: 20px; }
+  #plan dl { margin: 12px 0; }
+  #plan article { margin-bottom: 12px; }
+  #plan article dl { grid-template-columns: repeat(2, 1fr); margin: 10px 0 0; }
+  /* It is longer than the others. */
+  #plan article dl div:first-child { grid-column: 1 / -1; }
+  #plannotes { white-space: pre-line; overflow-wrap: anywhere; }
+  /* In reach, however long the plan is. */
+  #planend { position: sticky; bottom: 0; padding: 4px 0 10px; background: #1b1b1b; border-top: 1px solid #484848; }
+  #planend .row { margin: 10px 0 0; }
+  #planend .row button { min-width: 126px; }
+  .row #startplan:enabled { background: #2f7d3b; color: #fff; }
+  #plansure { max-width: 420px; margin: 10px auto 0; padding: 12px; background: #5a4310; color: #f0cf7a; border-radius: 6px; }
   #log { font-size: 13px; padding: 8px 0; }
   #log span { color: #969696; margin-right: 8px; }
   a { color: #969696; }
@@ -145,6 +166,7 @@
     <div id="menu" hidden>
       <button data-tab="live">Live</button>
       <button data-tab="status">Status</button>
+      <button data-tab="plans">Plans</button>
       <button data-tab="mount">Mount</button>
       <button data-tab="alignment">Alignment</button>
       <button data-tab="device">Device</button>
@@ -223,6 +245,23 @@
     <details><summary>Log</summary><div id="log"></div></details>
     <p><small>Weather data by <a href="https://open-meteo.com/">Open-Meteo.com</a></small></p>
     </section>
+    <section id="plans" hidden>
+      <div id="planlist">
+        <table id="plantable" hidden><thead><tr><th scope="col">Plan</th><th scope="col">Targets</th><th scope="col">Time</th></tr></thead><tbody id="planrows"></tbody></table>
+        <p id="plansnote" class="dim centre" role="status"></p>
+      </div>
+      <div id="plan" hidden>
+        <h2 id="planname"></h2><small id="plannight"></small>
+        <dl id="planoptions"></dl>
+        <div id="plantargets"></div>
+        <p id="plannotes"></p>
+        <div id="planend">
+          <div id="plansure" role="alert" hidden></div>
+          <p id="planwhy" class="dim centre" role="status"></p>
+          <div class="row"><button id="startplan" disabled>Start Plan</button><button id="cancelplan">Cancel</button></div>
+        </div>
+      </div>
+    </section>
     <section id="review" hidden>
       <p id="legend" class="legend dim" hidden><span><i style="background:#338ced"></i>Star size</span><span><i style="background:#00a888"></i>Star count</span><span><i style="background:#e76624"></i>Luminance</span>Change since the start</p>
       <p id="note" class="dim" role="status"></p>
@@ -232,7 +271,7 @@
 </div>
 <script>
 const $ = id => document.getElementById(id);
-const TABS = ["mount", "alignment", "device", "live", "status", "review"];
+const TABS = ["mount", "alignment", "device", "live", "status", "plans", "review"];
 let timer, failures = 0, shown = null, wanted = null, loading = false;
 // Until when the outcome of a stop is shown, and whether it was sent.
 let stopNote = 0, stopSent = false, stopping = false, reviews = 0;
@@ -475,8 +514,8 @@ function showAlignment(a, age) {
   const good = total != null && (!last || total <= ALIGNED);
   $("total").textContent = "Total error: " + (total != null ? total.toFixed(2) + "°" : "-") + (!good ? "" : last ? ", good enough" : ", accepted");
   $("total").className = good ? "good" : "";
-  // Clockwise as seen from above.
-  correction("azimuth", "turn", last?.azimuth, "↻ Turn clockwise", "↺ Turn counterclockwise");
+  // Clockwise as seen from above. The azimuth of the telescope counts against the clock.
+  correction("azimuth", "turn", last?.azimuth, "↺ Turn counterclockwise", "↻ Turn clockwise");
   correction("altitude", "tip", last?.altitude, "↑ Raise", "↓ Lower");
   $("done").disabled = !last;
   $("cancel").disabled = !a.running;
@@ -507,6 +546,10 @@ function openTab(name) {
   scrollTo(0, 0);
   if (name === "review") loadReview();
   if (name === "alignment") pollLevel();
+  if (name === "plans") {
+    openPlan(null);
+    loadPlans();
+  }
 }
 
 function svg(tag, attributes, text) {
@@ -583,6 +626,111 @@ async function loadReview() {
   }
 }
 
+// The plans as last loaded, the name of the one that is open, and why none can start now.
+let plans = [], opened = null, planBlocked = "Not connected to a telescope", planLoads = 0;
+// The questions about it that were answered with yes, the one that is open, and the last problem.
+let agreed = [], question = null, planProblem = "", starting = false;
+
+function showPlans() {
+  const plan = plans.find(p => p.name === opened);
+  if (!plan) opened = null;
+  $("planlist").hidden = !!plan;
+  $("plan").hidden = !plan;
+  $("plantable").hidden = !plans.length;
+  $("planrows").replaceChildren(...plans.map(p => {
+    const row = document.createElement("tr"), name = document.createElement("td");
+    name.append(make("button", p.name));
+    row.append(name, make("td", p.targets.length), make("td", p.hours ?? "-"));
+    row.onclick = () => openPlan(p.name);
+    return row;
+  }));
+  if (!plan) return;
+  const onOff = on => on ? "On" : "Off";
+  $("planname").textContent = plan.name;
+  $("plannight").textContent = plan.night ?? "";
+  list("planoptions", [["Time", plan.hours], ["Planned", plan.planned], ["Targets", String(plan.targets.length)],
+    ["Refocus on each target", onOff(plan.refocus)], ["Park when finished", onOff(plan.park)], ["Save each frame", onOff(plan.save_frames)]]);
+  $("plantargets").replaceChildren(...plan.targets.map(t => {
+    const card = document.createElement("article"), values = document.createElement("dl");
+    for (const [label, value, warning] of [["Time", t.time], ["Altitude", ...t.altitude ?? []], ["Moon distance", ...t.moon ?? []],
+      ["Exposure", t.exposure], ["Filter", t.filter]]) {
+      const div = document.createElement("div");
+      div.append(make("dt", label), make("dd", value ?? "-", warning && "#f0cf7a"));
+      values.append(div);
+    }
+    card.append(make("h2", t.name), values);
+    return card;
+  }));
+  $("plannotes").textContent = plan.notes;
+  showStart();
+}
+// What it is waiting for, and whether it can start.
+function showStart() {
+  const plan = plans.find(p => p.name === opened);
+  const problem = plan?.problem ?? planBlocked;
+  if (problem) question = null;
+  $("plansure").hidden = !question;
+  $("plansure").textContent = question ?? "";
+  $("planwhy").textContent = starting ? "Starting..." : planProblem || (problem ?? "");
+  $("startplan").textContent = question ? "Start anyway" : "Start Plan";
+  $("startplan").disabled = !plan || !!problem || starting;
+}
+function openPlan(name) {
+  opened = name;
+  agreed = [];
+  question = null;
+  planProblem = "";
+  showPlans();
+  scrollTo(0, 0);
+  // It may have been changed since the list was loaded.
+  if (name) loadPlans();
+}
+async function loadPlans() {
+  const asked = ++planLoads;
+  if (!plans.length) $("plansnote").textContent = "Loading...";
+  try {
+    const r = await fetch("/plans", { signal: AbortSignal.timeout(15000) });
+    if (r.status === 401) { poll(); return; }
+    if (!r.ok) throw new Error(r.status);
+    const loaded = await r.json();
+    if (asked !== planLoads) return;
+    plans = loaded;
+    $("plansnote").textContent = plans.length ? "Tap a plan for its details." : "There are no plans yet. Make one in the Plan tab of Scopsy.";
+    showPlans();
+  } catch (e) {
+    if (asked === planLoads) $("plansnote").textContent = "Could not load the plans. Open this page again to retry.";
+  }
+}
+$("cancelplan").onclick = () => openPlan(null);
+$("startplan").onclick = async () => {
+  if (starting || !opened) return;
+  const name = opened;
+  if (question) agreed.push(question);
+  question = null;
+  planProblem = "";
+  starting = true;
+  showStart();
+  let asks = null, problem = "";
+  try {
+    const r = await fetch("/plan", { method: "POST", headers: { "X-Scopsy": "1" }, body: JSON.stringify({ name, agreed }), signal: AbortSignal.timeout(8000) });
+    if (r.status === 401) { poll(); problem = "Enter the PIN first"; }
+    else if (r.status === 428) asks = await r.text();
+    else if (!r.ok) problem = await r.text();
+  } catch (e) {
+    problem = "Scopsy did not answer. Look at the Live page before you try again.";
+  }
+  starting = false;
+  if (!asks && !problem) {
+    openPlan(null);
+    if (!$("plans").hidden) openTab("live");
+    poll();
+  } else if (opened === name) {
+    question = asks;
+    planProblem = problem;
+    showStart();
+  }
+};
+
 function noteStop(text, failed) {
   stopNote = Date.now() + 10000;
   stopSent = !failed;
@@ -628,6 +776,8 @@ function show({ age, picture, state: s }) {
   showAlignment(s.alignment, age);
   showPower(s.online && !s.problem);
   showTrend(s.trend);
+  planBlocked = s.plan_blocked;
+  showStart();
   showPicture(picture, s.online && !s.camera, s.mount.ready);
   showOver(s.details, s.online && s.camera);
   warn(age > 20 ? "Scopsy last updated these values " + ago(age) + "." : s.problem ?? "");
@@ -648,11 +798,14 @@ async function poll() {
       $("login").hidden = true;
       $("app").hidden = false;
       if (!$("review").hidden) loadReview();
+      if (!$("plans").hidden) loadPlans();
     }
   } catch (e) {
     if (++failures > 1) {
       for (const b of [$("controls"), $("aligning"), $("done"), $("cancel"), $("camera"), ...SWITCHES]) b.disabled = true;
       showPower(false);
+      planBlocked = "Cannot reach Scopsy";
+      showStart();
       release();
       $("app").hidden = false;
       warn("Cannot reach Scopsy. What you see may be out of date.");

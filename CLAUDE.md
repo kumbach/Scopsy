@@ -16,7 +16,7 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   `temperatures.rs` the lines of the last hour beside the temperatures,
   `about.rs` Help > About (its text is made by `cargo run --example acknowledgements`, run that after changing the dependencies),
   `tip.rs` tooltips clear of the mouse pointer (use `tip`, not `on_hover_text`), `settings.rs` the settings file, `window.rs` the place of the window, `logfile.rs` the log on disk and its rotation,
-  `web.rs` and `web.html` the page for phones (it can watch, stop, control the mount, and restart or power off the telescope; behind an optional PIN, off by default)
+  `web.rs` and `web.html` the page for phones (it can watch, stop, control the mount, start a saved plan, and restart or power off the telescope; behind an optional PIN, off by default)
 - `src/catalog.rs` finds objects in `catalog.sqlite` (made from Stellarium's catalogue by
   `examples/catalog.rs`, copied next to the exe by `build.rs`), `search.rs` the list of matches
 - `seestar/` control library, a port of seestarpy (GPL-3.0-only, so the app is too;

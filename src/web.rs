@@ -1,5 +1,5 @@
 //! A web page for watching from a phone on the same network. What it can do to
-//! the telescope is to stop it and to control the mount, as the window does.
+//! the telescope is to stop it, to control the mount and to start a plan, as the window does.
 
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -30,7 +30,7 @@ const COOKIE: &str = "scopsy";
 /// it later, when something else may be running.
 const PATIENCE: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     /// Stop what the telescope is doing.
     Stop,
@@ -38,11 +38,18 @@ pub enum Ask {
     Review,
     /// How level the telescope is, now.
     Level,
+    /// Every plan with its details.
+    Plans,
+    /// `agreed` are the questions the user has said yes to.
+    StartPlan {
+        name: String,
+        agreed: Vec<String>,
+    },
     Mount(Mount),
 }
 
 impl Ask {
-    fn patience(self) -> Duration {
+    fn patience(&self) -> Duration {
         match self {
             // The button is likely to be released by then.
             Ask::Mount(Mount::Move { .. }) => Duration::from_millis(700),
@@ -111,6 +118,16 @@ impl Mount {
             _ => return None,
         })
     }
+}
+
+/// What the page sends to start a plan.
+fn start_plan(body: &str) -> Option<Ask> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let agreed = v["agreed"].as_array()?.iter().map(|q| q.as_str().map(str::to_owned));
+    Some(Ask::StartPlan {
+        name: v["name"].as_str()?.into(),
+        agreed: agreed.collect::<Option<_>>()?,
+    })
 }
 
 /// Something only the window can answer, with a status and a body.
@@ -284,14 +301,14 @@ impl Board {
                 let read = request.as_reader().take(64).read_to_string(&mut pin);
                 self.login(read.map_or("", |_| pin.trim()))
             }
-            (Method::Get, "/state" | "/image" | "/review" | "/level")
-            | (Method::Post, "/stop" | "/mount")
+            (Method::Get, "/state" | "/image" | "/review" | "/level" | "/plans")
+            | (Method::Post, "/stop" | "/mount" | "/plan")
                 if !self.knows(&request) =>
             {
                 text(401, "PIN needed")
             }
             // Pages from elsewhere cannot send this header.
-            (Method::Post, "/stop" | "/mount")
+            (Method::Post, "/stop" | "/mount" | "/plan")
                 if !request.headers().iter().any(|h| h.field.equiv("X-Scopsy")) =>
             {
                 text(403, "not from this page")
@@ -311,6 +328,21 @@ impl Board {
                     None => text(400, "unknown command"),
                 }
             }
+            (Method::Post, "/plan") => {
+                let mut body = String::new();
+                let read = request.as_reader().take(4096).read_to_string(&mut body);
+                match read.ok().and_then(|_| start_plan(&body)) {
+                    Some(ask) => match self.ask(ask) {
+                        Some((status, body)) => text(status, &body),
+                        None => text(503, "Scopsy did not respond"),
+                    },
+                    None => text(400, "unknown command"),
+                }
+            }
+            (Method::Get, "/plans") => match self.ask(Ask::Plans) {
+                Some((status, body)) => reply(status, "application/json", body),
+                None => text(503, "no answer"),
+            },
             (Method::Get, "/review") => match self.ask(Ask::Review) {
                 Some((status, body)) => reply(status, "application/json", body),
                 None => text(503, "no answer"),
@@ -332,10 +364,11 @@ impl Board {
     /// Have the window answer. `None` if it does not, and then it never will.
     fn ask(&self, ask: Ask) -> Option<(u16, String)> {
         let (answer, answered) = channel();
+        // A little longer, for an answer that has just been started.
+        let patience = ask.patience() + Duration::from_millis(1500);
         lock(&self.questions).push(Question { ask, at: Instant::now(), answer });
         self.ctx.request_repaint();
-        // A little longer, for an answer that has just been started.
-        answered.recv_timeout(ask.patience() + Duration::from_millis(1500)).ok()
+        answered.recv_timeout(patience).ok()
     }
 
     fn login(&self, pin: &str) -> Reply {
@@ -445,14 +478,30 @@ pub mod tests {
         post(port, "/stop", "", access, own)
     }
 
+    /// The status and the answer, for a press on the page itself.
+    pub fn post_text(port: u16, path: &str, body: &str, access: Option<&Access>) -> (u16, Vec<u8>) {
+        send(port, path, body, access, true)
+    }
+
     pub fn post(port: u16, path: &str, body: &str, access: Option<&Access>, own: bool) -> u16 {
+        send(port, path, body, access, own).0
+    }
+
+    fn send(
+        port: u16,
+        path: &str,
+        body: &str,
+        access: Option<&Access>,
+        own: bool,
+    ) -> (u16, Vec<u8>) {
         let agent: ureq::Agent =
             ureq::Agent::config_builder().http_status_as_error(false).build().into();
         let token = access.map_or("", |a| &a.token);
         let r = agent.post(format!("http://127.0.0.1:{port}{path}"));
         let r = r.header("Cookie", format!("{COOKIE}={token}"));
         let r = if own { r.header("X-Scopsy", "1") } else { r };
-        r.send(body).unwrap().status().as_u16()
+        let mut r = r.send(body).unwrap();
+        (r.status().as_u16(), r.body_mut().read_to_vec().unwrap())
     }
 
     fn login(port: u16, pin: &str) -> (u16, Option<String>) {
@@ -478,7 +527,7 @@ pub mod tests {
 
         let (status, page) = get(s.port, "/", None);
         assert!(status == 200 && !String::from_utf8(page).unwrap().contains(&access.pin));
-        for path in ["/state", "/image", "/review"] {
+        for path in ["/state", "/image", "/review", "/plans"] {
             assert_eq!(get(s.port, path, None), (401, b"PIN needed".to_vec()));
         }
         assert_eq!(get(s.port, "/settings.json", Some(&access)).0, 404);
@@ -590,6 +639,24 @@ pub mod tests {
         for wrong in ["", "move", "move 45 1", "move 90 3", "move 90 1 1", "track", "park "] {
             assert_eq!(Mount::parse(wrong), None, "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn only_the_page_of_a_known_phone_can_start_a_plan() {
+        let access = Access::new();
+        let s = server(&access);
+        let body = r#"{"name": "M 31 \"é\"", "agreed": ["Sure?"]}"#;
+        assert_eq!(post(s.port, "/plan", body, None, true), 401);
+        assert_eq!(post(s.port, "/plan", body, Some(&access), false), 403);
+        for wrong in ["", "M 31", "{}", r#"{"name": "a"}"#, r#"{"name": "a", "agreed": [1]}"#] {
+            assert_eq!(post(s.port, "/plan", wrong, Some(&access), true), 400, "{wrong:?}");
+        }
+        assert!(s.questions().is_empty());
+        // Nobody answers in time, so it must not start later.
+        assert_eq!(post(s.port, "/plan", body, Some(&access), true), 503);
+        assert!(s.questions().is_empty());
+        let (name, agreed) = ("M 31 \"é\"".into(), vec!["Sure?".into()]);
+        assert_eq!(start_plan(body), Some(Ask::StartPlan { name, agreed }));
     }
 
     #[test]

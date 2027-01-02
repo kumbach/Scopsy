@@ -124,9 +124,7 @@ pub fn polar(
 ) -> Option<Mount> {
     let last = &state["measured"];
     ui.columns(2, |sides| {
-        let azimuth =
-            correction(last["azimuth"].as_f64(), "↻ Turn clockwise", "↺ Turn counterclockwise");
-        big(&mut sides[0], "Azimuth", azimuth);
+        big(&mut sides[0], "Azimuth", turn(last["azimuth"].as_f64()));
         big(&mut sides[1], "Altitude", correction(last["altitude"].as_f64(), "⬆ Raise", "⬇ Lower"));
     });
     ui.add_space(8.0);
@@ -193,6 +191,12 @@ pub fn polar(
     chosen
 }
 
+/// Clockwise as seen from above. The azimuth of the telescope counts against the
+/// clock, as seen on a real one.
+fn turn(degrees: Option<f64>) -> (String, &'static str, bool) {
+    correction(degrees, "↺ Turn counterclockwise", "↻ Turn clockwise")
+}
+
 /// The telescope tells where the mount points, so the correction is the other way.
 fn correction(
     degrees: Option<f64>,
@@ -242,6 +246,8 @@ mod tests {
         assert_eq!(azimuth(Some(-0.5)), ("0.50°".into(), "more", false));
         assert_eq!(azimuth(Some(-0.04)), ("0.04°".into(), "Good", true));
         assert_eq!(azimuth(None), ("-".into(), "", false));
+        assert_eq!(turn(Some(0.5)).1, "↻ Turn clockwise");
+        assert_eq!(turn(Some(-0.5)).1, "↺ Turn counterclockwise");
     }
 
     #[test]

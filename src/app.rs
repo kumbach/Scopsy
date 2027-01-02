@@ -440,6 +440,17 @@ impl App {
                 Ask::Level => {
                     question.answer(200, self.level_now().to_string());
                 }
+                Ask::Plans => {
+                    let now = chrono::Utc::now().timestamp();
+                    let old = self.status.device.firmware_int.is_some_and(|v| v < 2900);
+                    let exposure = self.exposure_s.filter(|_| self.session().is_some());
+                    let plans = self.tonight.for_phones(now, exposure, old);
+                    question.answer(200, plans.to_string());
+                }
+                Ask::StartPlan { ref name, ref agreed } => {
+                    let (status, text) = self.start_from_phone(name, agreed);
+                    question.answer(status, text);
+                }
                 Ask::Mount(mount) => match self.mount_problem(mount) {
                     Some(problem) => question.answer(409, problem),
                     None => {
@@ -449,6 +460,40 @@ impl App {
                 },
             }
         }
+    }
+
+    /// Start a saved plan, or answer with a question. `agreed` are those the user has said
+    /// yes to, word for word.
+    fn start_from_phone(&mut self, name: &str, agreed: &[String]) -> (u16, String) {
+        if let Some(problem) = self.goto_blocked() {
+            return (409, problem.into());
+        }
+        let now = chrono::Utc::now().timestamp();
+        let options = self.status.device.firmware_int.is_some_and(|v| v >= 2900);
+        let tonight::Ready { mut plan, sun, save_frames } =
+            match self.tonight.ready_plan(name, now, options) {
+                Ok(ready) => ready,
+                Err(problem) => return (409, problem),
+            };
+        let asks = |question: &String| !agreed.contains(question);
+        if let Some(question) = Some(plan_near_sun(sun)).filter(|q| sun < SUN_LIMIT_DEG && asks(q))
+        {
+            return (428, question);
+        }
+        let exposure = match self.exposure_for(&plan) {
+            Ok(exposure) => exposure,
+            Err(seconds) => {
+                let question = one_exposure(seconds);
+                if asks(&question) {
+                    return (428, question);
+                }
+                plan.targets.iter_mut().for_each(|t| t.set_exposure(seconds));
+                Some(seconds)
+            }
+        };
+        self.note(PANEL_TEXT, format!("The plan {name} was started on a phone"));
+        self.send_plan(plan, exposure, save_frames);
+        (200, "ok".into())
     }
 
     /// The level as it is known, and a newer one is on its way if it is due.
@@ -558,6 +603,7 @@ impl App {
                 "indicator": self.status.indicator.filter(|_| usable).map(Indicator::name),
             },
             "alignment": self.alignment_state(),
+            "plan_blocked": self.goto_blocked(),
             "problem": problem,
             "readings": readings,
             "details": self.details(),
@@ -1018,27 +1064,34 @@ impl App {
         });
     }
 
-    /// Start a plan, or ask first if its targets want different exposures: the
-    /// telescope uses one for all.
-    fn start_plan(&mut self, plan: seestar::plan::Plan) {
+    /// What the general exposure has to be for a plan, if it matters: the telescope uses
+    /// one for all targets. If they want different ones, the error is the first of them.
+    fn exposure_for(&self, plan: &seestar::plan::Plan) -> Result<Option<u32>, u32> {
         let chosen: Vec<_> = plan.targets.iter().map(|t| t.exposure()).collect();
         let used: Vec<_> = chosen.iter().map(|&e| e.or(self.exposure_s)).collect();
         let first = used.iter().flatten().next().copied();
         match first {
             Some(first) if chosen.iter().any(|e| e.is_some()) => {
-                if used.iter().any(|&e| e != Some(first)) {
-                    self.confirm = Some(Confirm::OneExposure(first, Box::new(plan)));
-                } else {
-                    self.send_plan(plan, Some(first));
+                match used.iter().all(|&e| e == Some(first)) {
+                    true => Ok(Some(first)),
+                    false => Err(first),
                 }
             }
-            _ => self.send_plan(plan, None),
+            _ => Ok(None),
         }
     }
 
-    fn send_plan(&mut self, plan: seestar::plan::Plan, exposure: Option<u32>) {
+    /// Start a plan, or ask first if its targets want different exposures.
+    fn start_plan(&mut self, plan: seestar::plan::Plan) {
+        match self.exposure_for(&plan) {
+            Ok(exposure) => self.send_plan(plan, exposure, self.tonight.save_frames),
+            Err(first) => self.confirm = Some(Confirm::OneExposure(first, Box::new(plan))),
+        }
+    }
+
+    fn send_plan(&mut self, plan: seestar::plan::Plan, exposure: Option<u32>, save_frames: bool) {
         let Some(s) = self.session() else { return };
-        s.start_plan(plan, exposure, self.tonight.save_frames);
+        s.start_plan(plan, exposure, save_frames);
         self.reset_live();
         // Locks moving and focusing at once; the next status corrects it if
         // the telescope refuses.
@@ -2886,8 +2939,8 @@ impl App {
                     ui.label(RichText::new("2 to 6 digits").size(12.0).color(color));
                 });
             }
-            let text = "They also see past stacks, and can stop the telescope. The page is not \
-                        encrypted: use it on your own network only.";
+            let text = "They also see past stacks, and can start plans and stop the telescope. \
+                        The page is not encrypted: use it on your own network only.";
             ui.label(RichText::new(text).size(12.0).color(DIM));
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -2958,23 +3011,12 @@ impl App {
                 ),
                 "Slew anyway",
             ),
-            Confirm::PlanNearSun(degrees, _) => (
-                "Close to the Sun",
-                format!(
-                    "This plan has a target {degrees:.0}° from the Sun. Pointing there without a \
-                     solar filter can destroy the camera."
-                ),
-                "Start anyway",
-            ),
-            Confirm::OneExposure(seconds, _) => (
-                "One exposure for all targets?",
-                format!(
-                    "The targets in this plan have different exposures, but the telescope uses \
-                     one for the whole plan. Start with {seconds} s for all of them? To use \
-                     another one, cancel and choose it for every target."
-                ),
-                "Start plan",
-            ),
+            Confirm::PlanNearSun(degrees, _) => {
+                ("Close to the Sun", plan_near_sun(*degrees), "Start anyway")
+            }
+            Confirm::OneExposure(seconds, _) => {
+                ("One exposure for all targets?", one_exposure(*seconds), "Start plan")
+            }
             Confirm::PowerOff => (
                 "Power off the telescope?",
                 "It has to be switched on again by hand. Park it first.".into(),
@@ -3029,13 +3071,17 @@ impl App {
         if let Some(yes) = answer {
             match (yes, self.confirm.take()) {
                 (true, Some(Confirm::NearSun(_))) => self.goto(true),
-                (true, Some(Confirm::PlanNearSun(_, plan))) => self.start_plan(*plan),
+                (true, Some(Confirm::PlanNearSun(_, plan))) => match self.goto_blocked() {
+                    None => self.start_plan(*plan),
+                    // A phone may have started something while the question was open.
+                    Some(problem) => self.say(RED, format!("The plan was not started: {problem}")),
+                },
                 (true, Some(Confirm::Restart)) => self.restart_telescope(),
                 (true, Some(Confirm::OneExposure(seconds, mut plan))) => {
                     // Something may have started while the question was open.
                     if self.idle() {
                         plan.targets.iter_mut().for_each(|t| t.set_exposure(seconds));
-                        self.send_plan(*plan, Some(seconds));
+                        self.send_plan(*plan, Some(seconds), self.tonight.save_frames);
                     } else {
                         self.say(RED, "The plan was not started: the telescope is busy");
                     }
@@ -3046,6 +3092,21 @@ impl App {
             }
         }
     }
+}
+
+fn plan_near_sun(degrees: f64) -> String {
+    format!(
+        "This plan has a target {degrees:.0}° from the Sun. Pointing there without a solar filter \
+         can destroy the camera."
+    )
+}
+
+fn one_exposure(seconds: u32) -> String {
+    format!(
+        "The targets in this plan have different exposures, but the telescope uses one for the \
+         whole plan. Start with {seconds} s for all of them? To use another one, cancel and choose \
+         it for every target in the Plan tab."
+    )
 }
 
 impl eframe::App for App {
@@ -4657,6 +4718,7 @@ mod tests {
         assert_eq!(stop, [409; 3], "nothing to stop or move without a telescope");
         assert!(b.app.operation.is_none());
         assert_eq!(b.app.web_state()["mount"]["ready"], false);
+        assert_eq!(b.app.web_state()["plan_blocked"], "Connect to the telescope first");
 
         b.menu(&["Preferences..."]);
         assert!(b.find("123456").is_some() && b.find("New PIN").is_none());
@@ -4800,6 +4862,73 @@ mod tests {
         b.wait("the camera to be off again", |a| !a.camera_on());
         let failed: Vec<_> = b.app.log.iter().filter(|l| l.1 == RED).map(|l| &l.2).collect();
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// Run `cargo run -p seestar --example simulator -- --fast` first.
+    #[test]
+    #[ignore = "needs the simulator, started with --fast"]
+    fn a_phone_starts_a_plan() {
+        let ctx = egui::Context::default();
+        let mut b = Bench { app: App::new(&ctx, None, None), ctx };
+        b.app.tonight.add("M 31".into(), 0.7123, 41.269, false);
+        b.app.tonight.add("M 81".into(), 9.926, 69.07, false);
+        b.app.connect("127.0.0.1".into());
+        b.wait("the connection", |a| a.session().is_some());
+        b.wait("the site", |a| a.tonight.settings()["lat"] == "53.500");
+        b.wait("the exposure", |a| a.exposure_s.is_some());
+        b.app.start_web();
+        let (port, access) = (b.app.web.as_ref().unwrap().port, b.app.access.clone());
+        let now = chrono::Utc::now().timestamp();
+        b.app.tonight.night(now);
+        let start = now.div_euclid(60) * 60;
+        for (target, from) in [(0, 0), (1, 1800)] {
+            let (start, end) = (start + from, start + from + 1800);
+            b.app.tonight.blocks.push(crate::night::Block { target, start, end });
+        }
+        b.app.tonight.targets[0].exposure_s = Some(5);
+        b.app.tonight.save_frames = false;
+        let phone = |b: &mut Bench, body: Option<String>| {
+            let access = access.clone();
+            let asked = std::thread::spawn(move || match body {
+                Some(body) => web::tests::post_text(port, "/plan", &body, Some(&access)),
+                None => web::tests::get(port, "/plans", Some(&access)),
+            });
+            while !asked.is_finished() {
+                b.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (status, body) = asked.join().unwrap();
+            (status, String::from_utf8(body).unwrap())
+        };
+        let (status, plans) = phone(&mut b, None);
+        let plans: Value = serde_json::from_str(&plans).unwrap();
+        assert_eq!((status, plans[0]["targets"].as_array().unwrap().len()), (200, 2));
+        let name = plans[0]["name"].as_str().unwrap().to_owned();
+        let ask = |name: &str, agreed: &[String]| {
+            Some(json!({"name": name, "agreed": agreed}).to_string())
+        };
+        assert_eq!(phone(&mut b, ask("another", &[])).0, 409);
+        // It asks what the window would ask. By day, the Sun can be near as well.
+        let mut agreed = Vec::new();
+        let status = loop {
+            let (status, text) = phone(&mut b, ask(&name, &agreed));
+            assert!(b.app.confirm.is_none(), "nothing is asked in the window");
+            if status != 428 || agreed.len() > 2 {
+                break status;
+            }
+            assert!(!b.app.plan_running());
+            agreed.push(text);
+        };
+        assert!(agreed.contains(&one_exposure(5)), "{agreed:?}");
+        assert!(status == 200 && b.app.plan_running(), "{status}");
+        assert_eq!(phone(&mut b, ask(&name, &agreed)).0, 409, "only once");
+        b.wait("stacking", |a| a.stacking());
+        assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
+        assert_eq!(b.app.status.exposure_ms, Some(5000.0));
+        let scope = b.app.session().unwrap().scope.clone();
+        assert_eq!(scope.saves_frames().unwrap(), Some(false));
+        b.click("STOP");
+        b.wait("the stop", |a| !a.plan_running() && !a.stacking());
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
