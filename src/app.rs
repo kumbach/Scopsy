@@ -687,12 +687,9 @@ impl App {
     /// Without a plan only the start is known.
     fn target_times(&self, now: i64) -> Option<String> {
         let planned = self.planned_target().and_then(|name| {
-            let (tonight, sent) = (&self.tonight, self.sent.iter());
-            let sent = sent.filter(|t| t.0 == name).map(|t| (t.1, t.2));
+            let sent = self.sent.iter().filter(|t| t.0 == name).map(|t| (t.1, t.2));
             // After a restart of the app, the plan that is open may be the one.
-            let open = tonight.blocks.iter().filter(|b| tonight.targets[b.target].name == name);
-            let open = open.map(|b| (b.start, b.end));
-            sent.chain(open).find(|t| (t.0..t.1).contains(&now))
+            sent.chain(self.tonight.times(&name, now)).find(|t| (t.0..t.1).contains(&now))
         });
         match planned {
             Some((start, end)) => {
@@ -1939,37 +1936,32 @@ impl App {
         ]
     }
 
-    /// The weather, in the top right corner of the image. Nothing if unknown.
-    /// Returns the width it takes.
-    fn show_weather(&self, ui: &mut egui::Ui, view: egui::Rect) -> f32 {
-        let readings = self.weather_readings();
-        if readings.iter().all(|r| r.1.is_none()) {
-            return 0.0;
-        }
-        let dew = readings[1].2 == style::AMBER;
-        let source = "Weather data by Open-Meteo.com, for your observing site";
+    /// When the planned target starts and ends, and below it the time that is left, in the
+    /// top right corner of the image. Returns the width it takes.
+    fn show_times(&self, ui: &mut egui::Ui, view: egui::Rect) -> f32 {
+        let Some(times) = self.target_times(chrono::Utc::now().timestamp()) else { return 0.0 };
         let layout = egui::Layout::top_down(egui::Align::Max);
         let area = egui::UiBuilder::new().max_rect(view.shrink(8.0)).layout(layout);
         let shown = ui.allocate_new_ui(area, |ui| {
-            let frame = egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 6.0));
-            let r = frame.show(ui, |ui| {
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                for (label, value, color) in readings {
-                    let title = RichText::new(label).size(12.0).color(PANEL_TEXT);
-                    style::label_on_image(ui, title);
-                    let value = RichText::new(value.unwrap_or("-".into())).size(15.0).color(color);
-                    style::label_on_image(ui, value);
+                for line in times.split(", ") {
+                    let line = RichText::new(line).size(15.0).color(Color32::WHITE);
+                    style::label_on_image(ui, line);
                 }
             });
-            let tip = "Close to the outside temperature: dew is likely";
-            r.response.tip(if dew { format!("{tip}\n{source}") } else { source.into() });
         });
         shown.response.rect.width()
     }
 
     /// The readings across the window. Some can be changed there.
     fn summary(&mut self, ui: &mut egui::Ui) {
-        let items = self.readings();
+        // The weather is between the temperatures and the heater, which depends on it.
+        let mut items = self.readings().to_vec();
+        let heater = items.iter().position(|r| r.0 == HEATER).unwrap_or(items.len());
+        let weather = self.weather_readings();
+        let dew = weather[1].2 == style::AMBER;
+        items.splice(heater..heater, weather);
         let online = matches!(self.link, Link::Online(_));
         let (heater, stealth) = (self.heater, self.stealth());
         let heat = self.heat;
@@ -1977,7 +1969,7 @@ impl App {
         let mut switched = None;
         let now = Instant::now();
         // The temperatures need room for their lines, the mount for its long text.
-        let shares = [0.15, 0.16, 0.15, 0.15, 0.095, 0.095, 0.11, 0.09];
+        let shares = [0.12, 0.13, 0.115, 0.115, 0.09, 0.075, 0.09, 0.08, 0.11, 0.075];
         let mut rect = ui.available_rect_before_wrap();
         let width = rect.width();
         for ((label, value, color), share) in items.into_iter().zip(shares) {
@@ -2023,6 +2015,12 @@ impl App {
                 let (lines, tip) = match label {
                     "Scope temp" => (self.temperatures.scope(now), "Inside the telescope"),
                     "Sensor temp" => (self.temperatures.sensor(now), "The main camera's sensor"),
+                    "Outside temp" | "Dew point" => {
+                        let source = "Weather data by Open-Meteo.com, for your observing site";
+                        let near = "Close to the outside temperature: dew is likely";
+                        r.tip(if dew { format!("{near}\n{source}") } else { source.into() });
+                        return;
+                    }
                     _ => return,
                 };
                 // The label is as wide as the column, unlike its text.
@@ -2404,7 +2402,7 @@ impl App {
             // The clock in the bottom bar redraws this every second.
             image_age(&ui.painter_at(rect), rect, at.elapsed());
         }
-        let taken = self.show_weather(ui, rect);
+        let taken = self.show_times(ui, rect);
         let bar = egui::Rect::from_min_size(
             rect.min + egui::vec2(8.0, 8.0),
             egui::vec2(rect.width() - 24.0 - taken, 214.0),
@@ -3786,24 +3784,67 @@ mod tests {
         let weather = Weather { temperature: -3.2, dew_point: -4.0 };
         b.app.out.send(Msg::Weather(site, Ok(weather)));
         b.frame(vec![]);
-        let shown = ["EQ, tracking", "41.5 °C", "21.2 °C", "On", "81%, charging"];
+        let shown =
+            ["EQ, tracking", "41.5 °C", "21.2 °C", "-3.2 °C", "-4.0 °C", "On", "81%, charging"];
         let at = shown.map(|text| b.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(at.windows(2).all(|p| p[0].x < p[1].x && (p[0].y - p[1].y).abs() < 3.0), "{at:?}");
         assert!(at[0].y < b.target_icon().y);
         assert!(b.find("Tilt").is_none(), "only on the Alignment page");
-        // The weather is on the image, in the top right corner.
+        // The times of the target are on the image, in the top right corner.
+        let now = chrono::Utc::now().timestamp();
+        b.app.status.plan_state = Some("working".into());
+        b.app.status.target_name = Some("M 31".into());
+        b.app.sent = vec![("M 31".into(), now - 600, now + 7500)];
         let shapes = b.frame(vec![]).shapes;
-        let weather = ["Outside temp", "-3.2 °C", "Dew point", "-4.0 °C"].map(|text| {
+        let times = format!("{} to {}", night::clock(now - 600), night::clock(now + 7500));
+        let times = [times.as_str(), "2h 05m left"].map(|text| {
             let found = shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
                 _ => None,
             });
             found.unwrap_or_else(|| panic!("{text}"))
         });
-        for pair in weather.windows(2) {
-            assert!(pair[0].max.y <= pair[1].min.y + 1.0, "{weather:?}");
+        assert!(times[0].max.y <= times[1].min.y + 1.0, "{times:?}");
+        assert!(times.iter().all(|r| r.min.y > at[0].y && (1370.0..1390.0).contains(&r.max.x)));
+        // After a restart, from the plan that is open, before its tab is.
+        let hour = |t: i64| night::local(t).format("%H:00").to_string();
+        let (start, end) = (now.div_euclid(3600) * 3600, now.div_euclid(3600) * 3600 + 3600);
+        let block = json!({"name": "M 31", "ra": 0.7, "dec": 41.3, "start": hour(start),
+            "end": hour(end)});
+        let plan = json!({"plans": [{"name": "a", "plan": {"blocks": [block]}}]});
+        let before = std::mem::take(&mut b.app.sent);
+        let open = std::mem::replace(&mut b.app.tonight, Tonight::load(&plan, None));
+        let times = b.app.target_times(now);
+        let hours = format!("{} to {}, ", hour(start), hour(end));
+        assert!(times.as_ref().is_some_and(|t| t.starts_with(&hours)), "{times:?} {hours}");
+        (b.app.sent, b.app.tonight) = (before, open);
+        // In the smallest window, nothing in the bar runs into the next one.
+        (b.app.status.eq_mode, b.app.status.parked) = (Some(false), Some(false));
+        let size = egui::vec2(1000.0, 600.0);
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+        let input = RawInput { screen_rect, ..Default::default() };
+        drop(b.ctx.run(input.clone(), |ctx| b.app.draw(ctx)));
+        let out = b.ctx.run(input, |ctx| b.app.draw(ctx));
+        let mut bar: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if (40.0..85.0).contains(&t.pos.y) => {
+                    Some((t.visual_bounding_rect(), t.galley.elided, t.galley.text().to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(bar.len() >= 20, "{bar:?}");
+        bar.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+        for (i, (r, cut, text)) in bar.iter().enumerate() {
+            assert!(!cut && r.right() < 1000.0, "{text}");
+            let same_line = |o: &&(Rect, bool, String)| (o.0.center().y - r.center().y).abs() < 6.0;
+            if let Some(next) = bar[i + 1..].iter().find(same_line) {
+                assert!(r.right() + 3.0 < next.0.left(), "{text} and {}", next.2);
+            }
         }
-        assert!(weather.iter().all(|r| r.min.y > at[0].y && (1370.0..1390.0).contains(&r.max.x)));
+        b.app.status.plan_state = None;
         b.click("Captures");
         assert!(b.find("Scope temp").is_none());
         for panel in ["No target", "AF", "Mount"] {
@@ -5414,7 +5455,7 @@ mod tests {
                 })
             };
             let titles = [text("Scope temp"), text("Sensor temp")];
-            let next = [text("Sensor temp"), text("Dew heater")];
+            let next = [text("Sensor temp"), text("Outside temp")];
             let found: Vec<_> = out
                 .shapes
                 .iter()

@@ -838,6 +838,14 @@ impl Tonight {
         }
     }
 
+    /// The start and end of each block of the target with this `name`, this night. The Plan
+    /// tab does not have to have been opened, which is what moves the blocks to the night.
+    pub fn times(&self, name: &str, now: i64) -> Vec<(i64, i64)> {
+        let later = night::noon_before(now) - self.noon;
+        let blocks = self.blocks.iter().filter(|b| self.targets[b.target].name == name);
+        blocks.map(|b| (b.start + later, b.end + later)).collect()
+    }
+
     /// The night of the chart, if the site is known.
     pub fn night(&mut self, now: i64) -> Option<&Night> {
         self.refresh(now);
