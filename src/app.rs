@@ -27,7 +27,7 @@ use crate::live::{lock, Latest, Live, Picture, Shared};
 use crate::logfile::LogFile;
 use crate::night;
 use crate::review::{self, Stacks};
-use crate::scripts::{self, AfterPlan, Running, Scripts};
+use crate::scripts::{self, AfterPlan, Running, Scripts, Step};
 use crate::search::{self, Search};
 use crate::session::{self, AlignStop, DownloadState, Msg, Outbox, Ready, Session};
 use crate::settings;
@@ -505,7 +505,7 @@ impl App {
         }
         let now = chrono::Utc::now().timestamp();
         let options = self.status.device.firmware_int.is_some_and(|v| v >= 2900);
-        let tonight::Ready { mut plan, sun, save_frames, script } =
+        let tonight::Ready { mut plan, sun, save_frames, scripts } =
             match self.tonight.ready_plan(name, now, options) {
                 Ok(ready) => ready,
                 Err(problem) => return (409, problem),
@@ -527,7 +527,7 @@ impl App {
             }
         };
         self.note(PANEL_TEXT, format!("The plan {name} was started on a phone"));
-        self.send_plan(plan, exposure, save_frames, script);
+        self.send_plan(plan, exposure, save_frames, scripts);
         (200, "ok".into())
     }
 
@@ -1170,31 +1170,31 @@ impl App {
     fn start_plan(&mut self, plan: seestar::plan::Plan) {
         match self.exposure_for(&plan) {
             Ok(exposure) => {
-                let script = self.tonight.script.clone();
-                self.send_plan(plan, exposure, self.tonight.save_frames, script)
+                let scripts = self.tonight.scripts.clone();
+                self.send_plan(plan, exposure, self.tonight.save_frames, scripts)
             }
             Err(first) => self.confirm = Some(Confirm::OneExposure(first, Box::new(plan))),
         }
     }
 
-    /// `script` is what runs when the plan completes.
+    /// `scripts` are what runs when the plan completes.
     fn send_plan(
         &mut self,
         plan: seestar::plan::Plan,
         exposure: Option<u32>,
         save_frames: bool,
-        script: Option<String>,
+        scripts: Vec<Step>,
     ) {
         if self.session().is_none() {
             return;
         }
-        if let Some(name) = &script {
+        for Step { script: name, .. } in &scripts {
             if !self.scripts.path(name).is_some_and(|p| p.is_file()) {
                 let text = format!("The script {name} is not there to run after the plan");
                 self.note(style::AMBER, text);
             }
         }
-        self.after_plan.set(&plan.plan_name, script, plan.park_at_end == Some(true));
+        self.after_plan.set(&plan.plan_name, scripts, plan.park_at_end == Some(true));
         let Some(s) = self.session() else { return };
         let times = night::planned_times(&plan, chrono::Utc::now().timestamp());
         s.start_plan(plan, exposure, save_frames);
@@ -2916,24 +2916,23 @@ impl App {
         ctx.request_repaint_after(Duration::from_secs(30));
     }
 
-    /// Use the script that was chosen in Plan also for the plan that is running, if it is
+    /// Use the scripts that were chosen in Plan also for the plan that is running, if it is
     /// the same one.
-    fn script_changed(&mut self) {
+    fn scripts_changed(&mut self) {
         let t = &self.tonight;
         let now = chrono::Utc::now().timestamp();
         // Not known by its name, it has to have the target of the moment.
         let fits = self.planned_target().is_some_and(|target| {
             t.times(&target, now).iter().any(|&(start, end)| (start..end).contains(&now))
         });
-        let script = t.script.clone();
-        match self.after_plan.change(t.plan_name(), script.clone(), fits, t.park) {
+        let chosen = scripts::names(&t.scripts);
+        match self.after_plan.change(t.plan_name(), t.scripts.clone(), fits) {
             Ok(true) => {
-                let script = script.unwrap_or("No script".into());
-                self.say(GREEN, format!("{script} will run when the running plan completes"));
+                self.say(GREEN, format!("{chosen} will run when the running plan completes"));
             }
             Ok(false) if self.plan_running() => self.say(
                 style::AMBER,
-                "Another plan is running, so this script counts from the next start of this plan",
+                "Another plan is running, so these scripts count from the next start of this plan",
             ),
             Ok(false) => {}
             Err(problem) => self.say(RED, problem),
@@ -2960,7 +2959,7 @@ impl App {
             }
             Some(tonight::Action::Start(plan, _)) => self.start_plan(*plan),
             Some(tonight::Action::Problem(text)) => self.say(RED, text),
-            Some(tonight::Action::Script) => self.script_changed(),
+            Some(tonight::Action::Scripts) => self.scripts_changed(),
             None => {}
         }
         if let Some((old, new)) = self.tonight.renamed.take() {
@@ -3340,9 +3339,9 @@ impl App {
                     // Something may have started while the question was open.
                     if self.idle() {
                         plan.targets.iter_mut().for_each(|t| t.set_exposure(seconds));
-                        let script = self.tonight.script.clone();
+                        let scripts = self.tonight.scripts.clone();
                         let save_frames = self.tonight.save_frames;
-                        self.send_plan(*plan, Some(seconds), save_frames, script);
+                        self.send_plan(*plan, Some(seconds), save_frames, scripts);
                     } else {
                         self.say(RED, "The plan was not started: the telescope is busy");
                     }
@@ -3492,8 +3491,11 @@ impl App {
         self.show_about(ctx, below_menu);
         // Before the others, as Escape is for this one.
         self.show_exit_refused(ctx, below_menu);
-        if let Some(path) = self.scripts.show(ctx, below_menu, &self.running_scripts) {
-            session::run_script(path, &self.out);
+        if let Some(step) = self.scripts.show(ctx, below_menu, &self.running_scripts) {
+            if let Some(folder) = self.scripts.folder() {
+                let telescope = self.session().map(|s| s.scope.ip());
+                session::run_scripts(folder, vec![step], telescope, &self.out);
+            }
         }
         self.test_notice_dialog(ctx, below_menu);
         self.show_align_dialog(ctx, below_menu);
@@ -5790,38 +5792,77 @@ mod tests {
                 b.menu(&["Scripts..."]);
             }
         }
-        // It can be chosen for a plan, and stays chosen when it is gone.
+        // They can be chosen for a plan, and stay chosen when they are gone.
         b.click("Close");
         b.click("Plan");
+        let other = temp.0.join("scripts").join("Last.bat");
+        store::write_file(&other, "@echo %1").unwrap();
+        b.app.scripts = Scripts::new(Some(&temp.0));
+        b.app.scripts.recycle_for_tests();
+        let add = |b: &mut Bench, name: &str| {
+            b.click("Add a script");
+            b.frame(vec![]);
+            b.click(name);
+            b.frame(vec![]);
+        };
+        let chosen = |b: &Bench| {
+            let steps = b.app.tonight.scripts.iter();
+            steps.map(|s| format!("{} {}", s.script, s.parameters)).collect::<Vec<_>>()
+        };
         b.click("No script");
         b.frame(vec![]);
-        b.click("Good night.bat");
-        assert_eq!(b.app.tonight.script.as_deref(), Some("Good night.bat"));
+        add(&mut b, "Last.bat");
+        b.click("Parameters");
+        b.frame(vec![Input::Text("%PCIP%".into())]);
+        add(&mut b, "Good night.bat");
+        assert!(chosen(&b).is_empty(), "not before it is saved");
+        b.click("⬆");
+        b.click("Save");
+        assert_eq!(chosen(&b), ["Good night.bat ", "Last.bat %PCIP%"]);
         let said =
             |b: &Bench, text: &str| b.app.message.as_ref().is_some_and(|m| m.1.starts_with(text));
-        assert!(!said(&b, "Good night.bat will run"), "no plan is running");
-        // The plan that is running gets it at once.
-        b.app.after_plan.set(b.app.tonight.plan_name(), None, false);
-        b.click("Good night.bat");
-        b.frame(vec![]);
-        b.click("No script");
+        let both = "Good night.bat, Last.bat";
+        assert!(b.find(both).is_some() && !said(&b, both), "no plan is running");
+        // The plan that is running gets them at once.
+        let clear = |b: &mut Bench| {
+            b.click(both);
+            b.frame(vec![]);
+            (0..2).for_each(|_| {
+                (0..60).for_each(|_| drop(b.frame(vec![])));
+                b.click("✖");
+                b.frame(vec![]);
+            });
+            b.click("Save");
+            b.frame(vec![]);
+        };
+        let choose = |b: &mut Bench| {
+            b.click("No script");
+            b.frame(vec![]);
+            add(b, "Good night.bat");
+            add(b, "Last.bat");
+            b.click("Save");
+            b.frame(vec![]);
+        };
+        b.app.after_plan.set(b.app.tonight.plan_name(), Vec::new(), false);
+        clear(&mut b);
         assert!(said(&b, "No script will run when"));
-        b.click("No script");
-        b.frame(vec![]);
-        b.click("Good night.bat");
-        assert!(said(&b, "Good night.bat will run when"));
+        choose(&mut b);
+        assert!(said(&b, "Good night.bat, Last.bat will run when"));
         // Another one does not.
-        b.app.after_plan.set("another", None, false);
+        b.app.after_plan.set("another", Vec::new(), false);
         b.app.status.plan_state = Some("working".into());
-        b.click("Good night.bat");
-        b.frame(vec![]);
-        b.click("No script");
+        clear(&mut b);
         assert!(said(&b, "Another plan is running"));
         b.app.status.plan_state = None;
-        b.click("No script");
+        choose(&mut b);
+        // Cancel keeps them.
+        b.click(both);
         b.frame(vec![]);
-        b.click("Good night.bat");
+        b.click("✖");
+        b.click("Cancel");
+        assert_eq!(b.app.tonight.scripts.len(), 2);
         b.menu(&["Scripts..."]);
+        b.click("Good night.bat");
         b.click("Delete...");
         b.frame(vec![]);
         assert!(b.find("Delete Good night.bat?").is_some() && b.find("Add...").is_some());
@@ -5832,9 +5873,9 @@ mod tests {
         b.frame(vec![]);
         assert!(file.exists(), "not before it is confirmed");
         b.click("Delete");
-        assert!(!file.exists() && b.find("There are no scripts yet.").is_some());
+        assert!(!file.exists() && other.exists());
         b.click("Close");
-        assert!(b.find("This script is no longer there").is_some());
+        assert!(b.find("A script is no longer there").is_some());
     }
 
     /// Run `cargo run -p seestar --example simulator -- --fast` first.
@@ -5846,6 +5887,16 @@ mod tests {
         let mut b = Bench { app: App::new(&ctx, None, Some(temp.0.clone())), ctx };
         let file = temp.0.join("scripts").join("end.bat");
         store::write_file(&file, "@echo Good night\r\n").unwrap();
+        // The first one fails, and the last one is told the address.
+        let first = temp.0.join("scripts").join("first.bat");
+        store::write_file(&first, "@exit /b 3\r\n").unwrap();
+        store::write_file(&temp.0.join("scripts").join("last.ps1"), "\"to $args\"").unwrap();
+        let step = |name: &str, parameters: &str| Step {
+            script: name.into(),
+            parameters: parameters.into(),
+        };
+        let all =
+            vec![step("first.bat", ""), step("end.bat", ""), step("last.ps1", "%ScopeIP% 'a b'")];
         b.app.connect("127.0.0.1".into());
         b.wait("the connection", |a| a.session().is_some());
         let slot =
@@ -5854,19 +5905,24 @@ mod tests {
         plan.park_at_end = Some(true);
         let printed = |a: &App| a.log.iter().any(|l| l.2 == "end.bat: Good night");
         // Stopped, it does not run.
-        b.app.send_plan(plan.clone(), None, true, Some("end.bat".into()));
+        b.app.send_plan(plan.clone(), None, true, scripts::tests::one("end.bat"));
         b.wait("stacking", |a| a.stacking());
         assert!(temp.0.join("script after plan.json").exists());
         b.click("STOP");
         b.wait("the note", |a| a.log.iter().any(|l| l.2.contains("the plan did not complete")));
         assert!(!printed(&b.app) && !temp.0.join("script after plan.json").exists());
-        b.app.send_plan(plan, None, true, None);
+        b.app.send_plan(plan, None, true, Vec::new());
         b.wait("stacking", |a| a.stacking());
-        b.app.after_plan.change("test", Some("end.bat".into()), false, true).unwrap();
+        b.app.after_plan.change("test", all, false).unwrap();
         b.wait("the end of the plan", |a| !a.plan_running());
         b.wait("the script", printed);
         assert_eq!(b.app.status.parked, Some(true), "not before the arm is folded");
-        b.wait("its end", |a| a.log.iter().any(|l| l.2 == "end.bat: finished"));
+        b.wait("its end", |a| a.log.iter().any(|l| l.2 == "last.ps1: finished"));
+        let place = |text: &str| b.app.log.iter().position(|l| l.2 == text);
+        let failed = place("first.bat: ended with the exit code 3");
+        assert!(failed.is_some() && failed < place("end.bat: Good night"));
+        let to = format!("last.ps1: to {} a b", b.app.session().unwrap().scope.ip());
+        assert!(place("end.bat: finished") < place(&to));
     }
 
     #[test]
@@ -6114,8 +6170,6 @@ mod tests {
         }
 
         b.app.tonight.targets[0].exposure_s = Some(5);
-        b.click("Park when finished");
-        assert!(!b.app.tonight.park);
         // Whatever it was before, the plan changes it.
         let scope = b.app.session().unwrap().scope.clone();
         scope.set_save_frames(true).unwrap();
@@ -6141,7 +6195,7 @@ mod tests {
         assert_eq!(scope.saves_frames().unwrap(), Some(false));
         assert!(b.app.plan_running());
         assert!(b
-            .find("The telescope is running a plan.\nOnly the script can still change.")
+            .find("The telescope is running a plan.\nOnly the scripts can still change.")
             .is_some());
 
         b.click("New Plan"); // must not get in the way of STOP

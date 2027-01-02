@@ -3,6 +3,7 @@
 //! Nothing here blocks the window: every request runs on its own thread and
 //! answers through a channel.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -21,9 +22,10 @@ use seestar::stars::{measure_exposure, Measurement};
 
 use crate::align::Gyro;
 use crate::live::lock;
-use crate::scripts::{self, AfterPlan, Running, Verdict as Script};
+use crate::scripts::{self, Addresses, AfterPlan, Running, Step, Verdict as Script};
 use crate::sky::Site;
 use crate::weather::{self, Weather};
+use crate::web;
 
 /// Of a picture to show, in pixels.
 const LARGEST_SIDE: u32 = 8192;
@@ -108,25 +110,43 @@ impl Outbox {
     }
 }
 
-/// Run a script and report its output and how it went.
-pub fn run_script(path: PathBuf, out: &Outbox) {
+/// Run scripts of this folder one after the other, and report their output and how it went.
+/// One that fails does not keep the next from running, but one that the user stops does.
+pub fn run_scripts(folder: PathBuf, steps: Vec<Step>, telescope: Option<IpAddr>, out: &Outbox) {
     let out = out.clone();
     thread::spawn(move || {
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let running = Arc::new(Running::new(&name));
-        out.send(Msg::ScriptStarted(running.clone()));
-        let result =
-            scripts::run(&path, &running, |line| out.send(Msg::Printed(name.clone(), line)));
-        out.send(Msg::ScriptEnded(running));
-        out.send(Msg::ScriptDone(name, result));
+        let addresses = Addresses { telescope, computer: web::own_address(telescope) };
+        let begin = |step: &Step| {
+            let running = Arc::new(Running::new(&step.script));
+            out.send(Msg::ScriptStarted(running.clone()));
+            running
+        };
+        let mut next = steps.first().map(begin);
+        for (i, step) in steps.iter().enumerate() {
+            let Some(running) = next.take() else { return };
+            let name = &step.script;
+            let print = |line| out.send(Msg::Printed(name.clone(), line));
+            let result =
+                scripts::run(&folder.join(name), &step.parameters, &addresses, &running, print);
+            out.send(Msg::ScriptDone(name.clone(), result));
+            let rest = &steps[i + 1..];
+            if !running.stopped() {
+                // Before this one is gone, so that the app does not exit in between.
+                next = rest.first().map(begin);
+            } else if !rest.is_empty() {
+                let text = format!("did not run, as {name} was stopped");
+                out.send(Msg::ScriptDone(scripts::names(rest), Err(text)));
+            }
+            out.send(Msg::ScriptEnded(running));
+        }
     });
 }
 
-/// Run the script of the plan if that has completed.
-fn apply_script(after: &AfterPlan, status: &Status, out: &Outbox) {
+/// Run the scripts of the plan if that has completed.
+fn apply_script(after: &AfterPlan, status: &Status, telescope: IpAddr, out: &Outbox) {
     let (script, text) = match after.check(status) {
         Script::Wait => return,
-        Script::Run(path) => return run_script(path, out),
+        Script::Run(folder, steps) => return run_scripts(folder, steps, Some(telescope), out),
         Script::NotCompleted(script) => (script, "did not run, as the plan did not complete"),
         Script::Missed(script) => {
             (script, "did not run, as the plan ended while Scopsy was not connected")
@@ -477,7 +497,7 @@ impl Session {
         let limit = SharedLimit::default();
         let (s, o, l) = (scope.clone(), out.clone(), limit.clone());
         let after = after_plan.clone();
-        // The limit and the script are applied here because the window may not draw while minimized.
+        // The limit and the scripts are applied here because the window may not draw while minimized.
         thread::spawn(move || loop {
             match s.status() {
                 Ok(status) => {
@@ -485,7 +505,7 @@ impl Session {
                         let name = "Continuous capture".into();
                         o.send(Msg::Done { session: id, op: None, name, result });
                     }
-                    apply_script(&after, &status, &o);
+                    apply_script(&after, &status, s.ip(), &o);
                     o.send(Msg::Status(id, Box::new(status)))
                 }
                 Err(seestar::Error::Closed) => return,
@@ -695,6 +715,64 @@ fn local_name(folder: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn scripts_run_one_after_the_other_until_one_is_stopped() {
+        let t = crate::store::tests::Temp::new("session-scripts");
+        for (name, text) in [
+            ("fail.bat", "@exit /b 3"),
+            ("say.bat", "@echo %1"),
+            ("long.bat", "@ping -n 60 127.0.0.1 >nul"),
+        ] {
+            crate::store::write_file(&t.0.join(name), text).unwrap();
+        }
+        let step = |script: &str, parameters: &str| Step {
+            script: script.into(),
+            parameters: parameters.into(),
+        };
+        let steps = vec![
+            step("fail.bat", ""),
+            step("say.bat", "%SCOPEIP%"),
+            step("long.bat", ""),
+            step("say.bat", "never"),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = Outbox { tx, ctx: egui::Context::default() };
+        run_scripts(t.0.clone(), steps, Some(IpAddr::from([10, 0, 0, 5])), &out);
+        drop(out);
+        let (mut said, mut running) = (Vec::new(), 0);
+        for msg in rx {
+            match msg {
+                Msg::ScriptStarted(r) => {
+                    running += 1;
+                    if r.name == "long.bat" {
+                        r.stop_for_tests();
+                    }
+                }
+                Msg::ScriptEnded(_) => {
+                    running -= 1;
+                    assert!(running > 0 || said.len() == 5, "the app could exit in between");
+                }
+                Msg::Printed(name, text) => said.push(format!("{name}: {text}")),
+                Msg::ScriptDone(name, r) => {
+                    said.push(format!("{name}: {}", r.unwrap_or_else(|e| e)));
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(
+            said,
+            [
+                "fail.bat: ended with the exit code 3",
+                "say.bat: 10.0.0.5",
+                "say.bat: finished",
+                "long.bat: stopped",
+                "say.bat: did not run, as long.bat was stopped"
+            ]
+        );
+        assert_eq!(running, 0);
+    }
 
     #[test]
     fn a_limit_ends_only_its_own_capture() {

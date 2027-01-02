@@ -747,7 +747,7 @@ function showPlans() {
   $("planname").textContent = plan.name;
   $("plannight").textContent = plan.night ?? "";
   list("planoptions", [["Time", plan.hours], ["Planned", plan.planned], ["Targets", String(plan.targets.length)],
-    ["Refocus on each target", onOff(plan.refocus)], ["Park when finished", onOff(plan.park)], ["Save each frame", onOff(plan.save_frames)],
+    ["Refocus on each target", onOff(plan.refocus)], ["Save each frame", onOff(plan.save_frames)],
     ["Script when finished", plan.script ?? "None"]]);
   $("plantargets").replaceChildren(...plan.targets.map(t => {
     const card = document.createElement("article"), values = document.createElement("dl");

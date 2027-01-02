@@ -10,7 +10,7 @@ With [Rust](https://rustup.rs) installed:
 cargo run --release
 ```
 
-The build puts `catalog.sqlite` next to the exe, where Scopsy looks for it. If you move the exe, move both.
+The build puts `catalog.sqlite` next to the exe, where Scopsy looks for it. If you move the exe, move both. Scripts also need `scopsy-cmd.exe` there, which sends single commands to the telescope (`scopsy-cmd --help`).
 
 ## Without a telescope
 
@@ -47,7 +47,7 @@ $env:CFLAGS = "-d1trimfile:$env:USERPROFILE\"
 cargo build --release --locked --target-dir target\publish
 ```
 
-`Select-String -Quiet -SimpleMatch "$env:USERPROFILE" target\publish\release\scopsy.exe` has to print `False`.
+`Select-String -Quiet -SimpleMatch "$env:USERPROFILE" target\publish\release\scopsy*.exe` has to print `False`. A release has `scopsy.exe`, `scopsy-cmd.exe` and `catalog.sqlite`.
 
 ## Layout
 

@@ -11,6 +11,7 @@ use crate::app::EXPOSURES;
 use crate::catalog::{Catalog, Shown};
 use crate::dome::compass;
 use crate::night::{self, clock, duration, Block, Grip, Night, Target, Track};
+use crate::scripts::{self, Step};
 use crate::search::{self, Search};
 use crate::share;
 use crate::sky::{self, Site};
@@ -47,7 +48,7 @@ pub struct Context<'a> {
     /// Why a plan cannot start now, if so.
     pub blocked: Option<&'static str>,
     pub running: bool,
-    /// Plans can refocus and park (firmware 9 or later).
+    /// Plans can refocus (firmware 9 or later).
     pub plan_options: bool,
     /// Connected to a telescope that cannot do those things.
     pub old_firmware: bool,
@@ -64,7 +65,7 @@ pub struct Ready {
     /// The smallest distance of a target from the Sun, in degrees.
     pub sun: f64,
     pub save_frames: bool,
-    pub script: Option<String>,
+    pub scripts: Vec<Step>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -73,8 +74,8 @@ pub enum Action {
     /// the Sun, in degrees.
     Start(Box<Plan>, f64),
     Problem(String),
-    /// Another script, or none, was chosen for the plan that is open.
-    Script,
+    /// Other scripts, or none, were chosen for the plan that is open.
+    Scripts,
 }
 
 struct Dragging {
@@ -140,11 +141,12 @@ pub struct Tonight {
     pub blocks: Vec<Block>,
     pub min_altitude: f64,
     pub refocus: bool,
-    pub park: bool,
     /// Save every exposure as a file, not only the stacks.
     pub save_frames: bool,
-    /// The script that runs when the plan completes.
-    pub script: Option<String>,
+    /// The scripts that run when the plan completes, one after the other.
+    pub scripts: Vec<Step>,
+    /// The same while they are being changed.
+    choosing: Option<Vec<Step>>,
     pub notes: String,
     /// Every plan. The entry of the current one is brought up to date when
     /// saving or changing to another.
@@ -296,9 +298,9 @@ impl Default for Tonight {
             blocks: Vec::new(),
             min_altitude: 20.0,
             refocus: true,
-            park: true,
             save_frames: true,
-            script: None,
+            scripts: Vec::new(),
+            choosing: None,
             notes: String::new(),
             plans: vec![SavedPlan::new(UNTITLED, 0)],
             current: 0,
@@ -568,8 +570,8 @@ impl Tonight {
                        "end": time_of_day(b.end - self.noon)})
             })
             .collect();
-        json!({"refocus": self.refocus, "park": self.park, "save_frames": self.save_frames,
-               "script": self.script, "notes": self.notes, "blocks": blocks})
+        json!({"refocus": self.refocus, "save_frames": self.save_frames,
+               "scripts": scripts::save_steps(&self.scripts), "notes": self.notes, "blocks": blocks})
     }
 
     /// Show the current plan as it was saved, at the same hours of this night.
@@ -578,9 +580,8 @@ impl Tonight {
         self.blocks.clear();
         (self.selected, self.dragging, self.dropped) = (None, None, None);
         self.refocus = body["refocus"].as_bool().unwrap_or(true);
-        self.park = body["park"].as_bool().unwrap_or(true);
         self.save_frames = body["save_frames"].as_bool().unwrap_or(true);
-        self.script = body["script"].as_str().map(str::to_owned);
+        self.scripts = scripts::load_steps(&body);
         self.notes = body["notes"].as_str().unwrap_or_default().to_owned();
         for t in &mut self.targets {
             (t.lp_filter, t.exposure_s) = (t.best_with_lp(), None);
@@ -621,7 +622,6 @@ impl Tonight {
     /// The one plan of settings from before plans had names.
     fn open_older(&mut self, v: &Value) {
         self.refocus = v["refocus"].as_bool().unwrap_or(true);
-        self.park = v["park"].as_bool().unwrap_or(true);
         self.notes = v["notes"].as_str().unwrap_or_default().to_owned();
         for b in v["blocks"].as_array().into_iter().flatten() {
             let (Some(target), Some(start), Some(end)) =
@@ -871,7 +871,8 @@ impl Tonight {
                 plan.plan_name = self.plans[self.current].name.clone();
                 if plan_options {
                     plan.refocus = Some(self.refocus);
-                    plan.park_at_end = Some(self.park);
+                    // A script can do that. It is sent, as the telescope has a setting for it too.
+                    plan.park_at_end = Some(false);
                     // The main camera, named as the phone app does.
                     for t in &mut plan.targets {
                         t.extra.insert("camera_mode".into(), "tele".into());
@@ -917,11 +918,11 @@ impl Tonight {
         }
         match self.start(now, plan_options) {
             Action::Start(plan, sun) => {
-                let script = self.script.clone();
-                Ok(Ready { plan: *plan, sun, save_frames: self.save_frames, script })
+                let scripts = self.scripts.clone();
+                Ok(Ready { plan: *plan, sun, save_frames: self.save_frames, scripts })
             }
             Action::Problem(e) => Err(e),
-            Action::Script => unreachable!("only from the footer"),
+            Action::Scripts => unreachable!("only from the footer"),
         }
     }
 
@@ -976,9 +977,9 @@ impl Tonight {
             "hours": hours.map(|(a, b)| format!("{} to {}", clock(a.start), clock(b.end))),
             "planned": hours.map(|_| hours_minutes(planned)),
             "refocus": self.refocus,
-            "park": self.park,
             "save_frames": self.save_frames,
-            "script": self.script,
+            // Without the parameters, which may have a password.
+            "script": (!self.scripts.is_empty()).then(|| scripts::names(&self.scripts)),
             "notes": self.notes.trim(),
             "targets": targets.collect::<Vec<_>>(),
             "problem": self.ready(now, true).err(),
@@ -997,7 +998,8 @@ impl Tonight {
             || self.editing.is_some()
             || self.removing.is_some()
             || self.sharing.is_some()
-            || self.deleting.is_some();
+            || self.deleting.is_some()
+            || self.choosing.is_some();
         let enabled = enabled && !asking;
         let mut action = None;
         egui::SidePanel::left("targets")
@@ -1033,7 +1035,88 @@ impl Tonight {
         self.removing_dialog(ctx, below_menu);
         self.sharing_dialog(ctx, below_menu);
         self.deleting_dialog(ctx, below_menu);
+        if self.scripts_dialog(ctx, below_menu, app.scripts) {
+            action = Some(Action::Scripts);
+        }
         action
+    }
+
+    /// Which scripts run at the end. Returns whether others were chosen.
+    fn scripts_dialog(&mut self, ctx: &egui::Context, below_menu: f32, there: &[String]) -> bool {
+        let Some(mut steps) = self.choosing.take() else { return false };
+        let (mut save, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+        let title = "Scripts after the plan";
+        style::dialog(ctx, below_menu, vec2(640.0, 380.0), title, |ui| {
+            let intro = match steps.len() {
+                _ if there.is_empty() => "There are no scripts yet. Write them under ☰ / Scripts.",
+                0 => "Nothing runs when the plan completes.",
+                _ => "These run one after the other, also if one of them fails.",
+            };
+            ui.label(RichText::new(intro).size(12.0).color(DIM));
+            ui.add_space(6.0);
+            let (mut remove, mut raise) = (None, None);
+            let last = steps.len().saturating_sub(1);
+            egui::ScrollArea::vertical().auto_shrink(false).max_height(230.0).show(ui, |ui| {
+                for (i, step) in steps.iter_mut().enumerate() {
+                    ui.push_id(i, |ui| {
+                        ui.horizontal(|ui| {
+                            let gone = !there.contains(&step.script);
+                            let name = RichText::new(&step.script);
+                            let name = if gone { name.color(AMBER) } else { name };
+                            let list = egui::ComboBox::from_id_salt("step").width(200.0).truncate();
+                            let list = list.selected_text(name).show_ui(ui, |ui| {
+                                for s in there {
+                                    ui.selectable_value(&mut step.script, s.clone(), s);
+                                }
+                            });
+                            if gone {
+                                list.response.tip("This script is no longer there");
+                            }
+                            scripts::parameters_edit(ui, &mut step.parameters, 250.0);
+                            let up = ui.add_enabled(i > 0, egui::Button::new("⬆"));
+                            if up.tip("Run it earlier").clicked() {
+                                raise = Some(i);
+                            }
+                            let down = ui.add_enabled(i < last, egui::Button::new("⬇"));
+                            if down.tip("Run it later").clicked() {
+                                raise = Some(i + 1);
+                            }
+                            if ui.button("✖").tip("Do not run it").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    });
+                }
+                if !there.is_empty() {
+                    let list = egui::ComboBox::from_id_salt("add_step").width(200.0);
+                    list.selected_text("Add a script").show_ui(ui, |ui| {
+                        for s in there {
+                            if ui.selectable_label(false, s).clicked() {
+                                steps.push(Step { script: s.clone(), ..Default::default() });
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(i) = raise {
+                steps.swap(i - 1, i);
+            }
+            if let Some(i) = remove {
+                steps.remove(i);
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                save = ui.add(primary("Save")).clicked();
+                cancel |= ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            let changed = self.scripts != steps;
+            self.scripts = steps;
+            return changed;
+        }
+        self.choosing = (!cancel).then_some(steps);
+        false
     }
 
     /// Asks for the name of a plan, over everything but the menu bar: STOP
@@ -1914,41 +1997,39 @@ impl Tonight {
         &self.plans[self.current].name
     }
 
-    /// Which script runs at the end. Returns whether another was chosen.
-    fn script_row(&mut self, ui: &mut egui::Ui, scripts: &[String]) -> bool {
-        let before = self.script.clone();
+    fn script_row(&mut self, ui: &mut egui::Ui, there: &[String]) {
         ui.horizontal(|ui| {
             ui.label("When the plan completes, run");
-            let there = self.script.as_ref().is_none_or(|s| scripts.contains(s));
-            let name = self.script.as_deref().unwrap_or("No script");
-            let name = RichText::new(name);
-            let name = if there { name } else { name.color(AMBER) };
-            let list = egui::ComboBox::from_id_salt("plan_script").width(220.0).truncate();
-            let list = list.selected_text(name).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.script, None, "No script");
-                for s in scripts {
-                    ui.selectable_value(&mut self.script, Some(s.clone()), s);
-                }
+            let gone = self.scripts.iter().any(|s| !there.contains(&s.script));
+            let name = RichText::new(scripts::names(&self.scripts));
+            let name = if gone { name.color(AMBER) } else { name };
+            let room = ui.available_width() - if gone { 210.0 } else { 0.0 };
+            let button = egui::Button::new(name).truncate();
+            let r = ui.scope(|ui| {
+                ui.set_max_width(room.min(420.0));
+                ui.add(button)
             });
-            list.response.tip(
-                "Runs on this computer once the plan has completed and the telescope has parked, \
-                 but not if the plan is stopped. Scopsy has to be open and connected then. What \
-                 the script prints is in the log. A change also counts for this plan while it is \
-                 running. Write scripts under ☰ / Scripts",
+            let r = r.inner.tip(
+                "Choose which scripts run on this computer, and their parameters. They run once \
+                 the plan has completed, but not if it is stopped. Scopsy has to be open and \
+                 connected then. The plan leaves the arm open, so choose a script that parks the \
+                 telescope. What they print is in the log. A change also counts for this plan \
+                 while it is running. Write scripts under ☰ / Scripts",
             );
-            if !there {
-                ui.label(RichText::new("This script is no longer there").size(12.0).color(AMBER));
+            if r.clicked() {
+                self.choosing = Some(self.scripts.clone());
+            }
+            if gone {
+                let text = RichText::new("A script is no longer there").size(12.0);
+                ui.label(text.color(AMBER));
             }
         });
-        self.script != before
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, app: &Context) -> Option<Action> {
         let mut action = None;
         ui.add_space(8.0);
-        if self.script_row(ui, app.scripts) {
-            action = Some(Action::Script);
-        }
+        self.script_row(ui, app.scripts);
         ui.add_space(4.0);
         let size = vec2(ui.available_width(), 36.0);
         let row = egui::Layout::left_to_right(egui::Align::Center);
@@ -1957,7 +2038,6 @@ impl Tonight {
                 let why = "Needs a connected telescope with firmware 9 or later";
                 ui.checkbox(&mut self.refocus, "Refocus on each target")
                     .disabled_tip(why);
-                ui.checkbox(&mut self.park, "Park when finished").disabled_tip(why);
             });
             ui.checkbox(&mut self.save_frames, "Save each frame").tip(
                 "Saves every exposure that is stacked as a file of its own, not only the stack. \
@@ -1975,10 +2055,10 @@ impl Tonight {
                     self.qr_button(ui);
                     let text = match small {
                         true => "Plan running",
-                        false => "The telescope is running a plan.\nOnly the script can still change.",
+                        false => "The telescope is running a plan.\nOnly the scripts can still change.",
                     };
                     ui.label(RichText::new(text).size(12.0).color(style::GREEN)).tip(
-                        "It got its own copy at the start, with its times and whether to park. To \
+                        "It got its own copy at the start, with its times. To \
                          change it, stop it and start the plan again.",
                     );
                     return;
@@ -2170,7 +2250,7 @@ mod tests {
         let Some(Action::Start(plan, sun)) = b.drag(start, start) else { panic!("not started") };
         let names: Vec<_> = plan.targets.iter().map(|t| t.target_name.as_str()).collect();
         assert_eq!(names, ["M 31", "M 81"]);
-        assert_eq!((plan.refocus, plan.park_at_end), (Some(true), Some(true)));
+        assert_eq!((plan.refocus, plan.park_at_end), (Some(true), Some(false)));
         assert!(sun > 60.0);
 
         b.blocked = Some("The telescope is busy");
@@ -2391,7 +2471,8 @@ mod tests {
         b.drag(row, b.line(0.4));
         b.tonight.targets[0].exposure_s = Some(10);
         b.tonight.save_frames = false;
-        b.tonight.script = Some("end.ps1".into());
+        let step = |name: &str| Step { script: name.into(), parameters: "-Secret 1".into() };
+        b.tonight.scripts = vec![step("end.ps1"), step("off.bat")];
         b.tonight.notes = "first ".into();
         b.tonight.new_plan("Galaxies".into());
         let before = (b.tonight.snapshot(), b.tonight.settings(), b.tonight.targets.clone());
@@ -2416,8 +2497,8 @@ mod tests {
         let ready = b.tonight.ready_plan(UNTITLED, now, true).ok().unwrap();
         assert_eq!((ready.plan.plan_name.as_str(), ready.save_frames), (UNTITLED, false));
         assert_eq!(
-            (ready.script.as_deref(), &plans[1]["script"]),
-            (Some("end.ps1"), &json!("end.ps1"))
+            (ready.scripts, &plans[1]["script"]),
+            (vec![step("end.ps1"), step("off.bat")], &json!("end.ps1, off.bat"))
         );
         assert_eq!(ready.plan.targets[0].exposure(), Some(10));
         assert!(ready.sun > 30.0);
@@ -2443,7 +2524,7 @@ mod tests {
             "blocks": [[0, 1019800, 1030000]]}"#;
         let t = Tonight::load(&serde_json::from_str(old).unwrap(), None);
         assert_eq!(t.blocks, [Block { target: 0, start: 1_019_800, end: 1_030_000 }]);
-        assert_eq!((t.notes.as_str(), t.park, t.targets[0].exposure_s), ("old", false, Some(30)));
+        assert_eq!((t.notes.as_str(), t.targets[0].exposure_s), ("old", Some(30)));
         let mut again = Tonight::load(&t.settings(), None);
         again.refresh(1_000_000);
         let hours = |t: &Tonight| t.blocks[0].start - t.noon;

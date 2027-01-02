@@ -1,7 +1,8 @@
-//! The user's scripts: the dialog to write them, running one, and which one runs when
+//! The user's scripts: the dialog to write them, running one, and which ones run when
 //! the plan completes. They are files in `scripts` in the app's folder.
 
 use std::io::{self, BufRead, BufReader, Read};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +61,85 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
     store::write_file(path, &format!("{mark}{text}"))
 }
 
+// ── what to run ─────────────────────────────────────────────────────────
+
+/// A script to run, with its parameters as the user has typed them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Step {
+    pub script: String,
+    pub parameters: String,
+}
+
+/// Of a plan. Before there could be several, it had the name of one.
+pub fn load_steps(plan: &Value) -> Vec<Step> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    match (&plan["scripts"], &plan["script"]) {
+        (Value::Array(steps), _) => steps
+            .iter()
+            .filter(|s| s["script"].is_string())
+            .map(|s| Step { script: text(&s["script"]), parameters: text(&s["parameters"]) })
+            .collect(),
+        (_, Value::String(name)) => vec![Step { script: name.clone(), ..Default::default() }],
+        _ => Vec::new(),
+    }
+}
+
+pub fn save_steps(steps: &[Step]) -> Value {
+    steps.iter().map(|s| json!({"script": s.script, "parameters": s.parameters})).collect()
+}
+
+pub fn names(steps: &[Step]) -> String {
+    match steps {
+        [] => "No script".into(),
+        _ => steps.iter().map(|s| s.script.as_str()).collect::<Vec<_>>().join(", "),
+    }
+}
+
+/// What the placeholders stand for, as far as it is known.
+#[derive(Clone, Copy, Default)]
+pub struct Addresses {
+    pub telescope: Option<IpAddr>,
+    pub computer: Option<IpAddr>,
+}
+
+impl Addresses {
+    fn named(&self) -> [(&'static str, Option<IpAddr>, &'static str); 2] {
+        [("SCOPEIP", self.telescope, "the telescope"), ("PCIP", self.computer, "this computer")]
+    }
+
+    /// Put them in place of `%SCOPEIP%` and `%PCIP%`, in capitals or not.
+    fn fill(&self, text: &str) -> Result<String, String> {
+        let mut text = text.to_owned();
+        for (name, address, of) in self.named() {
+            let holder = format!("%{name}%");
+            while let Some(at) = text.to_ascii_uppercase().find(&holder) {
+                let Some(ip) = address else {
+                    return Err(format!("{holder} is not known, as Scopsy has no address of {of}"));
+                };
+                text.replace_range(at..at + holder.len(), &ip.to_string());
+            }
+        }
+        Ok(text)
+    }
+}
+
+/// Divide parameters at the spaces that are not within double quotes.
+fn split(text: &str) -> Vec<String> {
+    let (mut words, mut word, mut quoted) = (Vec::new(), None::<String>, false);
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            c if c.is_whitespace() && !quoted => words.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
 // ── running ─────────────────────────────────────────────────────────────
 
 /// A script that is running.
@@ -73,6 +153,15 @@ pub struct Running {
 impl Running {
     pub fn new(name: &str) -> Self {
         Running { name: name.into(), ..Default::default() }
+    }
+
+    #[cfg(test)]
+    pub fn stop_for_tests(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
     }
 }
 
@@ -113,15 +202,17 @@ fn end(child: &mut std::process::Child) {
     let _ = child.kill(); // in case that did not work
 }
 
-fn commands(path: &Path) -> Vec<Command> {
+fn commands(path: &Path, parameters: &str) -> Vec<Command> {
     let text = path.to_string_lossy();
     match kind(&text).as_deref() {
         Some("ps1") => {
-            // Not with -File, or only the letters of one language come through.
+            // Not with -File, or only the letters of one language come through. So the
+            // parameters are as on the command line of PowerShell.
             let run = format!(
-                "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; & '{}'; \
+                "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; & '{}' {}\n\
                  if (-not $?) {{ exit $LASTEXITCODE }}",
-                text.replace('\'', "''")
+                text.replace('\'', "''"),
+                parameters.trim()
             );
             let mut c = Command::new("powershell.exe");
             c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]);
@@ -132,22 +223,44 @@ fn commands(path: &Path) -> Vec<Command> {
             // The launcher of Python, or else Python itself.
             let python = |name| {
                 let mut c = Command::new(name);
-                c.arg(path).env("PYTHONIOENCODING", "utf-8").env("PYTHONUNBUFFERED", "1");
+                c.arg(path).args(split(parameters));
+                c.env("PYTHONIOENCODING", "utf-8").env("PYTHONUNBUFFERED", "1");
                 c
             };
             vec![python("py.exe"), python("python.exe")]
         }
-        _ => vec![Command::new(path)],
+        _ => {
+            let mut c = Command::new(path);
+            c.args(split(parameters));
+            vec![c]
+        }
     }
 }
 
-fn start(path: &Path) -> io::Result<std::process::Child> {
+/// The folders where Windows looks for programs, with that of `scopsy-cmd.exe` first.
+fn search_path() -> Option<std::ffi::OsString> {
+    let own = std::env::current_exe().ok()?.parent()?.to_owned();
+    let others = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(own).chain(std::env::split_paths(&others))).ok()
+}
+
+fn start(path: &Path, parameters: &str, addresses: &Addresses) -> io::Result<std::process::Child> {
     if !path.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "the file is not there"));
     }
     let mut result = Err(io::ErrorKind::NotFound.into());
-    for mut c in commands(path) {
+    for mut c in commands(path, parameters) {
         hide_window(&mut c);
+        if let Some(folders) = search_path() {
+            c.env("PATH", folders);
+        }
+        // Scripts can use these too. In a batch file they look like the placeholders.
+        for (name, address, _) in addresses.named() {
+            match address {
+                Some(ip) => c.env(name, ip.to_string()),
+                None => c.env_remove(name),
+            };
+        }
         if let Some(folder) = path.parent() {
             c.current_dir(folder);
         }
@@ -176,8 +289,17 @@ fn forward(output: impl Read + Send + 'static, lines: Sender<String>) {
 
 /// Run a script until it ends or is stopped, and hand on each line that it prints. Returns what to
 /// tell the user.
-pub fn run(path: &Path, running: &Running, mut line: impl FnMut(String)) -> Result<String, String> {
-    let mut child = start(path).map_err(|e| format!("could not start: {e}"))?;
+pub fn run(
+    path: &Path,
+    parameters: &str,
+    addresses: &Addresses,
+    running: &Running,
+    mut line: impl FnMut(String),
+) -> Result<String, String> {
+    let start = |parameters: String| {
+        start(path, &parameters, addresses).map_err(|e| format!("could not start: {e}"))
+    };
+    let mut child = addresses.fill(parameters).and_then(start)?;
     let (tx, rx) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         forward(out, tx.clone());
@@ -227,8 +349,8 @@ pub fn run(path: &Path, running: &Running, mut line: impl FnMut(String)) -> Resu
 struct Waiting {
     /// The name of the plan.
     plan: String,
-    /// Also without one, as the user can still choose it while the plan runs.
-    script: Option<String>,
+    /// Also without any, as the user can still choose them while the plan runs.
+    steps: Vec<Step>,
     /// The plan ends with parking, so that is waited for.
     parks: bool,
     /// The telescope has accepted the plan. Until then it may still report an earlier one.
@@ -243,7 +365,8 @@ struct Waiting {
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
     Wait,
-    Run(PathBuf),
+    /// Run these, which are in this folder, one after the other.
+    Run(PathBuf, Vec<Step>),
     /// The plan was stopped or has failed.
     NotCompleted(String),
     /// The plan ended while the app was not connected. Too late now: nobody expects it
@@ -251,7 +374,7 @@ pub enum Verdict {
     Missed(String),
 }
 
-/// The script that runs when the plan completes. It is also in a file, as the app may be
+/// The scripts that run when the plan completes. They are also in a file, as the app may be
 /// started again during a plan.
 #[derive(Default)]
 pub struct AfterPlan {
@@ -267,25 +390,23 @@ impl AfterPlan {
     pub fn load(home: Option<&Path>) -> Self {
         let saved = home.and_then(|h| fs::read_to_string(Self::file(h)).ok());
         let saved: Option<Value> = saved.and_then(|t| serde_json::from_str(&t).ok());
-        let waiting = saved.and_then(|v| {
-            Some(Waiting {
-                plan: v["plan"].as_str()?.to_owned(),
-                script: v["script"].as_str().map(str::to_owned),
-                parks: v["parks"].as_bool().unwrap_or(false),
-                sent: true,
-                seen: false,
-                earlier: true,
-                completed: None,
-            })
+        let waiting = saved.map(|v| Waiting {
+            plan: v["plan"].as_str().unwrap_or_default().to_owned(),
+            steps: load_steps(&v),
+            parks: v["parks"].as_bool().unwrap_or(false),
+            sent: true,
+            seen: false,
+            earlier: true,
+            completed: None,
         });
         AfterPlan { home: home.map(Path::to_owned), waiting: Mutex::new(waiting) }
     }
 
     /// For the plan that is being sent, in place of any earlier one.
-    pub fn set(&self, plan: &str, script: Option<String>, parks: bool) {
+    pub fn set(&self, plan: &str, steps: Vec<Step>, parks: bool) {
         let waiting = Waiting {
             plan: plan.into(),
-            script,
+            steps,
             parks,
             sent: false,
             seen: false,
@@ -297,24 +418,21 @@ impl AfterPlan {
         *lock(&self.waiting) = Some(waiting);
     }
 
-    /// Another script, or none, for the plan that was sent. Returns whether it is this
+    /// Other scripts, or none, for the plan that was sent. Returns whether it is this
     /// `plan`. If it is not known which one is running, such as one that was started in
     /// the Seestar app, it is this one if it `fits`.
-    pub fn change(
-        &self,
-        plan: &str,
-        script: Option<String>,
-        fits: bool,
-        parks: bool,
-    ) -> Result<bool, String> {
+    pub fn change(&self, plan: &str, steps: Vec<Step>, fits: bool) -> Result<bool, String> {
         let mut waiting = lock(&self.waiting);
         match waiting.as_mut() {
-            Some(w) if w.plan == plan => w.script = script,
+            Some(w) if w.plan == plan => w.steps = steps,
+            // From a version that did not keep the name.
+            Some(w) if w.plan.is_empty() && fits => (w.plan, w.steps) = (plan.into(), steps),
             None if fits => {
                 *waiting = Some(Waiting {
                     plan: plan.into(),
-                    script,
-                    parks,
+                    steps,
+                    // The Seestar app may have asked for it.
+                    parks: true,
                     sent: true,
                     seen: false,
                     earlier: true,
@@ -339,9 +457,10 @@ impl AfterPlan {
         let (Some(home), Some(w)) = (&self.home, waiting.as_ref().filter(|w| w.sent)) else {
             return Ok(());
         };
-        let content = json!({"plan": w.plan, "script": w.script, "parks": w.parks});
-        store::write_json(&Self::file(home), &content)
-            .map_err(|e| format!("The script after the plan is forgotten if Scopsy is closed: {e}"))
+        let content = json!({"plan": w.plan, "scripts": save_steps(&w.steps), "parks": w.parks});
+        store::write_json(&Self::file(home), &content).map_err(|e| {
+            format!("The scripts after the plan are forgotten if Scopsy is closed: {e}")
+        })
     }
 
     /// Whether the telescope has accepted the plan.
@@ -373,7 +492,9 @@ impl AfterPlan {
     pub fn check(&self, status: &Status) -> Verdict {
         let mut waiting = lock(&self.waiting);
         let Some(w) = waiting.as_mut().filter(|w| w.sent) else { return Verdict::Wait };
-        let script = w.script.clone();
+        let steps = w.steps.clone();
+        let some =
+            |verdict: fn(String) -> Verdict| (!steps.is_empty()).then(|| verdict(names(&steps)));
         let verdict = match status.plan_state.as_deref() {
             Some("working") => {
                 w.seen = true;
@@ -384,11 +505,11 @@ impl AfterPlan {
                 if w.parks && status.parked != Some(true) && since.elapsed() < PARKING {
                     return Verdict::Wait;
                 }
-                let path = self.home.as_deref().zip(script);
-                path.map(|(home, script)| Verdict::Run(folder(home).join(script)))
+                let home = self.home.as_deref().filter(|_| !steps.is_empty());
+                home.map(|home| Verdict::Run(folder(home), steps))
             }
-            Some("complete") | None if w.earlier && !w.seen => script.map(Verdict::Missed),
-            _ if w.seen || w.earlier => script.map(Verdict::NotCompleted),
+            Some("complete") | None if w.earlier && !w.seen => some(Verdict::Missed),
+            _ if w.seen || w.earlier => some(Verdict::NotCompleted),
             // Still about an earlier plan.
             _ => return Verdict::Wait,
         };
@@ -401,6 +522,15 @@ impl AfterPlan {
 
 pub fn folder(home: &Path) -> PathBuf {
     home.join("scripts")
+}
+
+/// A field for the parameters of a script.
+pub fn parameters_edit(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Response {
+    let edit = egui::TextEdit::singleline(text).desired_width(width).hint_text("Parameters");
+    ui.add(edit).tip(
+        "%SCOPEIP% stands for the address of the telescope and %PCIP% for that of this computer. \
+         Put a parameter with spaces in double quotes",
+    )
 }
 
 // ── the dialog ──────────────────────────────────────────────────────────
@@ -425,6 +555,8 @@ pub struct Scripts {
     /// When the list was last read.
     read: Option<Instant>,
     selected: Option<String>,
+    /// For Run now.
+    parameters: String,
     /// Kept when the dialog is closed by opening another, so that no text is lost.
     editor: Option<Editor>,
     problem: Option<String>,
@@ -443,6 +575,7 @@ impl Scripts {
             list: Vec::new(),
             read: None,
             selected: None,
+            parameters: String::new(),
             editor: None,
             problem: None,
             deleting: false,
@@ -456,6 +589,10 @@ impl Scripts {
 
     pub fn path(&self, name: &str) -> Option<PathBuf> {
         Some(self.folder.as_ref()?.join(name))
+    }
+
+    pub fn folder(&self) -> Option<PathBuf> {
+        self.folder.clone()
     }
 
     /// The names of the files.
@@ -474,7 +611,7 @@ impl Scripts {
         ctx: &egui::Context,
         below_menu: f32,
         running: &[Arc<Running>],
-    ) -> Option<PathBuf> {
+    ) -> Option<Step> {
         if !self.open {
             return None;
         }
@@ -520,14 +657,14 @@ impl Scripts {
         self.deleting = !(delete || cancel);
     }
 
-    fn choose(&mut self, ui: &mut egui::Ui, running: &[Arc<Running>]) -> Option<PathBuf> {
+    fn choose(&mut self, ui: &mut egui::Ui, running: &[Arc<Running>]) -> Option<Step> {
         // While it asks whether to delete one, Escape is for that question.
         let mut close = !self.deleting && ui.input(|i| i.key_pressed(egui::Key::Escape));
         if self.deleting {
             ui.disable();
         }
         let (mut add, mut edit, mut run) = (false, false, false);
-        let intro = "Scopsy can run one of these when a plan completes. Choose it in Plan.";
+        let intro = "Scopsy can run these when a plan completes. Choose them in Plan.";
         ui.label(RichText::new(intro).size(12.0).color(DIM));
         egui::TopBottomPanel::bottom("script_buttons")
             .frame(egui::Frame::none())
@@ -538,6 +675,11 @@ impl Scripts {
                     ui.add(egui::Label::new(RichText::new(problem).color(AMBER)).truncate());
                     ui.add_space(4.0);
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Parameters for Run now");
+                    parameters_edit(ui, &mut self.parameters, ui.available_width());
+                });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     add = ui.button("Add...").clicked();
                     ui.add_enabled_ui(self.selected.is_some(), |ui| {
@@ -592,10 +734,10 @@ impl Scripts {
             });
         }
         let name = self.selected.clone().filter(|_| edit || run)?;
-        let path = self.path(&name)?;
         if run {
-            return Some(path);
+            return Some(Step { script: name, parameters: self.parameters.clone() });
         }
+        let path = self.path(&name)?;
         match read(&path) {
             Ok(text) => {
                 self.problem = None;
@@ -697,6 +839,10 @@ pub mod tests {
     use super::*;
     use crate::store::tests::Temp;
 
+    pub fn one(name: &str) -> Vec<Step> {
+        vec![Step { script: name.into(), ..Default::default() }]
+    }
+
     fn status(plan: Option<&str>, parked: bool) -> Status {
         let plan_state = plan.map(str::to_owned);
         Status { plan_state, parked: Some(parked), ..Default::default() }
@@ -727,7 +873,8 @@ pub mod tests {
             let path = t.0.join(name);
             write(&path, text).unwrap();
             let mut lines = Vec::new();
-            let result = run(&path, &Running::default(), |l| lines.push(l));
+            let result =
+                run(&path, "", &Addresses::default(), &Running::default(), |l| lines.push(l));
             (result, lines)
         };
         let (result, lines) = go("a b.ps1", "Write-Output 'é one'\n\ncmd /c exit 3\n'two'\n");
@@ -747,7 +894,75 @@ pub mod tests {
         assert!(result.is_ok() && began.elapsed() < Duration::from_secs(12));
         let (_, lines) = go("g.ps1", "1..30000; 'x' * 5000");
         assert_eq!((lines.len(), lines[30_000].len()), (30_001, 5000), "all of it");
-        assert!(run(&t.0.join("none.bat"), &Running::default(), drop).is_err());
+        assert!(run(&t.0.join("none.bat"), "", &Addresses::default(), &Running::default(), drop)
+            .is_err());
+    }
+
+    #[test]
+    fn steps_are_read_from_old_and_new_plans() {
+        assert_eq!(load_steps(&json!({"script": "a.ps1"})), one("a.ps1"));
+        assert!(
+            load_steps(&json!({"script": null})).is_empty() && load_steps(&json!({})).is_empty()
+        );
+        let mut steps = [one("b.bat"), one("a.ps1"), one("b.bat")].concat();
+        steps[2].parameters = "-To \"C:\\My files\"".into();
+        assert_eq!(load_steps(&json!({"scripts": save_steps(&steps)})), steps);
+        assert_eq!(names(&steps), "b.bat, a.ps1, b.bat");
+        // The file of an earlier version, during a plan.
+        let t = Temp::new("after-plan-old");
+        let old = json!({"plan": "plan", "script": "a.ps1", "parks": false});
+        store::write_json(&AfterPlan::file(&t.0), &old).unwrap();
+        let a = AfterPlan::load(Some(&t.0));
+        a.check(&status(Some("working"), false));
+        let run = Verdict::Run(folder(&t.0), one("a.ps1"));
+        assert_eq!(a.check(&status(Some("complete"), false)), run);
+    }
+
+    #[test]
+    fn parameters_are_divided_and_filled_in() {
+        assert_eq!(split(r#" -a  "b c"  d"e f" "" "#), ["-a", "b c", "de f", ""]);
+        assert_eq!(split(r"C:\x\ é"), [r"C:\x\", "é"]);
+        assert!(split("  ").is_empty());
+        let ip = |last| Some(IpAddr::from([10, 0, 0, last]));
+        let both = Addresses { telescope: ip(5), computer: ip(7) };
+        let filled = both.fill(r"é \%SCOPEIP%\x %pcip% %SCOPEIP% 50%");
+        assert_eq!(filled.as_deref(), Ok(r"é \10.0.0.5\x 10.0.0.7 10.0.0.5 50%"));
+        let none = Addresses::default();
+        assert!(none.fill("%SCOPEIP%").unwrap_err().contains("telescope"));
+        assert_eq!(none.fill("-a 1").as_deref(), Ok("-a 1"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn scripts_get_their_parameters() {
+        let t = Temp::new("scripts parameters");
+        let addresses = Addresses {
+            telescope: Some(IpAddr::from([10, 0, 0, 5])),
+            computer: Some(IpAddr::from([10, 0, 0, 7])),
+        };
+        let go = |name: &str, text: &str, parameters: &str| {
+            let path = t.0.join(name);
+            write(&path, text).unwrap();
+            let mut lines = Vec::new();
+            let result = run(&path, parameters, &addresses, &Running::default(), |l| lines.push(l));
+            assert_eq!(result.as_deref(), Ok("finished"), "{lines:?}");
+            lines
+        };
+        let text = "param([string]$Ip, [string]$To, [switch]$All)\n\"$Ip|$To|$All|$env:PCIP\"";
+        for to in [r#""C:\My é""#, r"'C:\My é'"] {
+            let lines = go("a b.ps1", text, &format!("-All -To {to} -Ip %SCOPEIP%"));
+            assert_eq!(lines, [r"10.0.0.5|C:\My é|True|10.0.0.7"]);
+        }
+        let lines = go("a b.bat", "@echo %~1/%~2/%SCOPEIP%", "\"x y\" %PCIP%");
+        assert_eq!(lines, ["x y/10.0.0.7/10.0.0.5"]);
+        // The program that commands the telescope is found first.
+        let own = std::env::current_exe().unwrap();
+        let lines = go("c.bat", "@echo %PATH%", "");
+        assert!(lines[0].starts_with(own.parent().unwrap().to_str().unwrap()), "{lines:?}");
+        // Not known, so it does not run.
+        let path = t.0.join("c.bat");
+        let none = Addresses::default();
+        assert!(run(&path, "%SCOPEIP%", &none, &Running::default(), |_| panic!()).is_err());
     }
 
     #[test]
@@ -768,7 +983,7 @@ pub mod tests {
             write(&path, &text).unwrap();
             let running = Running::default();
             let began = Instant::now();
-            let result = run(&path, &running, |l| {
+            let result = run(&path, "", &Addresses::default(), &running, |l| {
                 assert_eq!(l, "begun");
                 running.stop.store(true, Ordering::Release);
             });
@@ -782,10 +997,10 @@ pub mod tests {
     #[test]
     fn a_script_waits_for_its_own_plan() {
         let t = Temp::new("after-plan");
-        let path = folder(&t.0).join("a.ps1");
+        let it = || Verdict::Run(folder(&t.0), one("a.ps1"));
         let begin = |parks| {
             let a = AfterPlan::load(Some(&t.0));
-            a.set("plan", Some("a.ps1".into()), parks);
+            a.set("plan", one("a.ps1"), parks);
             // The plan of yesterday is still reported.
             assert_eq!(a.check(&status(Some("complete"), true)), Verdict::Wait);
             a.answered(true).unwrap();
@@ -794,21 +1009,19 @@ pub mod tests {
             a
         };
         let a = begin(false);
-        assert_eq!(a.check(&status(Some("complete"), false)), Verdict::Run(path.clone()));
+        assert_eq!(a.check(&status(Some("complete"), false)), it());
         assert_eq!(a.check(&status(Some("complete"), false)), Verdict::Wait, "only once");
         assert!(!AfterPlan::file(&t.0).exists());
         // It waits for the arm.
         let a = begin(true);
         assert_eq!(a.check(&status(Some("complete"), false)), Verdict::Wait);
-        assert_eq!(a.check(&status(Some("complete"), true)), Verdict::Run(path.clone()));
+        assert_eq!(a.check(&status(Some("complete"), true)), it());
         // Stopped.
         let a = begin(true);
         let cancel = status(Some("cancel"), true);
         assert_eq!(a.check(&cancel), Verdict::NotCompleted("a.ps1".into()));
         // The app is started again during the plan, or only after it.
-        for (running, then) in
-            [(true, Verdict::Run(path)), (false, Verdict::Missed("a.ps1".into()))]
-        {
+        for (running, then) in [(true, it()), (false, Verdict::Missed("a.ps1".into()))] {
             begin(false);
             let a = AfterPlan::load(Some(&t.0));
             a.connected();
@@ -820,11 +1033,11 @@ pub mod tests {
         }
         // The telescope did not take the plan, or the next one has no script.
         let a = begin(false);
-        a.set("plan", Some("b.ps1".into()), false);
+        a.set("plan", one("b.ps1"), false);
         a.answered(false).unwrap();
         assert!(lock(&a.waiting).is_none() && !AfterPlan::file(&t.0).exists());
         let a = begin(false);
-        a.set("plan", None, false);
+        a.set("plan", Vec::new(), false);
         a.answered(true).unwrap();
         for plan in ["working", "complete"] {
             assert_eq!(a.check(&status(Some(plan), false)), Verdict::Wait);
@@ -835,34 +1048,35 @@ pub mod tests {
     #[test]
     fn the_script_can_change_while_the_plan_runs() {
         let t = Temp::new("after-plan-change");
-        let run = |name: &str| Verdict::Run(folder(&t.0).join(name));
+        let run = |name: &str| Verdict::Run(folder(&t.0), one(name));
         let (working, complete) = (status(Some("working"), false), status(Some("complete"), false));
         let begin = |script: Option<&str>| {
             let a = AfterPlan::load(Some(&t.0));
-            a.set("plan", script.map(str::to_owned), false);
+            a.set("plan", script.map(one).unwrap_or_default(), false);
             a.answered(true).unwrap();
             a.check(&working);
             a
         };
         // From none to one, and to another after the app was started again.
         let a = begin(None);
-        assert_eq!(a.change("another", Some("x.ps1".into()), true, false), Ok(false));
-        assert_eq!(a.change("plan", Some("a.ps1".into()), false, false), Ok(true));
+        assert_eq!(a.change("another", one("x.ps1"), true), Ok(false));
+        assert_eq!(a.change("plan", one("a.ps1"), false), Ok(true));
         a.rename("plan", "new name");
         let a = AfterPlan::load(Some(&t.0));
-        assert_eq!(a.change("new name", Some("b.ps1".into()), false, false), Ok(true));
+        assert_eq!(a.change("new name", one("b.ps1"), false), Ok(true));
         let a = AfterPlan::load(Some(&t.0));
         a.check(&working);
         assert_eq!(a.check(&complete), run("b.ps1"));
         // From one to none.
         let a = begin(Some("a.ps1"));
-        assert_eq!(a.change("plan", None, false, false), Ok(true));
+        assert_eq!(a.change("plan", Vec::new(), false), Ok(true));
         assert_eq!(a.check(&complete), Verdict::Wait);
         // A plan that the app did not send, or has forgotten.
-        assert_eq!(a.change("plan", Some("c.ps1".into()), false, false), Ok(false));
-        assert_eq!(a.change("plan", Some("c.ps1".into()), true, false), Ok(true));
+        assert_eq!(a.change("plan", one("c.ps1"), false), Ok(false));
+        assert_eq!(a.change("plan", one("c.ps1"), true), Ok(true));
         a.check(&working);
-        assert_eq!(a.check(&complete), run("c.ps1"));
+        assert_eq!(a.check(&complete), Verdict::Wait, "it may be parking");
+        assert_eq!(a.check(&status(Some("complete"), true)), run("c.ps1"));
     }
 
     impl Scripts {
