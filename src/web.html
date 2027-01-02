@@ -34,7 +34,8 @@
   #app.fit { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
   .fit main { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; }
   #live { flex: 1; min-height: 0; display: grid; grid-template: "view" minmax(0, 1fr) "caption" auto "trend" auto / minmax(0, 1fr); }
-  #view { grid-area: view; min-height: 0; }
+  /* Fingers on the image zoom it, not the page. */
+  #view { grid-area: view; min-height: 0; touch-action: none; user-select: none; -webkit-user-select: none; }
   #caption { grid-area: caption; }
   #trend { grid-area: trend; }
   #trend svg { max-height: 24vh; }
@@ -49,11 +50,11 @@
   }
   #picture { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   /* On the image, readable whatever is behind them. */
-  .over { position: absolute; padding: 4px 8px; border-radius: 4px; background: rgba(0, 0, 0, .55); color: #fff;
+  .over { position: absolute; color: #fff; text-shadow: 0 0 2px #000, 0 0 3px #000, 0 1px 4px #000;
           font-size: 13px; white-space: pre-line; pointer-events: none; }
-  .over:empty { display: none; }
   #object { top: 8px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 16px);
-            text-align: center; font-size: 18px; font-weight: 600; }
+            text-align: center; }
+  #target { font-size: 18px; font-weight: 600; }
   #optics { bottom: 8px; left: 8px; }
   #frames { bottom: 8px; right: 8px; text-align: right; }
   #none { text-align: center; }
@@ -168,7 +169,7 @@
     <h1 id="title"></h1>
     <button id="stop" disabled>Stop</button>
     <div id="menu" hidden>
-      <button data-tab="live">Live</button>
+      <button data-tab="live">Live View</button>
       <button data-tab="status">Status</button>
       <button data-tab="plans">Plans</button>
       <button data-tab="mount">Mount</button>
@@ -234,8 +235,8 @@
       <p class="note" role="status"></p>
     </section>
     <section id="live" hidden>
-    <div id="view"><img id="picture" alt="Live view" hidden><div id="none" class="dim"><span id="why">No image yet</span><button id="camera" data-mount="camera" hidden>Turn on camera</button></div>
-      <div id="object" class="over"></div><div id="optics" class="over"></div><div id="frames" class="over"></div></div>
+    <div id="view"><img id="picture" alt="Live view" draggable="false" hidden><div id="none" class="dim"><span id="why">No image yet</span><button id="camera" data-mount="camera" hidden>Turn on camera</button></div>
+      <div id="object" class="over"><div id="target"></div><div id="times"></div></div><div id="optics" class="over"></div><div id="frames" class="over"></div></div>
     <div id="caption" class="dim"><span id="progress"></span><span id="age"></span></div>
     <div id="trend" hidden>
       <div id="chart"></div>
@@ -305,12 +306,13 @@ function warn(text) { $("warning").textContent = text; $("warning").hidden = !te
 function ago(s) { return s < 60 ? s + " s ago" : Math.floor(s / 60) + " min ago"; }
 
 // On the image, while the camera is on. What is not known is left out.
-function showOver(details, on) {
+function showOver(details, times, on) {
   const known = Object.fromEntries(details);
   const text = (...names) => on ? names.map(n => known[n]).filter(Boolean).join("\n") : "";
-  $("object").textContent = text("Target");
+  $("target").textContent = text("Target");
+  $("times").textContent = on ? times ?? "" : "";
   $("optics").textContent = text("Exposure", "Filter");
-  $("frames").textContent = text("Frames", "Integration");
+  $("frames").textContent = text("Frames", "Integration").replace(", ", "\n");
 }
 function showPicture(p, off, ready) {
   wanted = p?.id;
@@ -321,6 +323,7 @@ function showPicture(p, off, ready) {
   if (!p) {
     shown = null;
     $("picture").hidden = true;
+    zoomTo(1, 0, 0);
     $("none").hidden = false;
   } else if (p.id !== shown && !loading) {
     // Loaded aside, so that the old one stays until the new one is complete.
@@ -338,6 +341,74 @@ function showPicture(p, off, ready) {
     next.src = "/image?id=" + p.id;
   }
 }
+
+// The live image: two fingers zoom, one moves it, a double tap zooms in and out again.
+// A mouse can do it too, with its wheel. The next image keeps the same place.
+const MOST_ZOOM = 8, TAP_ZOOM = 3;
+const fingers = new Map();
+let zoom = 1, panX = 0, panY = 0, tap = null, lastTap = null;
+
+function zoomTo(scale, x, y) {
+  const image = $("picture"), { clientWidth: w, clientHeight: h } = $("view");
+  zoom = Math.min(Math.max(scale, 1), MOST_ZOOM);
+  // No further than the edges of the image, which may be smaller than its place.
+  const fit = Math.min(w / image.naturalWidth, h / image.naturalHeight);
+  const limit = (at, side, place) => {
+    const most = Math.max((side * fit * zoom - place) / 2, 0) || 0;
+    return Math.min(Math.max(at, -most), most);
+  };
+  panX = limit(x, image.naturalWidth, w);
+  panY = limit(y, image.naturalHeight, h);
+  image.style.transform = zoom === 1 ? "" : `translate(${panX}px, ${panY}px) scale(${zoom})`;
+}
+// What was at one place, from the centre, goes to another.
+function zoomAt(scale, from, to) {
+  const change = Math.min(Math.max(scale, 1), MOST_ZOOM) / zoom;
+  zoomTo(scale, to.x - (from.x - panX) * change, to.y - (from.y - panY) * change);
+}
+function fromCentre(e) {
+  const r = $("view").getBoundingClientRect();
+  return { x: e.clientX - r.left - r.width / 2, y: e.clientY - r.top - r.height / 2 };
+}
+// The middle of the fingers, and how far apart they are.
+function grip() {
+  const [a, b = a] = fingers.values();
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, apart: Math.hypot(a.x - b.x, a.y - b.y) };
+}
+$("view").addEventListener("pointerdown", e => {
+  if ($("picture").hidden || e.button || fingers.size > 1) return;
+  $("view").setPointerCapture(e.pointerId);
+  const at = fromCentre(e);
+  fingers.set(e.pointerId, at);
+  tap = fingers.size === 1 ? { ...at, time: e.timeStamp } : null;
+});
+$("view").addEventListener("pointermove", e => {
+  if (!fingers.has(e.pointerId)) return;
+  const before = grip(), at = fromCentre(e);
+  fingers.set(e.pointerId, at);
+  const now = grip();
+  zoomAt(before.apart && now.apart ? zoom * now.apart / before.apart : zoom, before, now);
+  if (tap && Math.hypot(at.x - tap.x, at.y - tap.y) > 10) tap = null;
+});
+$("view").addEventListener("pointerup", e => {
+  if (!fingers.delete(e.pointerId)) return;
+  if (!tap || e.timeStamp - tap.time > 300) lastTap = null;
+  else if (lastTap && tap.time - lastTap.time < 400 && Math.hypot(tap.x - lastTap.x, tap.y - lastTap.y) < 40) {
+    zoomAt(zoom > 1 ? 1 : TAP_ZOOM, tap, tap);
+    lastTap = null;
+  } else lastTap = tap;
+  tap = null;
+});
+for (const end of ["pointercancel", "lostpointercapture"]) $("view").addEventListener(end, e => { fingers.delete(e.pointerId); });
+$("view").addEventListener("wheel", e => {
+  if ($("picture").hidden) return;
+  e.preventDefault();
+  const at = fromCentre(e);
+  zoomAt(zoom * (e.deltaY < 0 ? 1.25 : 0.8), at, at);
+}, { passive: false });
+// The phone was turned, or an image of another shape came.
+new ResizeObserver(() => { if ($("view").clientWidth) zoomTo(zoom, panX, panY); }).observe($("view"));
+$("picture").addEventListener("load", () => { if ($("view").clientWidth) zoomTo(zoom, panX, panY); });
 
 // Below the buttons of the mount and of the device.
 function note(text, kind) {
@@ -585,7 +656,7 @@ function svg(tag, attributes, text) {
   if (text) e.textContent = text;
   return e;
 }
-function chart({ range: [low, high], length, points }) {
+function chart({ range: [low, high], times, points }) {
   const [left, right, top, bottom] = [36, 314, 8, 92];
   const total = Math.max(points[points.length - 1][0], 1);
   const x = t => left + t / total * (right - left);
@@ -598,8 +669,8 @@ function chart({ range: [low, high], length, points }) {
     if (!c || Math.abs(y(c) - y(0)) > 12)
       root.append(svg("text", { x: left - 5, y: y(c) + 3, "text-anchor": "end" }, percent(c)));
   }
-  root.append(svg("text", { x: left, y: 106 }, "Start"));
-  if (points.length > 1) root.append(svg("text", { x: right, y: 106, "text-anchor": "end" }, length));
+  root.append(svg("text", { x: left, y: 106 }, times[0]));
+  if (points.length > 1) root.append(svg("text", { x: right, y: 106, "text-anchor": "end" }, times[1]));
   // The star size last, on top. A line has gaps where there were none.
   for (const [i, color] of [[3, "#00a888"], [2, "#e76624"], [1, "#338ced"]]) {
     let part = [];
@@ -744,7 +815,7 @@ $("startplan").onclick = async () => {
     else if (r.status === 428) asks = await r.text();
     else if (!r.ok) problem = await r.text();
   } catch (e) {
-    problem = "Scopsy did not answer. Look at the Live page before you try again.";
+    problem = "Scopsy did not answer. Look at Live View before you try again.";
   }
   starting = false;
   if (!asks && !problem) {
@@ -806,7 +877,7 @@ function show({ age, picture, state: s }) {
   planBlocked = s.plan_blocked;
   showStart();
   showPicture(picture, s.online && !s.camera, s.mount.ready);
-  showOver(s.details, s.online && s.camera);
+  showOver(s.details, s.times, s.online && s.camera);
   warn(age > 20 ? "Scopsy last updated these values " + ago(age) + "." : s.problem ?? "");
 }
 async function poll() {

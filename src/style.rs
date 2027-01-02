@@ -259,6 +259,26 @@ pub fn refresh_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
     response.tip(name)
 }
 
+/// Text right on the image, with a dark edge so that it can be read on any.
+pub fn text_on_image(p: &egui::Painter, at: egui::Pos2, text: &std::sync::Arc<egui::Galley>) {
+    for (x, y) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+        let edge = Color32::from_black_alpha(140);
+        let at = at + egui::vec2(x as f32, y as f32);
+        p.galley_with_override_text_color(at, text.clone(), edge);
+    }
+    p.galley(at, text.clone(), Color32::WHITE);
+}
+
+/// A label of [`text_on_image`], cut off where there is no more room.
+pub fn label_on_image(ui: &mut egui::Ui, text: egui::RichText) {
+    let label = egui::Label::new(text).truncate().selectable(false);
+    let (at, galley, response) = label.layout_in_ui(ui);
+    text_on_image(ui.painter(), at, &galley);
+    if galley.elided {
+        response.tip(galley.text());
+    }
+}
+
 pub const ICON_BUTTON: egui::Vec2 = egui::vec2(28.0, 26.0);
 
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {

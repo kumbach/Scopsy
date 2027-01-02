@@ -354,6 +354,17 @@ pub fn remaining(blocks: &[Block], now: i64) -> Vec<Block> {
         .collect()
 }
 
+/// The name, start and end of each target of a plan that is sent at `now`.
+pub fn planned_times(plan: &Plan, now: i64) -> Vec<(String, i64, i64)> {
+    let midnight: NaiveDateTime = local(now).date_naive().into();
+    let time = |t: &seestar::plan::Target| {
+        let start = midnight + chrono::Duration::minutes(t.start_min.into());
+        let start = Local.from_local_datetime(&start).earliest()?.timestamp();
+        Some((t.target_name.clone(), start, start + i64::from(t.duration_min) * 60))
+    };
+    plan.targets.iter().filter_map(time).collect()
+}
+
 /// The plan as the telescope wants it, counting from the midnight before `now`.
 pub fn to_plan(targets: &[Target], blocks: &[Block], now: i64) -> Result<Plan, String> {
     let blocks = remaining(blocks, now);
@@ -540,6 +551,14 @@ pub mod tests {
         assert_eq!(times(&blocks[1..], day(23, 20, 0)), [(1530, 210)]);
         // Sent after midnight, during the first block: it starts now.
         assert_eq!(times(&blocks, day(24, 0, 20)), [(20, 40), (90, 210)]);
+        for now in [day(23, 20, 0), day(24, 0, 20)] {
+            let plan = to_plan(&targets, &blocks, now).unwrap();
+            let sent = [
+                ("M 31".to_owned(), blocks[0].start.max(now), blocks[0].end),
+                ("M 81".to_owned(), blocks[1].start, blocks[1].end),
+            ];
+            assert_eq!(planned_times(&plan, now), sent);
+        }
         assert!(to_plan(&targets, &blocks, day(24, 5, 0)).is_err());
     }
 }

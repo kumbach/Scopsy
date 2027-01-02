@@ -172,6 +172,11 @@ impl Stacks {
         self.list.last().filter(|_| self.current).map_or(0, |s| now - s.started)
     }
 
+    /// When the stack that is running began, as far as the app has seen it.
+    pub fn started(&self) -> Option<i64> {
+        self.list.last().filter(|_| self.current && self.running).map(|s| s.started)
+    }
+
     /// Of the stack that is running.
     pub fn trend(&self) -> Option<&Trend> {
         self.list.last().filter(|_| self.current).map(|s| &s.trend)

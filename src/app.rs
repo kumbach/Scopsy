@@ -25,6 +25,7 @@ use crate::exe_dir_file;
 use crate::files::{self, Files};
 use crate::live::{lock, Latest, Live, Picture, Shared};
 use crate::logfile::LogFile;
+use crate::night;
 use crate::review::{self, Stacks};
 use crate::search::{self, Search};
 use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
@@ -262,6 +263,8 @@ pub struct App {
     save_problem: Option<String>,
     live: Option<Live>,
     stacks: Stacks,
+    /// Name, start and end of the targets of the plan that was sent last.
+    sent: Vec<(String, i64, i64)>,
     measuring: tracking::Schedule,
     /// Minutes between two measurements of the stars.
     star_minutes: u64,
@@ -372,6 +375,7 @@ impl App {
             stop_pressed: None,
             tab: Tab::Live,
             stacks: Stacks::load(folder.as_deref()),
+            sent: Vec::new(),
             sky: SkyView::load(&saved["sky"]),
             tonight: Tonight::load(&saved["plan"], folder.clone()),
             home: folder,
@@ -625,6 +629,7 @@ impl App {
             "problem": problem,
             "readings": readings,
             "details": self.details(),
+            "times": self.target_times(chrono::Utc::now().timestamp()),
             "log": log.map(|(time, c, text)| json!([time, text, color(*c)])).collect::<Vec<_>>(),
         })
     }
@@ -676,6 +681,30 @@ impl App {
     /// What the plan that is running is working on.
     fn planned_target(&self) -> Option<String> {
         self.plan_running().then(|| self.status.target_name.clone().unwrap_or_default())
+    }
+
+    /// When the target of the plan starts and ends, and how long that still takes.
+    /// Without a plan only the start is known.
+    fn target_times(&self, now: i64) -> Option<String> {
+        let planned = self.planned_target().and_then(|name| {
+            let (tonight, sent) = (&self.tonight, self.sent.iter());
+            let sent = sent.filter(|t| t.0 == name).map(|t| (t.1, t.2));
+            // After a restart of the app, the plan that is open may be the one.
+            let open = tonight.blocks.iter().filter(|b| tonight.targets[b.target].name == name);
+            let open = open.map(|b| (b.start, b.end));
+            sent.chain(open).find(|t| (t.0..t.1).contains(&now))
+        });
+        match planned {
+            Some((start, end)) => {
+                // The last minute counts until it is over.
+                let left = tonight::hours_minutes(end - now + 59);
+                Some(format!("{} to {}, {left} left", night::clock(start), night::clock(end)))
+            }
+            None => {
+                let start = self.stacks.started().filter(|_| self.stacking())?;
+                Some(format!("Started {}", night::clock(start)))
+            }
+        }
     }
 
     fn note(&mut self, color: Color32, text: impl Into<String>) {
@@ -1113,7 +1142,9 @@ impl App {
 
     fn send_plan(&mut self, plan: seestar::plan::Plan, exposure: Option<u32>, save_frames: bool) {
         let Some(s) = self.session() else { return };
+        let times = night::planned_times(&plan, chrono::Utc::now().timestamp());
         s.start_plan(plan, exposure, save_frames);
+        self.sent = times;
         self.reset_live();
         // Locks moving and focusing at once; the next status corrects it if
         // the telescope refuses.
@@ -1920,17 +1951,14 @@ impl App {
         let layout = egui::Layout::top_down(egui::Align::Max);
         let area = egui::UiBuilder::new().max_rect(view.shrink(8.0)).layout(layout);
         let shown = ui.allocate_new_ui(area, |ui| {
-            let frame = egui::Frame::none()
-                .fill(Color32::from_black_alpha(150))
-                .rounding(4.0)
-                .inner_margin(egui::Margin::symmetric(10.0, 6.0));
+            let frame = egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 6.0));
             let r = frame.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (label, value, color) in readings {
-                    let title = RichText::new(label).size(12.0).color(DIM);
-                    ui.add(egui::Label::new(title).selectable(false));
+                    let title = RichText::new(label).size(12.0).color(PANEL_TEXT);
+                    style::label_on_image(ui, title);
                     let value = RichText::new(value.unwrap_or("-".into())).size(15.0).color(color);
-                    ui.add(egui::Label::new(value).selectable(false));
+                    style::label_on_image(ui, value);
                 }
             });
             let tip = "Close to the outside temperature: dew is likely";
@@ -2202,6 +2230,10 @@ impl App {
             ui.add_space(12.0);
             ui.label(format!("Local {}", local.format("%H:%M:%S")));
             ui.add_space(12.0);
+            if self.session().is_some() {
+                ui.label(self.status.device.model.as_deref().unwrap_or("Seestar"));
+                ui.add_space(12.0);
+            }
             // When the next second starts.
             let rest = 1000 - now.timestamp_subsec_millis().min(999);
             ui.ctx().request_repaint_after(Duration::from_millis(rest.into()));
@@ -2278,15 +2310,10 @@ impl App {
     fn target_title(&mut self, ui: &mut egui::Ui) {
         let name = self.status.target_name.as_deref().filter(|n| !n.is_empty());
         // Always there, so that the buttons below keep their places.
-        let (name, color) = name.map_or(("No target", DIM), |n| (n, Color32::WHITE));
-        egui::Frame::none()
-            .fill(Color32::from_black_alpha(150))
-            .rounding(4.0)
-            .inner_margin(egui::Margin::symmetric(10.0, 4.0))
-            .show(ui, |ui| {
-                let name = RichText::new(name).size(24.0).color(color);
-                ui.add(egui::Label::new(name).truncate().selectable(false));
-            });
+        let (name, color) = name.map_or(("No target", PANEL_TEXT), |n| (n, Color32::WHITE));
+        egui::Frame::none().inner_margin(egui::Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
+            style::label_on_image(ui, RichText::new(name).size(24.0).color(color));
+        });
         let ready = self.session().is_some() && !self.reconnecting;
         ui.add_enabled_ui(ready, |ui| {
             if style::icon_button(ui, Icon::Target).clicked() {
@@ -2708,9 +2735,7 @@ impl App {
                 if ui.add_enabled(online, button).tip(tip).clicked() {
                     self.stop();
                 }
-                if online {
-                    self.telescope_name(ui);
-                } else {
+                if !online {
                     ui.label(RichText::new("Not connected").color(DIM));
                 }
                 self.move_window(ui);
@@ -2721,7 +2746,8 @@ impl App {
     /// The free part of the menu bar stands in for the title bar, which the window does not have.
     fn move_window(&self, ui: &mut egui::Ui) {
         let free = ui.available_rect_before_wrap();
-        app_title(ui, free);
+        let name = self.status.device.name.as_deref().filter(|_| self.session().is_some());
+        app_title(ui, free, name);
         let free = ui.interact(free, ui.id().with("move"), Sense::click_and_drag());
         if free.double_clicked() {
             let maximized = ui.input(|i| i.viewport().maximized).unwrap_or(false);
@@ -2846,26 +2872,6 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-    }
-
-    /// The telescope's name, and below it what kind it is.
-    fn telescope_name(&self, ui: &mut egui::Ui) {
-        let device = &self.status.device;
-        let model = device.model.as_deref().unwrap_or("Seestar");
-        let mut text = egui::text::LayoutJob::default();
-        let mut add = |line: &str, size, color| {
-            text.append(
-                line,
-                0.0,
-                egui::TextFormat::simple(egui::FontId::proportional(size), color),
-            );
-        };
-        if let Some(name) = &device.name {
-            add(&format!("{name}\n"), 14.0, PANEL_TEXT);
-        }
-        add(model, 11.0, DIM);
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(text).halign(egui::Align::Max).extend());
     }
 
     /// An alignment ends with its dialog, or it would go on measuring unseen.
@@ -3373,16 +3379,21 @@ impl App {
     }
 }
 
-/// The name of the app, in the middle of the window or as near to it as the `free` part
-/// of the bar allows.
-fn app_title(ui: &egui::Ui, free: Rect) {
+/// The name of the app and of the `telescope`, in the middle of the window or as near to
+/// it as the `free` part of the bar allows. A long name is cut off.
+fn app_title(ui: &egui::Ui, free: Rect, telescope: Option<&str>) {
     let font = egui::FontId::proportional(17.0);
     let p = ui.painter();
-    let text = p.layout_no_wrap("Scopsy for Seestar".into(), font, TITLE);
-    let (half, margin) = (text.size() / 2.0, 12.0);
-    if free.width() < text.size().x + 2.0 * margin {
+    let (app, margin) = ("Scopsy for Seestar", 12.0);
+    let room = free.width() - 2.0 * margin;
+    if room < p.layout_no_wrap(app.into(), font.clone(), TITLE).size().x {
         return;
     }
+    let text = telescope.map_or(app.into(), |name| format!("{app} - {name}"));
+    let mut text = egui::text::LayoutJob::simple_singleline(text, font, TITLE);
+    text.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let text = ui.fonts(|f| f.layout_job(text));
+    let half = text.size() / 2.0;
     let (left, right) = (free.left() + margin + half.x, free.right() - margin - half.x);
     let x = ui.ctx().screen_rect().center().x.clamp(left, right);
     let at = Pos2::new(x, free.center().y) - half;
@@ -3400,8 +3411,7 @@ fn image_age(p: &egui::Painter, view: Rect, age: Duration) {
     let text = p.layout_no_wrap(text, egui::FontId::proportional(13.0), PANEL_TEXT);
     let size = text.size() + egui::vec2(16.0, 8.0);
     let place = Rect::from_min_size(view.max - size - egui::vec2(8.0, 8.0), size);
-    p.rect_filled(place, 4.0, Color32::from_black_alpha(150));
-    p.galley(place.min + egui::vec2(8.0, 4.0), text, PANEL_TEXT);
+    style::text_on_image(p, place.min + egui::vec2(8.0, 4.0), &text);
 }
 
 #[cfg(test)]
@@ -4349,6 +4359,19 @@ mod tests {
         b.app.status.stage = None;
         b.app.status.plan_state = Some("working".into());
         assert!(b.find("M 31").is_none());
+        // Phones see when a target ends, if it is in the plan.
+        let now = chrono::Utc::now().timestamp();
+        let clock = night::clock;
+        let name = b.app.status.target_name.clone().unwrap();
+        assert_eq!(b.app.target_times(now), None);
+        b.app.sent = vec![
+            (name.clone(), now - 7200, now - 3600),
+            ("another".into(), now - 600, now + 600),
+            (name, now - 600, now + 7500),
+        ];
+        let times = format!("{} to {}, 2h 05m left", clock(now - 600), clock(now + 7500));
+        assert_eq!(b.app.target_times(now), Some(times));
+        assert_eq!(b.app.target_times(now + 7500), None, "it is over");
         b.app.status.plan_state = None;
         assert!(b.find("M 31").unwrap().y < b.find("M 42").unwrap().y, "the newest first");
         // Written as soon as the stack is over.
@@ -5087,6 +5110,9 @@ mod tests {
         b.wait("stacking", |a| a.stacking());
         assert_eq!(b.app.status.target_name.as_deref(), Some("M 31"));
         assert_eq!(b.app.status.exposure_ms, Some(5000.0));
+        let times = b.app.target_times(chrono::Utc::now().timestamp()).unwrap();
+        let (from, to) = (crate::night::clock(start), crate::night::clock(start + 1800));
+        assert!(times.starts_with(&format!("{from} to {to}, 0h ")), "{times}");
         let scope = b.app.session().unwrap().scope.clone();
         assert_eq!(scope.saves_frames().unwrap(), Some(false));
         b.click("STOP");
@@ -5185,17 +5211,12 @@ mod tests {
         let scope = b.app.session().unwrap().scope.clone();
         b.frame(vec![]);
         assert_eq!(b.app.title, "Scopsy - S50-Simulator");
-        // Its name is next to STOP, within the bar.
-        let name = b.frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text().starts_with("S50-Simulator\nSeestar S50") => {
-                Some(t.visual_bounding_rect())
-            }
-            _ => None,
-        });
-        let (name, stop) = (name.unwrap(), b.find("STOP").unwrap());
-        assert!(name.right() < stop.x - 45.0 && name.right() > stop.x - 75.0, "{name:?}");
-        assert!(name.top() >= 0.0 && (name.center().y - stop.y).abs() < 3.0, "{name:?}");
-        assert!(name.height() < 34.0, "{name:?}");
+        // Its name is in the title, and its model left of the times at the bottom.
+        let (name, stop) = (b.find("Scopsy for Seestar - S50-Simulator"), b.find("STOP").unwrap());
+        assert!(name.is_some_and(|n| n.x < stop.x && (n.y - stop.y).abs() < 3.0), "{name:?}");
+        let model = b.app.status.device.model.clone().unwrap();
+        let (model, filter) = (b.find(&model).unwrap(), b.find("Filter").unwrap());
+        assert!(model.x > 900.0 && model.x < 1250.0 && model.y > filter.y, "{model:?}");
 
         scope.set_raw_images(false).unwrap();
         scope.goto_target("M 42", 5.588, -5.39, true, |_| {}).unwrap();
@@ -5210,7 +5231,7 @@ mod tests {
         b.wait("star sizes", |a| a.stacks.trend().is_some_and(|t| t.count() > 2));
         assert!(shows(&b.app, false), "the stack stays on screen");
         b.frame(vec![]);
-        for text in ["Star size", "Star count", "Luminance", "Start", "0%"] {
+        for text in ["Star size", "Star count", "Luminance", "0%"] {
             assert!(b.find(text).is_some(), "{text}");
         }
         let latest = b.app.stacks.trend().unwrap().latest();
@@ -5456,6 +5477,24 @@ mod tests {
         let (title, tab) = (place("Scopsy for Seestar"), place("Captures").unwrap());
         let right = place("Not connected").unwrap();
         assert!(title.is_some_and(|t| t.left() > tab.right() && t.right() < right.left()));
+        // The name of a telescope is cut off where the room ends.
+        let free = Rect::from_min_size(pos2(500.0, 0.0), egui::vec2(260.0, 34.0));
+        for (name, cut) in [("Bo", false), ("A very long name for a telescope", true)] {
+            let out = b.ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app_title(ui, free, Some(name)));
+            });
+            let title = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("Scopsy for Seestar - ") => {
+                    Some((t.galley.elided, t.visual_bounding_rect()))
+                }
+                _ => None,
+            });
+            let (elided, at) = title.unwrap();
+            assert!(
+                elided == cut && free.expand2(egui::vec2(0.0, 9.0)).contains_rect(at),
+                "{at:?}"
+            );
+        }
     }
 
     #[test]

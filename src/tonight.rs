@@ -1471,6 +1471,7 @@ impl Tonight {
     fn site_section(&mut self, ui: &mut egui::Ui) {
         let tip = "Click a target to see its path on the chart, and again to hide it. Drag it \
                    onto the chart to schedule it. Right-click to edit or remove it.";
+        ui.add_space(8.0);
         ui.label(RichText::new(tip).size(12.0).color(DIM));
         ui.add_space(4.0);
         ui.separator();
@@ -1950,7 +1951,7 @@ fn when(b: &Block) -> String {
     format!("{} to {} ({})", clock(b.start), clock(b.end), hours_minutes(b.end - b.start))
 }
 
-fn hours_minutes(seconds: i64) -> String {
+pub fn hours_minutes(seconds: i64) -> String {
     format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60)
 }
 

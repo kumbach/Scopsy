@@ -8,6 +8,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, RichText, Stroke};
 use seestar::stars::{Measurement, StarSize};
 use serde_json::{json, Value};
 
+use crate::night::clock;
 use crate::style::{AMBER, DIM, PANEL_BG, PANEL_TEXT};
 use crate::tip::Tip;
 
@@ -120,8 +121,8 @@ impl Trend {
     }
 
     /// What the web page needs to draw the chart: the range in percent, and for
-    /// each measurement the seconds since the first and the changes. Also the latest
-    /// number of stars.
+    /// each measurement the seconds since the first and the changes. Also the times of
+    /// the first and the last, and the latest number of stars.
     pub fn for_web(&self) -> Option<Value> {
         let (first, last) = (self.points.first()?.0, self.points.last()?.0);
         let changes = self.changes();
@@ -133,7 +134,7 @@ impl Trend {
         });
         Some(json!({
             "range": [range.start, range.end],
-            "length": after(last - first),
+            "times": [clock(first), clock(last)],
             "stars": self.points.last()?.1.count,
             "points": points.collect::<Vec<_>>(),
         }))
@@ -206,10 +207,10 @@ impl Trend {
         }
         let below = plot.bottom() + 4.0;
         let left = Pos2::new(plot.left(), below);
-        painter.text(left, Align2::LEFT_TOP, "Start", font.clone(), DIM);
+        painter.text(left, Align2::LEFT_TOP, clock(first.0), font.clone(), DIM);
         if self.points.len() > 1 {
             let right = Pos2::new(plot.right(), below);
-            painter.text(right, Align2::RIGHT_TOP, after(last.0 - first.0), font, DIM);
+            painter.text(right, Align2::RIGHT_TOP, clock(last.0), font, DIM);
         }
 
         let near = response.hover_pos().and_then(|p| {
@@ -258,8 +259,7 @@ impl Trend {
             });
             let luminance = format!("{:.0} ({})", m.luminance, with(changes[1][i]));
             response.tip_at_pointer(|ui| {
-                let time = format!("{} after the start", after(*at - first.0));
-                ui.label(RichText::new(time).size(12.0).color(DIM));
+                ui.label(RichText::new(clock(*at)).size(12.0).color(DIM));
                 ui.label(RichText::new(format!("Star size: {stars}")).color(PANEL_TEXT));
                 if let Some(count) = count {
                     ui.label(RichText::new(format!("Star count: {count}")).color(PANEL_TEXT));
@@ -299,14 +299,6 @@ fn percent(change: f64) -> String {
     match change.round() as i64 {
         0 => "0%".into(),
         c => format!("{c:+}%"),
-    }
-}
-
-fn after(seconds: i64) -> String {
-    match seconds {
-        s @ ..60 => format!("{s} s"),
-        s @ ..3600 => format!("{} min", s / 60),
-        s => format!("{}h {:02}m", s / 3600, s / 60 % 60),
     }
 }
 
@@ -379,9 +371,19 @@ pub mod tests {
     }
 
     #[test]
+    fn phones_get_the_times_of_the_ends() {
+        let mut t = Trend::default();
+        let start = 1_700_000_000;
+        for at in [start, start + 600, start + 4000] {
+            t.add(at, measured(Some(4.0), 1000.0));
+        }
+        let web = t.for_web().unwrap();
+        assert_eq!(web["times"], json!([clock(start), clock(start + 4000)]));
+        assert_eq!(web["points"][1][0], 600);
+    }
+
+    #[test]
     fn texts_are_short() {
-        let texts = [5, 90, 4000].map(after);
-        assert_eq!(texts, ["5 s", "1 min", "1h 06m"]);
         assert_eq!([-3.2, 0.2, -0.2, 12.0].map(percent), ["-3%", "0%", "0%", "+12%"]);
     }
 }
