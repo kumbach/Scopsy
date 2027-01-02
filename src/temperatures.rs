@@ -105,10 +105,12 @@ fn lines(points: impl Iterator<Item = (Duration, Option<f64>)>) -> Vec<Vec<(f32,
     parts
 }
 
+/// From the left of the area, also while there is less than an hour to show.
 pub fn draw(p: &egui::Painter, area: Rect, lines: &[Vec<(f32, f32)>]) {
     let area = area.shrink2(vec2(0.0, 3.0));
+    let first = lines.first().and_then(|l| l.first()).map_or(0.0, |p| p.0);
     let at = |&(x, y): &(f32, f32)| {
-        pos2(area.left() + x * area.width(), area.bottom() - y * area.height())
+        pos2(area.left() + (x - first) * area.width(), area.bottom() - y * area.height())
     };
     for line in lines.iter().filter(|l| l.len() > 1) {
         let stroke = Stroke::new(1.0_f32, Color32::from_gray(105));

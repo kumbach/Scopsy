@@ -1932,7 +1932,7 @@ impl App {
                     });
                     return;
                 }
-                let title = ui.label(title).rect;
+                ui.label(title);
                 let text = value.clone().unwrap_or_default();
                 let (value, color) = value.map_or(("-".into(), DIM), |v| (v, color));
                 let value = RichText::new(value).size(15.0).color(color);
@@ -1942,16 +1942,13 @@ impl App {
                     "Sensor temp" => (self.temperatures.sensor(now), "The main camera's sensor"),
                     _ => return,
                 };
-                // The labels are as wide as the column, unlike their text.
-                let width = |text: String, size| {
-                    let font = egui::FontId::proportional(size);
-                    ui.painter().layout_no_wrap(text, font, DIM).size().x
-                };
-                let used = width(label.into(), 12.0).max(width(text, 15.0));
-                // As high as both, in what they leave of the column.
-                let mut area = title.union(r.rect);
-                area.max.x = ui.max_rect().right() - 8.0;
-                area.min.x += used + 10.0;
+                // The label is as wide as the column, unlike its text.
+                let font = egui::FontId::proportional(15.0);
+                let used = ui.painter().layout_no_wrap(text, font, DIM).size().x;
+                // Right beside the value, and well clear of the next one.
+                let mut area = r.rect.expand2(egui::vec2(0.0, 2.0));
+                area.min.x += used + 6.0;
+                area.max.x = (area.min.x + 90.0).min(ui.max_rect().right() - 8.0);
                 r.tip(format!("{tip}. The line shows the last 60 minutes."));
                 if area.width() > 20.0 {
                     temperatures::draw(ui.painter(), area, &lines);
@@ -5216,7 +5213,7 @@ mod tests {
         b.app.status.temperature_c = Some(-10.5);
         b.app.status.sensor_temperature_c = Some(-10.5);
         // The lines in the bar with the readings.
-        let lines = |b: &mut Bench, width: f32| {
+        let lines = |b: &mut Bench, width: f32, full: bool| {
             let size = egui::vec2(width, 700.0);
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
             let input = RawInput { screen_rect, ..Default::default() };
@@ -5230,31 +5227,41 @@ mod tests {
                     _ => None,
                 })
             };
-            let ends = [text("Scope temp"), text("Sensor temp")];
+            let titles = [text("Scope temp"), text("Sensor temp")];
             let next = [text("Sensor temp"), text("Dew heater")];
             let found: Vec<_> = out
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    egui::Shape::Path(p) if p.points.len() > 50 => {
+                    egui::Shape::Path(p) if p.points.len() > 15 => {
                         Some(Rect::from_points(&p.points))
                     }
                     _ => None,
                 })
                 .collect();
-            for ((line, end), next) in found.iter().zip(ends).zip(next) {
-                assert!(line.left() > end.unwrap().right() && line.right() < next.unwrap().left());
-                assert!(line.width() > 20.0, "{line:?}");
+            let value = text("-10.5 °C").unwrap();
+            for ((line, title), next) in found.iter().zip(titles).zip(next) {
+                let title = title.unwrap();
+                let gap = line.left() - (title.left() + value.width());
+                assert!((3.0..10.0).contains(&gap), "{gap} beside the value");
+                assert!(line.top() > title.center().y && line.right() < next.unwrap().left());
+                assert!(line.width() > if full { 20.0 } else { 5.0 }, "{line:?}");
             }
             found.len()
         };
-        assert_eq!(lines(&mut b, 1400.0), 0);
+        assert_eq!(lines(&mut b, 1400.0, false), 0);
         let now = Instant::now();
-        for s in (0..=3600).rev().step_by(30) {
-            let t = Some(s as f64 / 600.0);
-            b.app.temperatures.add(now.checked_sub(Duration::from_secs(s)).unwrap(), t, t);
+        // Also beside the value while it is short.
+        for (seconds, full) in [(900, false), (3600, true)] {
+            b.app.temperatures = Temperatures::default();
+            for s in (0..=seconds).rev().step_by(30) {
+                let t = Some(s as f64 / 600.0);
+                b.app.temperatures.add(now.checked_sub(Duration::from_secs(s)).unwrap(), t, t);
+            }
+            for width in [1400.0, 1000.0] {
+                assert_eq!(lines(&mut b, width, full), 2);
+            }
         }
-        assert_eq!((lines(&mut b, 1400.0), lines(&mut b, 1000.0)), (2, 2));
         let readings = b.app.web_state()["readings"].clone();
         assert_eq!(readings[2][0], "Scope temp");
         assert!(readings[2][3] == "down" && readings[3][3] == "down" && readings[0][3].is_null());
