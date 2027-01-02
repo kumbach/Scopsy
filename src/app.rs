@@ -51,6 +51,10 @@ const IR_CUT_TIP: &str = "Best for galaxies, reflection & dark nebulae, and star
 const LP_TIP: &str = "Best for emission & planetary nebulae, supernova remnants.";
 const HEATER: &str = "Dew heater";
 const STEALTH: &str = "Stealth";
+/// In percent, as the phone app has it.
+const USUAL_HEAT: u8 = 90;
+/// How long the slider for it is.
+const HEAT_SLIDER: f32 = 200.0;
 const VOLUME: &str = "Volume";
 const INDICATOR: &str = "Indicator brightness";
 const CAMERA: &str = "Camera";
@@ -223,6 +227,13 @@ pub struct App {
     /// How many frames a continuous capture takes, as typed. Empty for no limit.
     capture_frames: String,
     heater: Option<bool>,
+    /// What the switch of the heater uses: the power that was last chosen, in percent. The
+    /// telescope has no temperature to choose.
+    heat: u8,
+    /// Where its slider is held. It is sent when it is let go.
+    heat_held: Option<u8>,
+    /// It is on with that power. The telescope tells only whether it is on.
+    heat_known: bool,
     temperatures: Temperatures,
     alignment: Alignment,
     /// When the user last switched it. A status from just before that must not
@@ -342,6 +353,12 @@ impl App {
             continuous: None,
             capture_frames: String::new(),
             heater: None,
+            heat: saved["dew_heater"]["power"]
+                .as_u64()
+                .filter(|p| (10..=100).contains(p))
+                .map_or(USUAL_HEAT, |p| (p / 10 * 10) as u8),
+            heat_held: None,
+            heat_known: false,
             temperatures: Temperatures::default(),
             alignment: Alignment::default(),
             heater_set: None,
@@ -598,7 +615,8 @@ impl App {
                 "ready": usable && self.idle(),
                 "tracking": self.status.tracking.unwrap_or(false),
                 "eq": self.status.eq_mode == Some(true),
-                "heater": self.heater.filter(|_| usable),
+                "heater": self.heater_text().filter(|_| usable),
+                "heat": self.heat,
                 "volume": self.status.volume.filter(|_| usable).map(Volume::name),
                 "indicator": self.status.indicator.filter(|_| usable).map(Indicator::name),
             },
@@ -738,6 +756,7 @@ impl App {
         self.camera_asked = None;
         self.measuring.restart();
         self.heater = None;
+        self.heat_known = false;
         self.temperatures = Temperatures::default();
         self.alignment = Alignment::default();
     }
@@ -828,6 +847,7 @@ impl App {
                     }
                     if self.heater_set.is_none_or(|t| t.elapsed() > Duration::from_secs(6)) {
                         self.heater = self.status.dew_heater.or(self.heater);
+                        self.heat_known &= self.heater == Some(true);
                     }
                 }
                 Msg::Measured(id, stack, at, result) if current == Some(id) => {
@@ -875,6 +895,7 @@ impl App {
                             if name == HEATER {
                                 self.heater_set = None;
                                 self.heater = self.status.dew_heater;
+                                self.heat_known = false;
                             }
                             self.say(RED, format!("{name}: {text}"));
                         }
@@ -978,12 +999,13 @@ impl App {
 
     // ── commands ────────────────────────────────────────────────────────
 
-    fn quick<F>(&self, name: &str, done: &'static str, job: F)
+    fn quick<F>(&self, name: &str, done: impl Into<String>, job: F)
     where
         F: FnOnce(&seestar::Seestar) -> seestar::Result<()> + Send + 'static,
     {
+        let done = done.into();
         if let Some(s) = self.session() {
-            s.run(None, name, move |scope, _| job(scope).map(|_| done.into()));
+            s.run(None, name, move |scope, _| job(scope).map(|_| done));
         }
     }
 
@@ -1151,7 +1173,7 @@ impl App {
                 self.status.tracking = Some(on);
                 self.quick("Tracking", "changed", move |s| s.scope_set_track_state(on).map(drop));
             }
-            Mount::Heater(on) => self.switch_heater(on),
+            Mount::Heater(power) => self.set_heater(power),
             Mount::Volume(volume) => self.set_volume(volume),
             Mount::Indicator(indicator) => self.set_indicator(indicator),
             Mount::Camera => self.start_camera(),
@@ -1752,11 +1774,29 @@ impl App {
         }
     }
 
-    fn switch_heater(&mut self, on: bool) {
+    /// In percent, also while it is on. 0 is off.
+    fn set_heater(&mut self, power: u8) {
+        let on = power > 0;
         self.heater = Some(on);
         self.heater_set = Some(Instant::now());
-        let done = if on { "switched on" } else { "switched off" };
-        self.quick(HEATER, done, move |s| s.set_dew_heater(if on { 90 } else { 0 }));
+        self.heat_known = on;
+        if on {
+            self.heat = power;
+        }
+        let done = match on {
+            true => format!("switched on at {power}%"),
+            false => "switched off".into(),
+        };
+        self.quick(HEATER, done, move |s| s.set_dew_heater(power));
+    }
+
+    /// Off, its power, or only that it is on.
+    fn heater_text(&self) -> Option<String> {
+        Some(match self.heater? {
+            false => "Off".into(),
+            true if self.heat_known => format!("{}%", self.heat),
+            true => "On".into(),
+        })
     }
 
     /// Silent and dark. Nothing if the telescope has not told.
@@ -1847,7 +1887,7 @@ impl App {
             ("Mount", mount, PANEL_TEXT),
             ("Scope temp", s.temperature_c.map(degrees), PANEL_TEXT),
             ("Sensor temp", s.sensor_temperature_c.map(degrees), PANEL_TEXT),
-            (HEATER, self.heater.map(on_off), PANEL_TEXT),
+            (HEATER, self.heater_text(), PANEL_TEXT),
             (STEALTH, self.stealth().map(on_off), PANEL_TEXT),
             ("Battery", battery, if low { RED } else { PANEL_TEXT }),
             ("Free space", s.free_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0)), PANEL_TEXT),
@@ -1904,6 +1944,8 @@ impl App {
         let items = self.readings();
         let online = matches!(self.link, Link::Online(_));
         let (heater, stealth) = (self.heater, self.stealth());
+        let heat = self.heat;
+        let power = self.heater_text();
         let mut switched = None;
         let now = Instant::now();
         // The temperatures need room for their lines, the mount for its long text.
@@ -1918,15 +1960,28 @@ impl App {
                 if [HEATER, STEALTH].contains(&label) {
                     let on = if label == HEATER { heater } else { stealth };
                     let tip = match (label, on) {
-                        (STEALTH, Some(true)) => "Set the volume and the indicator light to low",
-                        (STEALTH, _) => "Turn off the volume and the indicator light",
-                        (_, Some(true)) => "Switch it off",
-                        _ => "Switch it on",
+                        (STEALTH, Some(true)) => {
+                            "Set the volume and the indicator light to low".into()
+                        }
+                        (STEALTH, _) => "Turn off the volume and the indicator light".into(),
+                        (_, Some(true)) => "Switch it off".into(),
+                        _ => format!(
+                            "Switch it on at {heat}% power. Another power is under ☰ / Device \
+                             Management / Dew Heater"
+                        ),
                     };
                     ui.add_enabled_ui(online && on.is_some(), |ui| {
                         let title = egui::Label::new(title).selectable(false);
                         let title = ui.add(title.sense(egui::Sense::click()));
-                        if style::switch(ui, on).tip(tip).clicked() || title.clicked() {
+                        if style::switch(
+                            ui,
+                            on,
+                            if label == HEATER { power.as_deref() } else { None },
+                        )
+                        .tip(tip)
+                        .clicked()
+                            || title.clicked()
+                        {
                             switched = Some((label, on != Some(true)));
                         }
                     });
@@ -1958,7 +2013,7 @@ impl App {
         }
         match switched {
             Some((STEALTH, on)) => self.set_stealth(on),
-            Some((_, on)) => self.switch_heater(on),
+            Some((_, on)) => self.set_heater(if on { heat } else { 0 }),
             None => {}
         }
     }
@@ -2027,6 +2082,7 @@ impl App {
         }
         let mut all = json!({
             "captures": {"download_to": folder},
+            "dew_heater": {"power": self.heat},
             "log": {"show": self.show_log},
             "phone_page": phones,
             "plan": self.tonight.settings(),
@@ -2524,10 +2580,9 @@ impl App {
     fn device_menu(&mut self, ui: &mut egui::Ui) {
         let online = self.session().is_some();
         let heater = self.heater.filter(|_| online);
-        let on_off = [("On", true), ("Off", false)];
-        if let Some(on) = choice(ui, "Dew Heater", heater.is_some(), heater, on_off) {
-            self.switch_heater(on);
-        }
+        ui.add_enabled_ui(heater.is_some(), |ui| {
+            ui.menu_button("Dew Heater", |ui| self.heater_slider(ui));
+        });
         let volumes = Volume::ALL.map(|v| (v.name(), v));
         let current = self.status.volume.filter(|_| online);
         if let Some(volume) = choice(ui, "Volume", online, current, volumes) {
@@ -2554,6 +2609,39 @@ impl App {
             ui.close_menu();
             self.quick("Set clock", "set from this computer", |s| s.pi_set_time_now().map(drop));
         }
+    }
+
+    /// From off to full power, in steps of 10%.
+    fn heater_slider(&mut self, ui: &mut egui::Ui) {
+        // The menu may have closed while it was held.
+        if ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
+            self.heat_held = None;
+        }
+        let on = self.heater == Some(true);
+        let mut power = self.heat_held.unwrap_or(if on { self.heat } else { 0 });
+        let text = match self.heat_held {
+            Some(0) => "Off".into(),
+            Some(held) => format!("{held}%"),
+            None => self.heater_text().unwrap_or_default(),
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = HEAT_SLIDER;
+            let slider = egui::Slider::new(&mut power, 0..=100).step_by(10.0).show_value(false);
+            let slider = ui.add(slider);
+            // As wide as the longest, or the menu would change its size.
+            let size = egui::vec2(44.0, ui.spacing().interact_size.y);
+            let left = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, left, |ui| {
+                ui.set_min_width(size.x);
+                ui.label(text);
+            });
+            if slider.dragged() {
+                self.heat_held = Some(power);
+            } else if slider.drag_stopped() || slider.changed() {
+                self.heat_held = None;
+                self.set_heater(power);
+            }
+        });
     }
 
     fn camera_menu(&mut self, ui: &mut egui::Ui) {
@@ -4320,6 +4408,27 @@ mod tests {
     }
 
     #[test]
+    fn the_power_of_the_heater_is_kept() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        assert_eq!((app.heat, app.heater_text()), (90, None), "as the phone app");
+        app.heater = Some(true);
+        assert_eq!(app.heater_text().unwrap(), "On", "by something else");
+        app.set_heater(30);
+        assert_eq!(app.heater_text().unwrap(), "30%");
+        app.set_heater(0);
+        assert_eq!((app.heat, app.heater_text().unwrap().as_str()), (30, "Off"));
+        let mut settings = app.settings();
+        let again = App::new(&ctx, Some(&settings), None);
+        assert_eq!((again.heat, again.heat_known), (30, false));
+        for (saved, used) in [(json!(100), 100), (json!(0), 90), (json!(300), 90), (json!("a"), 90)]
+        {
+            settings["dew_heater"]["power"] = saved;
+            assert_eq!(App::new(&ctx, Some(&settings), None).heat, used);
+        }
+    }
+
+    #[test]
     fn device_management_needs_a_telescope() {
         let ctx = egui::Context::default();
         let mut b = Bench { app: App::new(&ctx, None, None), ctx };
@@ -4428,10 +4537,66 @@ mod tests {
             let scope = b.app.session().unwrap().scope.clone();
             b.wait("the light", |_| scope.status().unwrap().indicator == Some(light));
         }
-        for (level, on) in [("On", true), ("Off", false)] {
-            choose(&mut b, "Dew Heater", level);
-            b.wait("the heater", |a| a.status.dew_heater == Some(on));
+        let slide = |b: &mut Bench, power: u8| {
+            b.menu(&["Device Management", "Dew Heater"]);
+            b.frame(vec![]);
+            let now = b.app.heater_text().unwrap();
+            // The one in the menu is the lowest, left of it is the slider.
+            let texts = b.frame(vec![]).shapes;
+            let label = texts.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == now => Some(t.visual_bounding_rect()),
+                _ => None,
+            });
+            let label = label.max_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+            let x = label.left() - 8.0 - HEAT_SLIDER + 8.0;
+            let at = |p: f32| pos2(x + p / 100.0 * (HEAT_SLIDER - 16.0), label.center().y);
+            let lines = b.app.log.len();
+            b.frame(vec![Input::PointerMoved(at(40.0))]);
+            let button = |pos, pressed| Input::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            b.frame(vec![button(at(40.0), true)]);
+            for p in [50.0, 80.0, power as f32] {
+                b.frame(vec![Input::PointerMoved(at(p))]);
+                b.frame(vec![]);
+                assert_eq!(b.app.heater_text().unwrap(), now, "not before it is let go");
+            }
+            assert_eq!(b.app.heat_held, Some(power));
+            b.frame(vec![button(at(power as f32), false)]);
+            b.frame(vec![]);
+            assert!(b.app.heat_held.is_none() && b.app.log.len() <= lines + 1);
+            assert!(b.find("Device Management").is_some(), "for another try");
+            b.frame(vec![Input::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            b.frame(vec![]);
+            assert!(b.find("Device Management").is_none());
+        };
+        for power in [10, 100, 60, 0] {
+            let text = if power == 0 { "Off".to_owned() } else { format!("{power}%") };
+            slide(&mut b, power);
+            assert_eq!(b.app.heater_text().as_ref(), Some(&text));
+            let sent = match power {
+                0 => "Dew heater: switched off".to_owned(),
+                _ => format!("Dew heater: switched on at {text}"),
+            };
+            b.wait("the heater", |a| a.log.iter().any(|l| l.2 == sent));
+            b.wait("the report", |a| a.status.dew_heater == Some(power > 0));
+            assert_eq!(b.app.heater_text(), Some(text));
         }
+        assert_eq!(b.app.settings()["dew_heater"]["power"], 60, "for the switch");
+        // By the phone app: its power is not known.
+        b.app.session().unwrap().scope.set_dew_heater(50).unwrap();
+        b.wait("the report", |a| a.heater_text().as_deref() == Some("On"));
+        slide(&mut b, 0);
+        b.wait("the heater", |a| a.status.dew_heater == Some(false));
         // Both at once, with the switch beside the dew heater.
         assert_eq!(b.app.stealth(), Some(false));
         for (on, volume, light) in
@@ -4784,10 +4949,10 @@ mod tests {
         b.wait("the stop", |a| a.log.iter().any(|l| l.2 == "Stop: done"));
         assert_eq!(post(&mut b, "/mount", "park"), 200);
         let heater = b.app.heater.unwrap();
-        let switch = if heater { "heater Off" } else { "heater On" };
+        let switch = if heater { "heater 0" } else { "heater 40" };
         assert!(!b.app.idle());
         assert_eq!(post(&mut b, "/mount", switch), 200, "also while busy");
-        assert_eq!(b.app.web_state()["mount"]["heater"], !heater);
+        assert_eq!(b.app.web_state()["mount"]["heater"], if heater { "Off" } else { "40%" });
         b.wait("the heater", |a| a.status.dew_heater == Some(!heater));
         let scope = b.app.session().unwrap().scope.clone();
         for volume in Volume::ALL {

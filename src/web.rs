@@ -65,7 +65,8 @@ pub enum Mount {
     Park,
     Track(bool),
     /// Not the mount, but beside its controls. Also while the telescope is busy.
-    Heater(bool),
+    /// Its power in percent, in steps of 10. 0 is off.
+    Heater(u8),
     /// These two as well.
     Volume(Volume),
     Indicator(Indicator),
@@ -99,8 +100,10 @@ impl Mount {
             ["park"] => Mount::Park,
             ["tracking", "On"] => Mount::Track(true),
             ["tracking", "Off"] => Mount::Track(false),
-            ["heater", "On"] => Mount::Heater(true),
-            ["heater", "Off"] => Mount::Heater(false),
+            ["heater", power] => {
+                let power = power.parse().ok().filter(|p| *p <= 100 && p % 10 == 0)?;
+                Mount::Heater(power)
+            }
             ["volume", name] => Mount::Volume(Volume::ALL.into_iter().find(|v| v.name() == name)?),
             ["indicator", name] => {
                 Mount::Indicator(Indicator::ALL.into_iter().find(|i| i.name() == name)?)
@@ -627,7 +630,12 @@ pub mod tests {
         let up = Mount::Move { angle: 90, speed: 2 };
         assert_eq!(Mount::parse("move 90 2"), Some(up));
         assert_eq!(Mount::parse("tracking Off"), Some(Mount::Track(false)));
-        assert_eq!(Mount::parse("heater On"), Some(Mount::Heater(true)));
+        for power in [0, 10, 100] {
+            assert_eq!(Mount::parse(&format!("heater {power}")), Some(Mount::Heater(power)));
+        }
+        for wrong in ["heater On", "heater 15", "heater 110", "heater -10", "heater 300"] {
+            assert_eq!(Mount::parse(wrong), None, "{wrong}");
+        }
         assert_eq!(Mount::parse("volume Mute"), Some(Mount::Volume(Volume::Mute)));
         assert_eq!(Mount::parse("indicator High"), Some(Mount::Indicator(Indicator::High)));
         assert_eq!(Mount::parse("camera"), Some(Mount::Camera));

@@ -170,8 +170,9 @@ pub fn move_buttons(ui: &mut egui::Ui) {
     }
 }
 
-/// An on/off switch with its state next to it. `None` if that is not known.
-pub fn switch(ui: &mut egui::Ui, on: Option<bool>) -> egui::Response {
+/// An on/off switch with its state next to it, or another `text`. `None` if that is not
+/// known.
+pub fn switch(ui: &mut egui::Ui, on: Option<bool>, text: Option<&str>) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(62.0, 19.0), egui::Sense::click());
     let lit = on == Some(true);
     response.widget_info(|| {
@@ -183,7 +184,7 @@ pub fn switch(ui: &mut egui::Ui, on: Option<bool>) -> egui::Response {
         true => Color32::from_rgb(45, 140, 65),
         false => Color32::from_gray(if response.hovered() { 95 } else { 78 }),
     };
-    let (text, color) = match on {
+    let (state, color) = match on {
         Some(true) => ("On", GREEN),
         Some(false) => ("Off", PANEL_TEXT),
         None => ("-", DIM),
@@ -195,7 +196,7 @@ pub fn switch(ui: &mut egui::Ui, on: Option<bool>) -> egui::Response {
     p.text(
         egui::pos2(track.right() + 7.0, track.center().y),
         egui::Align2::LEFT_CENTER,
-        text,
+        text.unwrap_or(state),
         egui::FontId::proportional(15.0),
         color,
     );

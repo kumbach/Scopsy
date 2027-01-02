@@ -17,7 +17,7 @@
   #open { justify-self: start; width: 48px; padding: 0; }
   #open svg { width: 40px; margin: auto; stroke: currentColor; stroke-width: 4; stroke-linecap: round; }
   #open[aria-expanded=true] { background: #3c3c3c; }
-  #title { color: #6cb2f7; font-size: 20px; }
+  #title { color: #6cb2f7; font-size: clamp(16px, 5.2vw, 20px); text-align: center; }
   #menu { position: absolute; top: 100%; left: 6px; min-width: 210px; padding: 6px; background: #282828; border: 1px solid #484848;
           border-radius: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, .5); }
   #menu button { display: block; width: 100%; text-align: left; }
@@ -87,6 +87,10 @@
   fieldset:disabled .row button { opacity: 1; }
   [data-switch] { min-width: 104px; }
   [data-switch] small { display: block; color: inherit; }
+  #heaterlabel { display: grid; grid-template-columns: 1fr auto; width: 100%; max-width: 340px; padding: 10px 16px 2px; font-size: 15px; background: #3c3c3c; border-radius: 6px; }
+  #heat { color: #fff; font-weight: 600; }
+  #heater { grid-column: 1 / -1; width: 100%; height: 44px; margin: 0; accent-color: #338ced; }
+  #heater:disabled { opacity: .45; }
   #power { margin-top: 48px; }
   #sure { max-width: 340px; margin: 48px auto 0; padding: 14px; background: #282828; border: 1px solid #6e6e6e; border-radius: 6px; text-align: center; }
   #sure p { margin: 8px 0 0; }
@@ -169,7 +173,7 @@
       <button data-tab="plans">Plans</button>
       <button data-tab="mount">Mount</button>
       <button data-tab="alignment">Alignment</button>
-      <button data-tab="device">Device</button>
+      <button data-tab="device">Device Management</button>
       <button data-tab="review">Observations</button>
     </div>
   </div></nav>
@@ -220,7 +224,8 @@
       </div>
     </section>
     <section id="device" hidden>
-      <div class="row"><button data-switch="heater" disabled>Dew Heater</button><button data-switch="volume" disabled>Volume</button><button data-switch="indicator" disabled>Indicator</button></div>
+      <div class="row"><label id="heaterlabel"><span>Dew Heater</span><output id="heat" for="heater">-</output><input type="range" id="heater" min="0" max="100" step="10" value="0" disabled></label></div>
+      <div class="row"><button data-switch="volume" disabled>Volume</button><button data-switch="indicator" disabled>Indicator</button></div>
       <div class="row" id="power"><button data-power="restart" disabled>Restart</button><button data-power="poweroff" disabled>Power off</button></div>
       <div id="sure" role="alertdialog" aria-labelledby="question" hidden>
         <h2 id="question"></h2><p id="effect"></p>
@@ -397,7 +402,7 @@ for (const b of document.querySelectorAll("[data-speed]")) b.onclick = () => set
 setSpeed(speed);
 for (const b of document.querySelectorAll("[data-mount]")) b.onclick = () => mount(b.dataset.mount, 8000).then(poll);
 // What each tap goes on to. The last is off.
-const LEVELS = { tracking: ["On", "Off"], heater: ["On", "Off"], volume: ["Low", "Loud", "Mute"], indicator: ["Low", "High", "Off"] };
+const LEVELS = { tracking: ["On", "Off"], volume: ["Low", "Loud", "Mute"], indicator: ["Low", "High", "Off"] };
 const SWITCHES = [...document.querySelectorAll("[data-switch]")];
 for (const b of SWITCHES) {
   const name = b.dataset.switch, levels = LEVELS[name];
@@ -406,6 +411,26 @@ for (const b of SWITCHES) {
     const next = levels[(levels.indexOf(b.lastChild.textContent) + 1) % levels.length];
     mount(name + " " + next, 8000).then(poll);
   };
+}
+// The power in percent, 0 for off. It is sent when the slider is let go, and until then it
+// stays where the finger has it.
+let sliding = false;
+const heatName = power => power === 0 ? "Off" : power + "%";
+$("heater").oninput = () => {
+  sliding = true;
+  $("heat").textContent = heatName(+$("heater").value);
+};
+$("heater").onchange = () => {
+  sliding = false;
+  const power = +$("heater").value;
+  $("heat").textContent = heatName(power);
+  mount("heater " + power, 8000).then(poll);
+};
+for (const end of ["pointerup", "pointercancel", "touchend", "blur"]) $("heater").addEventListener(end, () => { sliding = false; });
+// On with a power that is not known is at the last one.
+function showHeater(text, power) {
+  $("heat").textContent = text ?? "-";
+  $("heater").value = text == null || text === "Off" ? 0 : power;
 }
 // Asked first, because these end whatever the telescope is doing.
 const POWER = {
@@ -440,6 +465,8 @@ function showMount({ ready, eq, ...device }, progress) {
     b.classList.toggle("on", level != null && level !== LEVELS[b.dataset.switch].at(-1));
     b.lastChild.textContent = level ?? "-";
   }
+  $("heater").disabled = device.heater == null;
+  if (!asking && !sliding) showHeater(device.heater, device.heat);
   $("controls").disabled = !ready;
   if (!ready) release();
   $("aligning").disabled = !ready || !eq;
@@ -802,7 +829,7 @@ async function poll() {
     }
   } catch (e) {
     if (++failures > 1) {
-      for (const b of [$("controls"), $("aligning"), $("done"), $("cancel"), $("camera"), ...SWITCHES]) b.disabled = true;
+      for (const b of [$("controls"), $("aligning"), $("done"), $("cancel"), $("camera"), $("heater"), ...SWITCHES]) b.disabled = true;
       showPower(false);
       planBlocked = "Cannot reach Scopsy";
       showStart();
