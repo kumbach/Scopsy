@@ -159,8 +159,13 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
                 }
                 let mut s = shared.lock().unwrap();
                 if s.job != job {
-                    let name = event["Event"].clone();
+                    let mut name = event["Event"].clone();
                     drop(s);
+                    // The real one takes some seconds to end an alignment.
+                    if name == "3PPA" || name == "EqModePA" {
+                        name = json!("EqModePA");
+                        thread::sleep(Duration::from_secs(2));
+                    }
                     emit(&clients, json!({"Event": name, "state": "cancel", "lapse_ms": 1}));
                     return;
                 }

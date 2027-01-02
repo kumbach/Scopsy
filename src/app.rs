@@ -29,7 +29,7 @@ use crate::night;
 use crate::review::{self, Stacks};
 use crate::scripts::{self, AfterPlan, Running, Scripts};
 use crate::search::{self, Search};
-use crate::session::{self, DownloadState, Msg, Outbox, Ready, Session};
+use crate::session::{self, AlignStop, DownloadState, Msg, Outbox, Ready, Session};
 use crate::settings;
 use crate::sky;
 use crate::store;
@@ -179,6 +179,8 @@ pub struct App {
     align_dialog: Option<Page>,
     /// Set by STOP, for operations of more than one step.
     stopped: Arc<AtomicBool>,
+    /// Of the alignment that was stopped last.
+    align_stop: Option<Arc<AlignStop>>,
     /// The window title as last set.
     title: String,
     window: Place,
@@ -326,6 +328,7 @@ impl App {
             test_notice: false,
             align_dialog: None,
             stopped: Default::default(),
+            align_stop: None,
             title: String::new(),
             window: Place::load(&saved["window"]),
             maximize: saved["window"]["maximized"] == true,
@@ -1215,8 +1218,13 @@ impl App {
         let plan = self.plan_running();
         self.reset_live();
         self.say(style::PANEL_TEXT, "Stopping...");
+        let align_stop = was.as_deref().filter(|name| *name == ALIGNING);
+        let align_stop = align_stop.map(|_| Arc::new(AlignStop::default()));
+        if align_stop.is_some() {
+            self.align_stop = align_stop.clone();
+        }
         if let Some(s) = self.session() {
-            s.run(None, "Stop", move |scope, _| {
+            let stop = move |scope: &seestar::Seestar| {
                 // First, or the plan could carry on with its next target.
                 if plan {
                     drop(scope.stop_view_plan());
@@ -1227,7 +1235,11 @@ impl App {
                     Some(ALIGNING) => drop(scope.stop_polar_align()),
                     _ => {}
                 }
-                scope.iscope_stop_view(None).map(|_| "done".into())
+                scope.iscope_stop_view(None).map(|_| "done".to_owned())
+            };
+            s.run(None, "Stop", move |scope, _| match align_stop {
+                Some(a) => a.send(scope, || stop(scope)),
+                None => stop(scope),
             });
         }
     }
@@ -1265,9 +1277,18 @@ impl App {
                 self.alignment.start(live);
                 self.stopped = Default::default();
                 let stopped = self.stopped.clone();
-                self.operate(ALIGNING, move |s, e| match live {
-                    true => session::keep_aligning(s, &stopped, restart, e),
-                    false => s.polar_align(restart, 3, e),
+                let before = self.align_stop.clone();
+                self.operate(ALIGNING, move |s, e| {
+                    if let Some(before) = before {
+                        before.wait(&stopped);
+                    }
+                    match live {
+                        true => session::keep_aligning(s, &stopped, restart, e),
+                        false if stopped.load(Ordering::Acquire) => {
+                            Err(Error::Protocol("stopped".into()))
+                        }
+                        false => s.polar_align(restart, 3, e),
+                    }
                 })
             }
             Mount::EndAlign { accept } => {

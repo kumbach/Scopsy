@@ -340,6 +340,54 @@ fn follow_gyro(
     Ok(None)
 }
 
+/// The end of an alignment that was stopped. The telescope reports it up to some seconds
+/// later, and a new alignment would take that for its own end.
+#[derive(Default)]
+pub struct AlignStop(AtomicBool);
+
+impl AlignStop {
+    /// Without a report it has ended, too.
+    const PATIENCE: Duration = Duration::from_secs(6);
+
+    /// Run `stop`, which sends the commands, and notice the end in the background.
+    pub fn send(
+        self: Arc<Self>,
+        scope: &Seestar,
+        stop: impl FnOnce() -> seestar::Result<String>,
+    ) -> seestar::Result<String> {
+        let events = scope.subscribe();
+        let result = stop();
+        thread::spawn(move || {
+            let until = Instant::now() + Self::PATIENCE;
+            while let Ok(notice) =
+                events.recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                match notice {
+                    Notice::Event(e) if e.name == "EqModePA" && e.state() == Some("cancel") => {
+                        break
+                    }
+                    Notice::Disconnected(_) => break,
+                    _ => {}
+                }
+            }
+            self.0.store(true, Ordering::Release);
+        });
+        result
+    }
+
+    /// Before the next alignment, unless that is `stopped` as well.
+    pub fn wait(&self, stopped: &AtomicBool) {
+        // Longer than the commands and the report can take.
+        let until = Instant::now() + Duration::from_secs(30);
+        while !self.0.load(Ordering::Acquire)
+            && !stopped.load(Ordering::Acquire)
+            && Instant::now() < until
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// Keep the polar alignment error up to date, without moving the arm, until it is
 /// `stopped`. With `restart` from the beginning, which moves the arm. Starting a
 /// measurement ends the results of the gyro, which come much faster, so that is only
