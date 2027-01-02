@@ -96,31 +96,45 @@ pub fn names(steps: &[Step]) -> String {
 }
 
 /// What the placeholders stand for, as far as it is known.
-#[derive(Clone, Copy, Default)]
-pub struct Addresses {
+#[derive(Default)]
+pub struct Placeholders {
     pub telescope: Option<IpAddr>,
+    /// The name of the telescope, from `plain_name`.
+    pub name: Option<String>,
     pub computer: Option<IpAddr>,
 }
 
-impl Addresses {
-    fn named(&self) -> [(&'static str, Option<IpAddr>, &'static str); 2] {
-        [("SCOPEIP", self.telescope, "the telescope"), ("PCIP", self.computer, "this computer")]
+impl Placeholders {
+    fn named(&self) -> [(&'static str, Option<String>, &'static str); 3] {
+        let text = |ip: Option<IpAddr>| ip.map(|ip| ip.to_string());
+        [
+            ("SCOPEIP", text(self.telescope), "address of the telescope"),
+            ("SCOPENAME", self.name.clone(), "name of the telescope"),
+            ("PCIP", text(self.computer), "address of this computer"),
+        ]
     }
 
-    /// Put them in place of `%SCOPEIP%` and `%PCIP%`, in capitals or not.
+    /// Put them in place of `%SCOPEIP%` and the others, in capitals or not.
     fn fill(&self, text: &str) -> Result<String, String> {
         let mut text = text.to_owned();
-        for (name, address, of) in self.named() {
+        for (name, value, of) in self.named() {
             let holder = format!("%{name}%");
             while let Some(at) = text.to_ascii_uppercase().find(&holder) {
-                let Some(ip) = address else {
-                    return Err(format!("{holder} is not known, as Scopsy has no address of {of}"));
+                let Some(value) = &value else {
+                    return Err(format!("{holder} is not known, as Scopsy does not have the {of}"));
                 };
-                text.replace_range(at..at + holder.len(), &ip.to_string());
+                text.replace_range(at..at + holder.len(), value);
             }
         }
         Ok(text)
     }
+}
+
+/// The name of a telescope without the characters that mean something to PowerShell or in a
+/// batch file, as it becomes part of a command there.
+pub fn plain_name(name: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || " -_.".contains(c);
+    name.chars().map(|c| if plain(c) { c } else { '_' }).collect()
 }
 
 /// Divide parameters at the spaces that are not within double quotes.
@@ -210,7 +224,7 @@ fn commands(path: &Path, parameters: &str) -> Vec<Command> {
             // parameters are as on the command line of PowerShell.
             let run = format!(
                 "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; & '{}' {}\n\
-                 if (-not $?) {{ exit $LASTEXITCODE }}",
+                 if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}",
                 text.replace('\'', "''"),
                 parameters.trim()
             );
@@ -244,7 +258,7 @@ fn search_path() -> Option<std::ffi::OsString> {
     std::env::join_paths(std::iter::once(own).chain(std::env::split_paths(&others))).ok()
 }
 
-fn start(path: &Path, parameters: &str, addresses: &Addresses) -> io::Result<std::process::Child> {
+fn start(path: &Path, parameters: &str, values: &Placeholders) -> io::Result<std::process::Child> {
     if !path.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "the file is not there"));
     }
@@ -255,9 +269,9 @@ fn start(path: &Path, parameters: &str, addresses: &Addresses) -> io::Result<std
             c.env("PATH", folders);
         }
         // Scripts can use these too. In a batch file they look like the placeholders.
-        for (name, address, _) in addresses.named() {
-            match address {
-                Some(ip) => c.env(name, ip.to_string()),
+        for (name, value, _) in values.named() {
+            match value {
+                Some(value) => c.env(name, value),
                 None => c.env_remove(name),
             };
         }
@@ -292,14 +306,14 @@ fn forward(output: impl Read + Send + 'static, lines: Sender<String>) {
 pub fn run(
     path: &Path,
     parameters: &str,
-    addresses: &Addresses,
+    values: &Placeholders,
     running: &Running,
     mut line: impl FnMut(String),
 ) -> Result<String, String> {
     let start = |parameters: String| {
-        start(path, &parameters, addresses).map_err(|e| format!("could not start: {e}"))
+        start(path, &parameters, values).map_err(|e| format!("could not start: {e}"))
     };
-    let mut child = addresses.fill(parameters).and_then(start)?;
+    let mut child = values.fill(parameters).and_then(start)?;
     let (tx, rx) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         forward(out, tx.clone());
@@ -528,8 +542,8 @@ pub fn folder(home: &Path) -> PathBuf {
 pub fn parameters_edit(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Response {
     let edit = egui::TextEdit::singleline(text).desired_width(width).hint_text("Parameters");
     ui.add(edit).tip(
-        "%SCOPEIP% stands for the address of the telescope and %PCIP% for that of this computer. \
-         Put a parameter with spaces in double quotes",
+        "%SCOPEIP% stands for the address of the telescope, %SCOPENAME% for its name and %PCIP% \
+         for the address of this computer. Put a parameter with spaces in double quotes",
     )
 }
 
@@ -874,7 +888,7 @@ pub mod tests {
             write(&path, text).unwrap();
             let mut lines = Vec::new();
             let result =
-                run(&path, "", &Addresses::default(), &Running::default(), |l| lines.push(l));
+                run(&path, "", &Placeholders::default(), &Running::default(), |l| lines.push(l));
             (result, lines)
         };
         let (result, lines) = go("a b.ps1", "Write-Output 'é one'\n\ncmd /c exit 3\n'two'\n");
@@ -882,6 +896,9 @@ pub mod tests {
         assert_eq!(lines, ["é one", "two"]);
         let (result, _) = go("c.ps1", "exit 4");
         assert_eq!(result.unwrap_err(), "ended with the exit code 4");
+        // It has no exit code if it did not even begin.
+        let (result, lines) = go("p.ps1", "param([Parameter(Mandatory=$true)]$To)\n'never'");
+        assert!(result.is_err() && lines.iter().all(|l| l != "never"), "{lines:?}");
         let (result, lines) = go("d.ps1", "throw 'bad luck'");
         assert!(result.is_err() && lines[0].contains("bad luck"), "{lines:?}");
         let (result, lines) = go("e.bat", "@echo off\necho out\necho err 1>&2\ncd\nexit /b 2\n");
@@ -894,8 +911,14 @@ pub mod tests {
         assert!(result.is_ok() && began.elapsed() < Duration::from_secs(12));
         let (_, lines) = go("g.ps1", "1..30000; 'x' * 5000");
         assert_eq!((lines.len(), lines[30_000].len()), (30_001, 5000), "all of it");
-        assert!(run(&t.0.join("none.bat"), "", &Addresses::default(), &Running::default(), drop)
-            .is_err());
+        assert!(run(
+            &t.0.join("none.bat"),
+            "",
+            &Placeholders::default(),
+            &Running::default(),
+            drop
+        )
+        .is_err());
     }
 
     #[test]
@@ -924,10 +947,13 @@ pub mod tests {
         assert_eq!(split(r"C:\x\ é"), [r"C:\x\", "é"]);
         assert!(split("  ").is_empty());
         let ip = |last| Some(IpAddr::from([10, 0, 0, last]));
-        let both = Addresses { telescope: ip(5), computer: ip(7) };
+        let name = Some(plain_name("S50-é \"$(x)%'’;&"));
+        assert_eq!(name.as_deref(), Some("S50-é ___x______"));
+        let both = Placeholders { telescope: ip(5), name, computer: ip(7) };
+        assert_eq!(both.fill("-m \"%scopename%!\"").unwrap(), "-m \"S50-é ___x______!\"");
         let filled = both.fill(r"é \%SCOPEIP%\x %pcip% %SCOPEIP% 50%");
         assert_eq!(filled.as_deref(), Ok(r"é \10.0.0.5\x 10.0.0.7 10.0.0.5 50%"));
-        let none = Addresses::default();
+        let none = Placeholders::default();
         assert!(none.fill("%SCOPEIP%").unwrap_err().contains("telescope"));
         assert_eq!(none.fill("-a 1").as_deref(), Ok("-a 1"));
     }
@@ -936,15 +962,16 @@ pub mod tests {
     #[cfg(windows)]
     fn scripts_get_their_parameters() {
         let t = Temp::new("scripts parameters");
-        let addresses = Addresses {
+        let values = Placeholders {
             telescope: Some(IpAddr::from([10, 0, 0, 5])),
+            name: Some("My S50".into()),
             computer: Some(IpAddr::from([10, 0, 0, 7])),
         };
         let go = |name: &str, text: &str, parameters: &str| {
             let path = t.0.join(name);
             write(&path, text).unwrap();
             let mut lines = Vec::new();
-            let result = run(&path, parameters, &addresses, &Running::default(), |l| lines.push(l));
+            let result = run(&path, parameters, &values, &Running::default(), |l| lines.push(l));
             assert_eq!(result.as_deref(), Ok("finished"), "{lines:?}");
             lines
         };
@@ -953,15 +980,16 @@ pub mod tests {
             let lines = go("a b.ps1", text, &format!("-All -To {to} -Ip %SCOPEIP%"));
             assert_eq!(lines, [r"10.0.0.5|C:\My é|True|10.0.0.7"]);
         }
-        let lines = go("a b.bat", "@echo %~1/%~2/%SCOPEIP%", "\"x y\" %PCIP%");
-        assert_eq!(lines, ["x y/10.0.0.7/10.0.0.5"]);
+        let lines =
+            go("a b.bat", "@echo %~1/%~2/%SCOPEIP%/%SCOPENAME%", "\"%SCOPENAME% y\" %PCIP%");
+        assert_eq!(lines, ["My S50 y/10.0.0.7/10.0.0.5/My S50"]);
         // The program that commands the telescope is found first.
         let own = std::env::current_exe().unwrap();
         let lines = go("c.bat", "@echo %PATH%", "");
         assert!(lines[0].starts_with(own.parent().unwrap().to_str().unwrap()), "{lines:?}");
         // Not known, so it does not run.
         let path = t.0.join("c.bat");
-        let none = Addresses::default();
+        let none = Placeholders::default();
         assert!(run(&path, "%SCOPEIP%", &none, &Running::default(), |_| panic!()).is_err());
     }
 
@@ -983,7 +1011,7 @@ pub mod tests {
             write(&path, &text).unwrap();
             let running = Running::default();
             let began = Instant::now();
-            let result = run(&path, "", &Addresses::default(), &running, |l| {
+            let result = run(&path, "", &Placeholders::default(), &running, |l| {
                 assert_eq!(l, "begun");
                 running.stop.store(true, Ordering::Release);
             });

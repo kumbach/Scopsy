@@ -3494,7 +3494,8 @@ impl App {
         if let Some(step) = self.scripts.show(ctx, below_menu, &self.running_scripts) {
             if let Some(folder) = self.scripts.folder() {
                 let telescope = self.session().map(|s| s.scope.ip());
-                session::run_scripts(folder, vec![step], telescope, &self.out);
+                let device = &self.status.device;
+                session::run_scripts(folder, vec![step], telescope, device, &self.out);
             }
         }
         self.test_notice_dialog(ctx, below_menu);
@@ -5895,8 +5896,11 @@ mod tests {
             script: name.into(),
             parameters: parameters.into(),
         };
-        let all =
-            vec![step("first.bat", ""), step("end.bat", ""), step("last.ps1", "%ScopeIP% 'a b'")];
+        let all = vec![
+            step("first.bat", ""),
+            step("end.bat", ""),
+            step("last.ps1", "%ScopeIP% \"%SCOPENAME%\""),
+        ];
         b.app.connect("127.0.0.1".into());
         b.wait("the connection", |a| a.session().is_some());
         let slot =
@@ -5921,7 +5925,7 @@ mod tests {
         let place = |text: &str| b.app.log.iter().position(|l| l.2 == text);
         let failed = place("first.bat: ended with the exit code 3");
         assert!(failed.is_some() && failed < place("end.bat: Good night"));
-        let to = format!("last.ps1: to {} a b", b.app.session().unwrap().scope.ip());
+        let to = format!("last.ps1: to {} S50-Simulator", b.app.session().unwrap().scope.ip());
         assert!(place("end.bat: finished") < place(&to));
     }
 

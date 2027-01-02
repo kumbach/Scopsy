@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use seestar::{
-    Discovered, Error, Event, Folder, Notice, Options, Outcome, OutcomeState, RemoteFile, Seestar,
-    SigningKey, Status, Tilt,
+    DeviceInfo, Discovered, Error, Event, Folder, Notice, Options, Outcome, OutcomeState,
+    RemoteFile, Seestar, SigningKey, Status, Tilt,
 };
 
 use seestar::plan::Plan;
@@ -22,7 +22,7 @@ use seestar::stars::{measure_exposure, Measurement};
 
 use crate::align::Gyro;
 use crate::live::lock;
-use crate::scripts::{self, Addresses, AfterPlan, Running, Step, Verdict as Script};
+use crate::scripts::{self, AfterPlan, Placeholders, Running, Step, Verdict as Script};
 use crate::sky::Site;
 use crate::weather::{self, Weather};
 use crate::web;
@@ -112,10 +112,19 @@ impl Outbox {
 
 /// Run scripts of this folder one after the other, and report their output and how it went.
 /// One that fails does not keep the next from running, but one that the user stops does.
-pub fn run_scripts(folder: PathBuf, steps: Vec<Step>, telescope: Option<IpAddr>, out: &Outbox) {
+/// `telescope` is its address, and `device` what is known about it.
+pub fn run_scripts(
+    folder: PathBuf,
+    steps: Vec<Step>,
+    telescope: Option<IpAddr>,
+    device: &DeviceInfo,
+    out: &Outbox,
+) {
     let out = out.clone();
+    let name = device.name.as_ref().or(device.model.as_ref()).filter(|_| telescope.is_some());
+    let name = name.map(|n| scripts::plain_name(n));
     thread::spawn(move || {
-        let addresses = Addresses { telescope, computer: web::own_address(telescope) };
+        let values = Placeholders { telescope, name, computer: web::own_address(telescope) };
         let begin = |step: &Step| {
             let running = Arc::new(Running::new(&step.script));
             out.send(Msg::ScriptStarted(running.clone()));
@@ -127,7 +136,7 @@ pub fn run_scripts(folder: PathBuf, steps: Vec<Step>, telescope: Option<IpAddr>,
             let name = &step.script;
             let print = |line| out.send(Msg::Printed(name.clone(), line));
             let result =
-                scripts::run(&folder.join(name), &step.parameters, &addresses, &running, print);
+                scripts::run(&folder.join(name), &step.parameters, &values, &running, print);
             out.send(Msg::ScriptDone(name.clone(), result));
             let rest = &steps[i + 1..];
             if !running.stopped() {
@@ -146,7 +155,9 @@ pub fn run_scripts(folder: PathBuf, steps: Vec<Step>, telescope: Option<IpAddr>,
 fn apply_script(after: &AfterPlan, status: &Status, telescope: IpAddr, out: &Outbox) {
     let (script, text) = match after.check(status) {
         Script::Wait => return,
-        Script::Run(folder, steps) => return run_scripts(folder, steps, Some(telescope), out),
+        Script::Run(folder, steps) => {
+            return run_scripts(folder, steps, Some(telescope), &status.device, out)
+        }
         Script::NotCompleted(script) => (script, "did not run, as the plan did not complete"),
         Script::Missed(script) => {
             (script, "did not run, as the plan ended while Scopsy was not connected")
@@ -733,13 +744,14 @@ mod tests {
         };
         let steps = vec![
             step("fail.bat", ""),
-            step("say.bat", "%SCOPEIP%"),
+            step("say.bat", "%SCOPEIP%-%SCOPENAME%"),
             step("long.bat", ""),
             step("say.bat", "never"),
         ];
         let (tx, rx) = std::sync::mpsc::channel();
         let out = Outbox { tx, ctx: egui::Context::default() };
-        run_scripts(t.0.clone(), steps, Some(IpAddr::from([10, 0, 0, 5])), &out);
+        let device = DeviceInfo { name: Some("S50_1".into()), ..Default::default() };
+        run_scripts(t.0.clone(), steps, Some(IpAddr::from([10, 0, 0, 5])), &device, &out);
         drop(out);
         let (mut said, mut running) = (Vec::new(), 0);
         for msg in rx {
@@ -765,7 +777,7 @@ mod tests {
             said,
             [
                 "fail.bat: ended with the exit code 3",
-                "say.bat: 10.0.0.5",
+                "say.bat: 10.0.0.5-S50_1",
                 "say.bat: finished",
                 "long.bat: stopped",
                 "say.bat: did not run, as long.bat was stopped"
