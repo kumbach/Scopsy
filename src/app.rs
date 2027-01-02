@@ -265,6 +265,8 @@ pub struct App {
     live: Option<Live>,
     scripts: Scripts,
     running_scripts: Vec<Arc<Running>>,
+    /// The user wanted to exit while a script was running, and is told why not.
+    exit_refused: bool,
     /// What runs when the plan completes.
     after_plan: Arc<AfterPlan>,
     stacks: Stacks,
@@ -381,6 +383,7 @@ impl App {
             tab: Tab::Live,
             scripts: Scripts::new(folder.as_deref()),
             running_scripts: Vec::new(),
+            exit_refused: false,
             after_plan: Arc::new(AfterPlan::load(folder.as_deref())),
             stacks: Stacks::load(folder.as_deref()),
             sent: Vec::new(),
@@ -1037,6 +1040,11 @@ impl App {
                 self.alignment.event(&e, Instant::now());
                 let fresh = e.state() != Some("working")
                     && !(again && ["EqModePA", "3PPA", "PlateSolve"].contains(&e.name.as_str()));
+                let result = e.name == "EqModePA" || e.state().and_then(align::step).is_some();
+                if let Some(file) = self.log_file.as_mut().filter(|_| again && result) {
+                    // If this fails, the next note says so.
+                    drop(file.write(false, &measuring(&e)));
+                }
                 if (fresh || e.error().is_some() && !again) && !QUIET.contains(&e.name.as_str()) {
                     let color = match e.state() {
                         Some("fail") => RED,
@@ -1320,6 +1328,19 @@ fn gone(answer: seestar::Result<Value>) -> seestar::Result<()> {
         Err(Error::ConnectionLost { .. }) => Ok(()),
         other => other.map(drop),
     }
+}
+
+/// For the log file only: what came after the first result of a polar alignment.
+fn measuring(e: &Event) -> String {
+    let mut text = format!("Alignment update: {} {}", e.name, e.state().unwrap_or("-"));
+    if let Some(ms) = e.data["lapse_ms"].as_f64() {
+        text += &format!(" after {:.1} s", ms / 1000.0);
+    }
+    let total = e.data["total"].as_f64().or(e.data["pa_error"]["total"].as_f64());
+    if let Some(total) = total {
+        text += &format!(", error {total:.3}°");
+    }
+    text
 }
 
 fn describe(e: &Event) -> String {
@@ -2943,6 +2964,51 @@ impl App {
     }
 
     /// "Scopsy", with the name of the telescope while there is one.
+    /// Whichever way the user exits. A script could not be seen or stopped any more.
+    fn keep_open_for_scripts(&mut self, ctx: &egui::Context) {
+        if self.running_scripts.is_empty() {
+            self.exit_refused = false;
+        } else if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // It can be closed from the taskbar.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.exit_refused = true;
+            ctx.request_repaint();
+        }
+    }
+
+    fn show_exit_refused(&mut self, ctx: &egui::Context, below_menu: f32) {
+        if !self.exit_refused {
+            return;
+        }
+        let escape =
+            |i: &mut egui::InputState| i.consume_key(Default::default(), egui::Key::Escape);
+        let mut close = ctx.input_mut(escape);
+        let size = egui::vec2(460.0, 170.0);
+        style::dialog(ctx, below_menu, size, "A script is running", |ui| {
+            ui.label(
+                "Scopsy can't exit while a script is running. Click Stop script to end it, or wait \
+                 until it has finished. Then exit again.",
+            );
+            let text = "Stop script is also at the bottom of the window.";
+            ui.label(RichText::new(text).size(12.0).color(DIM));
+            ui.add_space(8.0);
+            for script in &self.running_scripts {
+                ui.horizontal(|ui| {
+                    let layout = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.with_layout(layout, |ui| {
+                        scripts::stop_buttons(ui, std::slice::from_ref(script));
+                    });
+                });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                close |= ui.button("Keep running").clicked();
+            });
+        });
+        self.exit_refused = !close;
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
         let device = &self.status.device;
         let title = match device.name.as_ref().or(device.model.as_ref()) {
@@ -3320,6 +3386,7 @@ impl App {
         if let Some(web) = &self.web {
             web.publish(&self.web_state(), self.web_images());
         }
+        self.keep_open_for_scripts(ctx);
         // Far below the smallest size of the window: not a real one.
         if ctx.screen_rect().width() < 400.0 {
             return;
@@ -3352,6 +3419,7 @@ impl App {
             || self.preferences.is_some()
             || self.about.is_some()
             || self.scripts.open
+            || self.exit_refused
             || self.test_notice
             || self.align_dialog.is_some()
             || self.target_dialog
@@ -3401,6 +3469,8 @@ impl App {
         self.show_connect_dialog(ctx);
         self.show_preferences(ctx, below_menu);
         self.show_about(ctx, below_menu);
+        // Before the others, as Escape is for this one.
+        self.show_exit_refused(ctx, below_menu);
         if let Some(path) = self.scripts.show(ctx, below_menu, &self.running_scripts) {
             session::run_script(path, &self.out);
         }
@@ -3517,6 +3587,17 @@ mod tests {
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 850.0)));
             let input = RawInput { screen_rect, events, ..Default::default() };
             self.ctx.clone().run(input, |ctx| self.app.draw(ctx))
+        }
+
+        /// Ask the window to close.
+        fn exit_is_refused(&mut self) -> bool {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 850.0)));
+            let mut input = RawInput { screen_rect, ..Default::default() };
+            let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            window.events.push(egui::ViewportEvent::Close);
+            let out = self.ctx.clone().run(input, |ctx| self.app.draw(ctx));
+            let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            commands.contains(&egui::ViewportCommand::CancelClose)
         }
 
         /// The last text drawn that is exactly `text`.
@@ -4631,7 +4712,8 @@ mod tests {
             b.app.status.eq_mode = Some(true);
         }
         let total = |a: &App| a.alignment_state()["measured"]["total"].as_f64();
-        for (start, end) in [("Polar align", "Done"), ("Re-measure", "Cancel")] {
+        assert!(b.find("Cancel").is_none(), "closing it does that");
+        for start in ["Polar align", "Re-measure"] {
             b.app.status.eq_mode = Some(true);
             b.click(start);
             assert!(b.app.aligning());
@@ -4639,10 +4721,9 @@ mod tests {
             assert!(b.app.aligning(), "the error is not known yet");
             b.wait("a result", |a| total(a) == Some(0.21));
             assert!(b.find("Total error: 0.21°, good enough").is_some());
-            b.click(end);
+            b.click("Done");
             b.wait("the end", |a| a.idle());
-            let accepted = b.find("Total error: 0.21°, accepted").is_some();
-            assert_eq!(accepted, end == "Done");
+            assert!(b.find("Total error: 0.21°, accepted").is_some());
         }
         // Closing the dialog ends it too, also by opening another one.
         for other in [false, true] {
@@ -5674,9 +5755,17 @@ mod tests {
                     b.click("Close");
                 }
                 assert!(b.find("Good night.bat is running").is_some());
+                // Scopsy stays open until then.
+                assert!(b.exit_is_refused());
+                let why = "A script is running";
+                assert!(b.find(why).is_some());
+                b.click("Keep running");
+                assert!(b.find(why).is_none() && b.app.scripts.open == dialog);
+                assert!(b.exit_is_refused());
                 b.click("Stop script");
                 b.wait("its end", |a| a.log.iter().any(|l| l.2 == "Good night.bat: stopped"));
                 assert!(b.app.running_scripts.is_empty());
+                assert!(b.find(why).is_none() && !b.exit_is_refused());
                 b.menu(&["Scripts..."]);
             }
         }

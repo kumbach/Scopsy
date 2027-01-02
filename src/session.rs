@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use seestar::{
 use seestar::plan::Plan;
 use seestar::stars::{measure_exposure, Measurement};
 
+use crate::align::Gyro;
 use crate::live::lock;
 use crate::scripts::{self, AfterPlan, Running, Verdict as Script};
 use crate::sky::Site;
@@ -303,8 +304,46 @@ pub fn capture_on_arrival(scope: &Seestar, stopped: &AtomicBool) -> seestar::Res
     }
 }
 
-/// Measure the polar alignment again and again, without moving the arm, until it is
-/// `stopped`. With `restart` from the beginning, which moves the arm.
+/// Listen to the results of the gyro, until the alignment has to be measured again or it
+/// is `stopped`. Returns how it ended if the telescope, or another app, has ended it.
+fn follow_gyro(
+    events: &Receiver<Notice>,
+    stopped: &AtomicBool,
+    gyro: &mut Gyro,
+    on_event: &mut dyn FnMut(&Event),
+) -> seestar::Result<Option<Outcome>> {
+    while !stopped.load(Ordering::Acquire) && !gyro.due(Instant::now()) {
+        let event = match events.recv_timeout(Duration::from_millis(200)) {
+            Ok(Notice::Event(event)) => event,
+            // The telescope ends it then.
+            Ok(Notice::Disconnected(reason)) => {
+                return Err(Error::Protocol(format!("connection lost: {reason}")));
+            }
+            Ok(Notice::Connected) | Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err(Error::Closed),
+        };
+        on_event(&event);
+        gyro.event(&event, Instant::now());
+        match (event.name.as_str(), event.state()) {
+            ("EqModePA", Some("cancel")) if !stopped.load(Ordering::Acquire) => {
+                let (state, detail) = (OutcomeState::Cancelled, event.data);
+                return Ok(Some(Outcome { state, detail }));
+            }
+            // Without its gyro it can still measure.
+            ("EqModePA", Some("fail")) => {
+                thread::sleep(Duration::from_secs(1));
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Keep the polar alignment error up to date, without moving the arm, until it is
+/// `stopped`. With `restart` from the beginning, which moves the arm. Starting a
+/// measurement ends the results of the gyro, which come much faster, so that is only
+/// done when [`Gyro`] says so.
 pub fn keep_aligning(
     scope: &Seestar,
     stopped: &AtomicBool,
@@ -316,6 +355,7 @@ pub fn keep_aligning(
     let ended = || Error::Protocol("stopped".into());
     let mut from_start = restart;
     let mut good = Instant::now();
+    let mut gyro = Gyro::new(good);
     loop {
         let result = scope.run_until("EqModePA", Duration::from_secs(300), &mut *on_event, |s| {
             if stopped.load(Ordering::Acquire) {
@@ -343,7 +383,20 @@ pub fn keep_aligning(
             return result;
         }
         from_start = false;
-        thread::sleep(Duration::from_secs(1));
+        match &result {
+            Ok(o) if o.state == OutcomeState::Complete => {
+                let events = scope.subscribe();
+                gyro.measured(&o.detail, Instant::now());
+                if let Some(end) = follow_gyro(&events, stopped, &mut gyro, on_event)? {
+                    return Ok(end);
+                }
+                if stopped.load(Ordering::Acquire) {
+                    return result;
+                }
+                good = Instant::now();
+            }
+            _ => thread::sleep(Duration::from_secs(1)),
+        }
     }
 }
 

@@ -11,12 +11,20 @@ const EVERY: Duration = Duration::from_millis(700);
 /// Older than this it is not the level any more.
 const OLD: Duration = Duration::from_secs(5);
 
+/// The total error, azimuth and altitude in degrees. The last two say where the mount
+/// points, not how to correct it.
+type Reading = [f64; 3];
+
+fn reading(data: &Value) -> Option<Reading> {
+    let number = |key: &str| data.get(key).and_then(Value::as_f64);
+    Some([number("total")?, number("x")?, number("y")?])
+}
+
 struct Measured {
     at: Instant,
-    /// In degrees. The other two say where the mount points, not how to correct it.
-    total: f64,
-    azimuth: f64,
-    altitude: f64,
+    reading: Reading,
+    /// The telescope has not said yet that this measurement is complete.
+    early: bool,
 }
 
 #[derive(Default)]
@@ -27,6 +35,11 @@ pub struct Alignment {
     /// It was started for a phone, and measures again until someone ends it.
     live: bool,
     measured: Option<Measured>,
+    /// A measurement is complete since the start.
+    completed: bool,
+    /// The newest result in the steps of the telescope, which repeat it until there is
+    /// another one.
+    in_steps: Option<Reading>,
     /// The total error that was good enough.
     accepted: Option<f64>,
 }
@@ -61,42 +74,57 @@ impl Alignment {
     /// Before an alignment. Earlier results do not count any more.
     pub fn start(&mut self, live: bool) {
         (self.live, self.measured, self.accepted) = (live, None, None);
+        self.completed = false;
     }
 
     /// The error now is good enough. `None` if it is not known.
     pub fn accept(&mut self) -> Option<f64> {
-        self.accepted = self.measured.as_ref().map(|m| m.total);
+        self.accepted = self.measured.as_ref().map(|m| m.reading[0]);
         self.accepted
     }
 
     /// It has a result and is measuring again, so its events are not news.
     pub fn repeats(&self) -> bool {
-        self.live && self.measured.is_some()
+        self.live && self.completed
     }
 
-    /// Keep the result if this event has one. The telescope can report the end
-    /// a second time, without a result.
+    /// Keep the result if this event has one. It is already there a few seconds before
+    /// the end, while the telescope still says that it is calculating. The telescope can
+    /// report the end again: without a result, or with a new one from its gyro.
     pub fn event(&mut self, e: &Event, now: Instant) {
         if !self.live {
             return;
         }
-        let number = |key: &str| e.data.get(key).and_then(Value::as_f64);
-        let ("EqModePA", Some("complete")) = (e.name.as_str(), e.state()) else { return };
-        let (Some(total), Some(azimuth), Some(altitude)) =
-            (number("total"), number("x"), number("y"))
-        else {
-            return;
+        let (data, early) = match (e.name.as_str(), e.state()) {
+            ("EqModePA", Some("complete")) => (&e.data, false),
+            ("3PPA", _) => (&e.data["pa_error"], true),
+            _ => return,
         };
-        self.measured = Some(Measured { at: now, total, azimuth, altitude });
+        let Some(reading) = reading(data) else { return };
+        let same = self.measured.as_ref().is_some_and(|m| m.reading == reading);
+        if early {
+            let repeated = self.in_steps.replace(reading) == Some(reading);
+            if same || repeated || !matches!(e.state(), Some("calc3" | "calc4")) {
+                return;
+            }
+        } else {
+            self.completed = true;
+            // The end of this one does not make it newer.
+            if let Some(m) = self.measured.as_mut().filter(|m| same && m.early) {
+                m.early = false;
+                return;
+            }
+        }
+        self.measured = Some(Measured { at: now, reading, early });
     }
 
     /// The newest result with its age in seconds, while an alignment is `running`.
     pub fn measured(&self, running: bool, now: Instant) -> Value {
         match &self.measured {
             Some(m) if running => json!({
-                "total": m.total,
-                "azimuth": m.azimuth,
-                "altitude": m.altitude,
+                "total": m.reading[0],
+                "azimuth": m.reading[1],
+                "altitude": m.reading[2],
                 "age": now.duration_since(m.at).as_secs(),
             }),
             _ => Value::Null,
@@ -105,6 +133,66 @@ impl Alignment {
 
     pub fn accepted(&self) -> Option<f64> {
         self.accepted
+    }
+}
+
+/// When to measure again. After a result the telescope follows the tripod with its gyro
+/// and reports new ones by itself, about every second, until a measurement is started.
+/// A gyro drifts, so a measurement has to confirm where the tripod came to rest.
+pub struct Gyro {
+    /// There was a result of the gyro, so silence means that nothing moves.
+    works: bool,
+    /// The tripod has moved since the measurement.
+    moved: bool,
+    last: Option<Reading>,
+    /// Of the measurement or the last movement.
+    since: Instant,
+    patience: Duration,
+}
+
+impl Gyro {
+    /// In degrees. Less than this is noise.
+    const MOVED: f64 = 0.01;
+    /// After a movement.
+    const AT_REST: Duration = Duration::from_secs(4);
+    /// While nothing moves.
+    const STILL: Duration = Duration::from_secs(60);
+    /// As long as it is not known whether the gyro works. First there is time to start
+    /// turning the tripod, then it must not delay the measurements much.
+    const FIRST: Duration = Duration::from_secs(10);
+    const UNKNOWN: Duration = Duration::from_secs(3);
+
+    pub fn new(now: Instant) -> Self {
+        let (works, moved, last) = (false, false, None);
+        Gyro { works, moved, last, since: now, patience: Self::FIRST }
+    }
+
+    /// A measurement is complete.
+    pub fn measured(&mut self, data: &Value, now: Instant) {
+        self.patience = match self.last {
+            _ if self.works => Self::STILL,
+            None => Self::FIRST,
+            Some(_) => Self::UNKNOWN,
+        };
+        (self.last, self.moved, self.since) = (reading(data).or(self.last), false, now);
+    }
+
+    /// An event after the measurement.
+    pub fn event(&mut self, e: &Event, now: Instant) {
+        let ("EqModePA", Some("complete")) = (e.name.as_str(), e.state()) else { return };
+        let Some(new) = reading(&e.data) else { return };
+        // The same one again is only the end of the measurement, reported twice.
+        self.works |= self.last.is_some_and(|last| last != new);
+        let far = |last: Reading| (1..3).any(|i| (new[i] - last[i]).abs() > Self::MOVED);
+        if self.last.is_none_or(far) {
+            (self.last, self.moved, self.since) = (Some(new), true, now);
+        }
+    }
+
+    /// Whether to measure again now.
+    pub fn due(&self, now: Instant) -> bool {
+        let patience = if self.moved { Self::AT_REST } else { self.patience };
+        now.duration_since(self.since) >= patience
     }
 }
 
@@ -142,6 +230,71 @@ mod tests {
         assert!(!a.ask_level(at(3100)) && a.ask_level(at(4000)));
         a.level_answered(at(4100), None);
         assert!(!a.level(at(4100)).is_null() && a.level(at(9000)).is_null(), "too old");
+    }
+
+    fn event(name: &str, data: Value) -> Event {
+        Event { name: name.into(), data }
+    }
+
+    fn end(total: f64, x: f64) -> Event {
+        event("EqModePA", json!({"state": "complete", "total": total, "x": x, "y": 0.2}))
+    }
+
+    #[test]
+    fn has_a_result_before_the_end() {
+        let step = |state: &str, total: f64| {
+            let error = json!({"total": total, "x": -0.3, "y": 0.2});
+            event("3PPA", json!({"state": state, "pa_error": error}))
+        };
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut a = Alignment::default();
+        a.start(true);
+        a.event(&event("3PPA", json!({"state": "calc3"})), at(0));
+        assert!(a.measured(true, at(0)).is_null(), "no result yet");
+        a.event(&step("calc3", 0.9), at(1));
+        assert!(!a.repeats(), "its end is still news");
+        a.event(&end(0.9, -0.3), at(3));
+        assert!(a.repeats());
+        let state = |a: &Alignment, s| {
+            let m = a.measured(true, at(s));
+            (m["total"].as_f64().unwrap(), m["age"].as_u64().unwrap())
+        };
+        assert_eq!(state(&a, 4), (0.9, 3), "the end does not make it newer");
+        a.event(&end(0.6, -0.3), at(5));
+        assert_eq!(state(&a, 5), (0.6, 0), "from the gyro");
+        a.event(&step("solve4", 0.9), at(6));
+        a.event(&step("calc4", 0.9), at(6));
+        assert_eq!(state(&a, 6), (0.6, 1), "still the one before");
+        a.event(&step("calc4", 0.4), at(7));
+        assert_eq!(state(&a, 8), (0.4, 1));
+        a.event(&end(0.4, -0.3), at(9));
+        a.event(&end(0.4, -0.3), at(12));
+        assert_eq!(state(&a, 12), (0.4, 0), "measured again, with the same result");
+    }
+
+    #[test]
+    fn measures_again_when_the_tripod_is_at_rest() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut g = Gyro::new(start);
+        g.measured(&end(0.9, 0.5).data, at(0));
+        // The end, reported twice.
+        g.event(&end(0.9, 0.5), at(1));
+        assert!(!g.due(at(9)) && g.due(at(10)), "time to start turning");
+        // Nothing came from the gyro, so perhaps there is none.
+        g.measured(&end(0.9, 0.5).data, at(20));
+        assert!(!g.due(at(22)) && g.due(at(23)));
+        g.measured(&end(0.9, 0.5).data, at(30));
+        for s in 31..50 {
+            g.event(&end(0.9, 0.5 - 0.02 * (s - 30) as f64), at(s));
+            assert!(!g.due(at(s + 3)), "never while it is being turned");
+        }
+        // Noise is not a movement.
+        g.event(&end(0.9, 0.5 - 0.02 * 19.0 + 0.004), at(51));
+        assert!(!g.due(at(52)) && g.due(at(53)));
+        g.measured(&end(0.5, 0.1).data, at(60));
+        assert!(!g.due(at(119)) && g.due(at(120)), "the gyro is listened to");
     }
 
     #[test]

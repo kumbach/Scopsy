@@ -157,17 +157,20 @@ pub fn polar(
     ui.add_space(4.0);
     let mut chosen = None;
     let eq = state["eq"] == true;
-    for row in [
-        [
+    // Closing the dialog cancels it.
+    let rows: [&[(&str, Mount)]; 2] = [
+        &[
             ("Polar align", Mount::PolarAlign { restart: true, live: true }),
             ("Re-measure", Mount::PolarAlign { restart: false, live: true }),
         ],
-        [("Done", Mount::EndAlign { accept: true }), ("Cancel", Mount::EndAlign { accept: false })],
-    ] {
+        &[("Done", Mount::EndAlign { accept: true })],
+    ];
+    for row in rows {
         ui.horizontal(|ui| {
             let size = vec2(140.0, 32.0);
-            ui.add_space((ui.available_width() - 2.0 * size.x - ui.spacing().item_spacing.x) / 2.0);
-            for (name, mount) in row {
+            let gaps = (row.len() - 1) as f32 * ui.spacing().item_spacing.x;
+            ui.add_space((ui.available_width() - row.len() as f32 * size.x - gaps) / 2.0);
+            for &(name, mount) in row {
                 let enabled = can(mount) && (eq || matches!(mount, Mount::EndAlign { .. }));
                 let mut button = egui::Button::new(name).min_size(size);
                 if enabled && mount == (Mount::EndAlign { accept: true }) {

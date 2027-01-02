@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Timelike};
 use image::ImageEncoder;
@@ -151,7 +151,12 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
         let (job, shared, clients) = (s.job, shared.clone(), clients.clone());
         thread::spawn(move || {
             for (delay, event, change) in steps {
-                thread::sleep(Duration::from_millis(delay));
+                // A stop is answered soon, not at the next step.
+                let due = Instant::now() + Duration::from_millis(delay);
+                while Instant::now() < due && shared.lock().unwrap().job == job {
+                    let left = due.saturating_duration_since(Instant::now());
+                    thread::sleep(left.min(Duration::from_millis(20)));
+                }
                 let mut s = shared.lock().unwrap();
                 if s.job != job {
                     let name = event["Event"].clone();
@@ -417,14 +422,26 @@ fn handle(m: &str, p: &Value, shared: &Shared, clients: &Clients) -> Result<Valu
             if p["restart"] == false {
                 (done["total"], done["x"], done["y"]) = (json!(0.21), json!(-0.15), json!(0.14));
             }
-            run(
-                &mut s,
-                vec![
-                    (300, ev("EqModePA", "start"), |s| s.parked = false),
-                    (1500, ev("3PPA", "working"), |_| {}),
-                    (3000, done, |_| {}),
-                ],
-            );
+            // The result is there before the end.
+            let mut calc = ev("3PPA", if p["restart"] == false { "calc4" } else { "calc3" });
+            calc["pa_error"] = json!({"total": done["total"], "x": done["x"], "y": done["y"]});
+            let mut steps: Vec<Step> = vec![
+                (300, ev("EqModePA", "start"), |s| s.parked = false),
+                (1500, ev("3PPA", "working"), |_| {}),
+                (2000, calc, |_| {}),
+                (1000, done, |_| {}),
+            ];
+            // Then the gyro reports that someone is turning the tripod.
+            if p["restart"] != false {
+                for (total, x, y) in [(0.36, -0.26, 0.25), (0.30, -0.22, 0.20), (0.23, -0.17, 0.15)]
+                {
+                    let mut turned = ev("EqModePA", "complete");
+                    (turned["total"], turned["x"], turned["y"]) =
+                        (json!(total), json!(x), json!(y));
+                    steps.push((1000, turned, |_| {}));
+                }
+            }
+            run(&mut s, steps);
             json!(0)
         }
         "stop_auto_focuse" | "stop_polar_align" => {

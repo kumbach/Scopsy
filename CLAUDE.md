@@ -62,6 +62,9 @@ over the local network. Companion to github.com/kumbach/fitsy; same visual famil
   that is set before the plan is sent.
 - `get_setting` also has `viewplan_gohome` (park) and `plan_target_af` (refocus). It is not known
   whether they win over the same ones in a plan, so both are set.
+- After a polar alignment in EQ mode it should send more `EqModePA` `complete` events by itself, from its
+  gyro, about every second while the tripod moves, until a measurement is started (`align::Gyro`). This is from
+  an analysis of firmware 9.31, not seen on this telescope yet: look for `Alignment update` in the log.
 - After a stop, `View.stage` stays (`Stack`) and only `View.state` says `cancel`: use
   `Status::running_stage`.
 
